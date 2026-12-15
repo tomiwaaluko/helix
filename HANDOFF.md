@@ -5,6 +5,38 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (PR 7 review fixes)
+
+**Timestamp:** 2026-12-15 12:31 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+af47c84 fix: address PR review on readiness, NATS reconnect, and models dir
+```
+```
+## fm/helix-api-hardening...origin/fm/helix-api-hardening [ahead 1]
+```
+
+**Current task:** Review findings on https://github.com/tomiwaaluko/helix/pull/7, same branch. All five fixed.
+This entry supersedes the models-dir gotcha in the entry below.
+
+**What shipped:**
+- NATS client reconnects forever (`nats.MaxReconnects(-1)`); `/healthz` 503 only if the
+  connection is permanently closed (`Publisher.IsClosed`). Logged in ISSUES.md.
+- `/readyz` checks Postgres only; NATS disconnect is logged. Probe comments + `docs/api.md` updated.
+- Worker models-dir default is `~/.helix/models`; chart finetune pool sets `HELIX_MODELS_DIR=/models`
+  on an emptyDir (asserted in `helm-lint.yml`).
+- Tests: `TestHealthz` table, `TestReadyz` hanging-Ping case (must answer < 3s probe timeout),
+  `TestConnectOptions_ReconnectForever`. Qdrant PVC upgrade note in `values.yaml`.
+
+**What's next:** unchanged from the entry below.
+
+**Open questions / gotchas:**
+- The finetune emptyDir is unbounded and lost on pod restart; fine because checkpoints are uploaded
+  to MinIO before completion, but a PVC is needed if promotion ever serves from local disk.
+
+---
+
 ## 2026-12-15 — Devin → next session (API hardening: readyz, body limit, chart wiring)
 
 **Timestamp:** 2026-12-15 12:14 EST
