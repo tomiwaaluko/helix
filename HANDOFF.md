@@ -5,6 +5,40 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (CI gate review fixes)
+
+**Timestamp:** 2026-12-15 11:46 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+0e8525f Address PR review: surface CI reds, isolate torch index, add holdout and tagged vet checks
+```
+```
+On branch fm/helix-ci-gate
+Your branch is ahead of 'origin/fm/helix-ci-gate' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review fixes on https://github.com/tomiwaaluko/helix/pull/5 (review
+https://github.com/tomiwaaluko/helix/pull/5#pullrequestreview-6355740389). Done except finding 2.
+
+**What shipped:** dropped job-level `continue-on-error` (the jobs are not required, so the known
+reds below stay non-blocking but now show the workflow run as failed); torch installs from the
+CPU index with `--index-url`, then the project from PyPI only; the python job runs
+`scripts/check_holdout_integrity.py`; `go vet -tags integration ./...`; `timeout-minutes` on every
+job; the smoke test also asserts `SubmittedBy` and `TaskIDs == [task.ID]`. This supersedes the
+previous entry's "drops `continue-on-error`" next step; its list of master's reds still holds.
+
+**Pending (finding 2, waits on https://github.com/tomiwaaluko/helix/pull/6):** once PR 6 merges,
+rebase and make `test-store` run `./cmd/orchestrator/ ./internal/store/...` with one env var for
+both (PR 6's `migrate_integration_test.go` reads `DATABASE_URL`), so CI runs the `runMigrations`
+guard. Expect conflicts in `Makefile`, `ISSUES.md`, `CHANGELOG.md`, `HANDOFF.md`; the ISSUES.md
+"Guard: none for `runMigrations`" line goes stale then.
+
+---
+
 ## 2026-12-15 — Devin → next session (CI gate + store harness)
 
 **Timestamp:** 2026-12-15 11:29 EST
