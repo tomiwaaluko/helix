@@ -440,6 +440,11 @@ func (s *postgresStore) UpsertCheckpoint(ctx context.Context, taskID string, att
 	return nil
 }
 
+// Ping checks that Postgres answers on the pool.
+func (s *postgresStore) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
 // Close releases the underlying connection pool.
 func (s *postgresStore) Close() {
 	s.pool.Close()

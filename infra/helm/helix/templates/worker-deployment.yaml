@@ -29,6 +29,8 @@ spec:
           env:
             - name: HELIX_POOL
               value: {{ .Values.worker.pool | quote }}
+            - name: HELIX_ENV
+              value: "production"
             - name: HELIX_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -112,6 +114,8 @@ spec:
           env:
             - name: HELIX_POOL
               value: {{ .Values.worker.finetune.pool | quote }}
+            - name: HELIX_ENV
+              value: "production"
             - name: HELIX_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -166,5 +170,14 @@ spec:
                   key: S3_SECRET_KEY
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "http://{{ include "helix.fullname" . }}-collector:{{ .Values.collector.port }}"
+            # Scratch space for checkpoints; each one is uploaded to MinIO before the job completes.
+            - name: HELIX_MODELS_DIR
+              value: /models
+          volumeMounts:
+            - name: models
+              mountPath: /models
           resources:
             {{- toYaml .Values.worker.finetune.resources | nindent 12 }}
+      volumes:
+        - name: models
+          emptyDir: {}

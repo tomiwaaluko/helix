@@ -48,6 +48,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("helix.worker")
 
+# Absolute and independent of both the CWD and the install layout; the chart overrides it.
+DEFAULT_MODELS_DIR = str(Path.home() / ".helix" / "models")
+
 
 def _build_deps(
     *,
@@ -133,7 +136,7 @@ async def _run_finetune_job(
     eval_split: str,
     corpus_alias: str = "corpus.active",
     ch_http_url: str | None = None,
-    models_dir: str = "data/models",
+    models_dir: str = DEFAULT_MODELS_DIR,
     span_logger: SpanLogger,
 ) -> dict[str, Any]:
     """Run the mine → train → promote pipeline for a production finetune job.
@@ -253,6 +256,7 @@ async def _run_finetune_job(
 @click.option("--collection", default="corpus.active", envvar="HELIX_COLLECTION")
 @click.option("--top-k", default=10, type=int, envvar="HELIX_TOP_K")
 @click.option("--model", default=None, envvar="HELIX_DEFAULT_MODEL")
+@click.option("--models-dir", default=DEFAULT_MODELS_DIR, envvar="HELIX_MODELS_DIR")
 def main(
     orchestrator: str,
     nats_url: str,
@@ -263,6 +267,7 @@ def main(
     collection: str,
     top_k: int,
     model: str | None,
+    models_dir: str,
 ) -> None:
     asyncio.run(
         _run(
@@ -275,6 +280,7 @@ def main(
             collection=collection,
             top_k=top_k,
             model=model,
+            models_dir=models_dir,
         )
     )
 
@@ -290,6 +296,7 @@ async def _run(
     collection: str,
     top_k: int,
     model: str | None,
+    models_dir: str,
 ) -> None:
     span_logger = SpanLogger()
 
@@ -334,6 +341,7 @@ async def _run(
             eval_split=str(kw.get("eval_split", "")),
             corpus_alias=str(kw.get("corpus_alias", "corpus.active")),
             ch_http_url=ch_http_url,
+            models_dir=models_dir,
             span_logger=span_logger,
         )
 

@@ -68,6 +68,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: S3_SECRET_KEY
+          # /healthz fails only when the NATS connection is closed for good (a restart fixes it).
           livenessProbe:
             httpGet:
               path: /healthz
@@ -76,9 +77,10 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
+          # /readyz checks Postgres only, so a NATS outage keeps gRPC CompleteTask/Checkpoint in rotation.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 10
             periodSeconds: 5

@@ -185,6 +185,21 @@
 
 ## Pipeline / design traps
 
+### nats.go stops reconnecting after ~2 minutes, so readiness on NATS strands every pod
+
+- **Date / session:** 2026-12-15, Devin (PR review of the `/readyz` change)
+- **Symptom:** design-level, found in review: with `/readyz` checking NATS, a NATS outage longer
+  than ~2 minutes left every orchestrator pod unready for good while `/healthz` stayed 200, so the
+  kubelet never restarted them, even after NATS came back.
+- **Root cause:** `nats.Connect(url)` uses `DefaultMaxReconnect = 60` x `DefaultReconnectWait = 2s`,
+  then closes the connection permanently. Separately, the orchestrator Service carries both HTTP
+  and gRPC, so a NATS-gated readiness probe also pulls worker `CompleteTask`/`Checkpoint` out.
+- **Fix:** `internal/dispatch/nats.go` connects with `nats.MaxReconnects(-1)`; `/readyz` checks
+  Postgres only (NATS state is logged); `/healthz` returns 503 if the connection is ever closed.
+- **Guard:** `TestConnectOptions_ReconnectForever` (`internal/dispatch`), `TestHealthz` and
+  `TestReadyz` (`internal/api`).
+- **Watch for:** any new readiness check on a dependency the gRPC path does not need.
+
 ### Orchestrator migration runner finds no migration files (fixed)
 
 - **Date / session:** 2026-12-15, Devin
@@ -403,7 +418,13 @@
 - **Fix / workaround:** Run `finetune` from the repo root, or pass an absolute `--models-dir`. The B3
   checkpoint is intact at `worker/data/models/fd2aeba7a8af4ff3a83f78430ed90ec3`; the flip-analysis
   script points `--checkpoint` there explicitly.
-- **Guard:** none yet. A real fix: make `promote_candidate`/`_finetune` resolve `models_dir` relative
+- **Update (2026-12-15, Devin):** the production worker (`helix.worker.__main__`) now takes
+  `--models-dir` / `HELIX_MODELS_DIR`, default `~/.helix/models` (a `Path(__file__).parents[3]`
+  repo-root default was tried first, but it resolves into the Python install dir on a non-editable
+  install). The chart's finetune pool sets `/models` (emptyDir). Guarded by
+  `test_main_models_dir_default_is_absolute` and `helm-lint.yml`. The slice CLI (`helix.cli finetune --models-dir`)
+  still defaults to CWD-relative `data/models`.
+- **Guard:** none yet for the slice CLI. A real fix: make `promote_candidate`/`_finetune` resolve `models_dir` relative
   to the same root as `--qdrant-path` (or require both absolute), and have promotion assert the
   checkpoint dir exists before recording `artifact_uri`.
 - **Watch for:** a promoted/archived job whose `artifact_uri` path is missing under the root — check
