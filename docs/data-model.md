@@ -195,7 +195,8 @@ State of fine-tune jobs.
 
 ```sql
 CREATE TYPE embedding_job_status AS ENUM (
-  'queued', 'mining', 'training', 'evaluating', 'promoted', 'archived', 'failed'
+  'queued', 'mining', 'training', 'evaluating', 'promoted', 'archived', 'failed',
+  'no_failures', 'no_triplets', 'done'
 );
 
 CREATE TABLE embedding_jobs (

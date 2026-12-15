@@ -33,6 +33,12 @@ trace-id part) as one PR on `fm/helix-fix-small-bugs`. Done; PR open for review.
 - `internal/store/store_integration_test.go` — first Postgres-backed store tests (throwaway
   schema per test); `make test-integration` now passes `DATABASE_URL`.
 
+**Review follow-up (same PR):** phase updates now skip tasks that are cancelled, succeeded or
+failed (with a test); compose NATS uses `nats:2.10-alpine` so its wget healthcheck can run;
+`docs/data-model.md` lists the new enum values. Known follow-ups, not fixed: the migration-runner
+naming bug, and cancelled finetune runs leaving `finetune_jobs`/`embedding_jobs` without a final
+status (a promotion that lands after a cancel is no longer recorded).
+
 **What's next:** the design-level audit items (C1–C4, H2, H3, H6, H8) need written plans.
 
 **Open questions / gotchas:**

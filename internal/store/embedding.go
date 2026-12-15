@@ -45,7 +45,8 @@ type EmbeddingJobStore interface {
 	// UpdateEmbeddingJobPhase sets an intermediate status on the embedding job linked to taskID.
 	// Looks up via tasks→runs→finetune_jobs→embedding_jobs join.
 	// Phase is one of "mining", "training", "evaluating".
-	// No-op when no embedding_jobs row is linked to taskID's finetune_job workflow.
+	// No-op when no embedding_jobs row is linked to taskID's finetune_job workflow,
+	// or when the task is already cancelled, succeeded or failed.
 	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error
 }
 
@@ -247,6 +248,7 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobPhase(ctx context.Context,
 		JOIN   finetune_jobs fj ON fj.run_id = r.id
 		WHERE  t.id   = $1
 		  AND  w.name = 'finetune_job'
+		  AND  t.status NOT IN ('cancelled', 'succeeded', 'failed')
 		  AND  ej.finetune_job_id = fj.id`,
 		taskID, phase,
 	)

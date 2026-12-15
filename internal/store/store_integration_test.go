@@ -208,4 +208,15 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 			t.Fatalf("status after outcome %q = %q", outcome, got)
 		}
 	}
+
+	// A checkpoint arriving after cancel must not move the job.
+	if err := s.CancelRun(ctx, run.ID); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	if err := ejs.UpdateEmbeddingJobPhase(ctx, task.ID, "mining"); err != nil {
+		t.Fatalf("UpdateEmbeddingJobPhase after cancel: %v", err)
+	}
+	if got := status(); got != "archived" {
+		t.Fatalf("status after late phase = %q, want archived", got)
+	}
 }
