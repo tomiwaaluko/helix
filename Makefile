@@ -1,5 +1,5 @@
 .PHONY: seed eval eval-full eval-final finetune test test-eval-smoke lint fmt dev dev-down \
-        seed-bright check-bright proto build orchestrator collector worker test-integration \
+        seed-bright check-bright proto build orchestrator collector worker test-integration test-store \
         web web-install web-build web-lint web-test web-gate
 
 # Boot Qdrant + Postgres + NATS (M1 stack)
@@ -100,7 +100,14 @@ test-integration:
 	cd worker && HELIX_INTEGRATION=1 python3.12 -m pytest tests/integration/ -x -q -v
 	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://localhost:9000?database=default} \
 	DATABASE_URL=$${DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
+	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
 	  go test -tags integration ./cmd/... ./internal/... -count=1 -timeout 300s -v
+
+# Postgres store tests only (requires make dev, or any Postgres 15 at HELIX_TEST_DATABASE_URL).
+# Each test migrates a throwaway schema and drops it, so the target database is left untouched.
+test-store:
+	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
+	  go test -tags integration ./internal/store/... -count=1 -timeout 120s -v
 
 # ── Dashboard (web/) ──────────────────────────────────────────────────────────
 # Kept out of the node-free `make test`/`make lint` gate; run `make web-gate`

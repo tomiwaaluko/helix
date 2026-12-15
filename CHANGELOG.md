@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **CI gate + Postgres store harness.** New `.github/workflows/ci.yml` runs Go (build, vet, test,
+  `go mod tidy` check, golangci-lint), Python 3.12 (ruff, `mypy --strict`, pytest) and web (lint,
+  test, build) on every PR, plus the store tests against a `postgres:15` service. All jobs are
+  `continue-on-error` until master's existing reds (listed in `HANDOFF.md`) are fixed. Store tests
+  now need `HELIX_TEST_DATABASE_URL`, migrate each throwaway schema with golang-migrate, and run via
+  `make test-store`.
+
 - **Fix: orchestrator migrations never ran.** golang-migrate only loads `*.up.sql`, so
   `runMigrations` found nothing and the orchestrator exited at startup with
   `first .: file does not exist`. Postgres migrations are renamed to `*.up.sql` (contents

@@ -1,0 +1,115 @@
+name: ci
+
+# Go, Python and web checks on every pull request (and on master pushes, so master's state is
+# visible). Every job is continue-on-error until master's existing reds are fixed; the follow-up
+# list lives in HANDOFF.md. Check steps run even after an earlier one fails, so one run shows
+# every red. Third-party actions are pinned by commit SHA.
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: go build
+        run: go build ./...
+      - name: go vet
+        if: ${{ !cancelled() }}
+        run: go vet ./...
+      - name: go test
+        if: ${{ !cancelled() }}
+        run: go test ./cmd/... ./internal/... -count=1
+      - name: go mod tidy is clean
+        if: ${{ !cancelled() }}
+        run: go mod tidy && git diff --exit-code go.mod go.sum
+      - name: golangci-lint
+        if: ${{ !cancelled() }}
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+
+  store:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: helix
+          POSTGRES_PASSWORD: helix
+          POSTGRES_DB: helix
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U helix" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Postgres store tests
+        run: make test-store
+        env:
+          HELIX_TEST_DATABASE_URL: postgres://helix:helix@localhost:5432/helix?sslmode=disable
+
+  python:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: worker
+    env:
+      # CPU torch wheels; the default CUDA wheels add GBs the unit tests never use.
+      PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: worker/pyproject.toml
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: ruff check
+        run: ruff check .
+      - name: mypy --strict
+        if: ${{ !cancelled() }}
+        run: mypy --strict helix/
+      - name: pytest
+        if: ${{ !cancelled() }}
+        run: pytest tests/ -q --ignore=tests/integration
+
+  web:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: npm ci
+        run: npm ci
+      - name: lint
+        run: npm run lint
+      - name: test
+        if: ${{ !cancelled() }}
+        run: npm run test
+      - name: build
+        if: ${{ !cancelled() }}
+        run: npm run build
