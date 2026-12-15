@@ -7,6 +7,7 @@ promotion backends so the tests run without ClickHouse, Qdrant, or a GPU.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -23,6 +24,7 @@ from helix.rag.miner.miner import FailureCase
 from helix.rag.promotion.promote import PromoteResult
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainConfig, TrainResult
 from helix.worker.__main__ import _run_finetune_job, main
+from helix.worker.data import DEFAULT_DATA_DIR, DataPaths, split_name
 
 _CASE = FailureCase(
     example_id="ex-001",
@@ -55,33 +57,47 @@ def span_logger() -> SpanLogger:
     return SpanLogger()
 
 
+_EXAMPLE = {
+    "id": "ex-001",
+    "input": {"question": "Who was the first president?"},
+    "expected_output": {"supporting_facts": [{"doc_id": "doc-wash"}]},
+}
+
+
+def _data(root: Path) -> DataPaths:
+    """A data root holding the train/eval splits and a corpus; checkpoints land in ``root``."""
+    (root / "datasets").mkdir(exist_ok=True)
+    for split in ("train", "eval"):
+        (root / "datasets" / f"{split}.jsonl").write_text(json.dumps(_EXAMPLE) + "\n")
+    (root / "corpus.jsonl").write_text(json.dumps({"id": "doc-wash", "text": "Washington."}))
+    return DataPaths.resolve(root, models=str(root))
+
+
 @pytest.mark.asyncio
 async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger) -> None:
     """Full mine→train→promote path returns the right output dict when promoted."""
     with (
         patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine,
-        patch("helix.worker.__main__.build_triplets", return_value=[_TRIPLET, _TRIPLET, _TRIPLET]),
+        patch(
+            "helix.worker.__main__.build_triplets", return_value=[_TRIPLET, _TRIPLET, _TRIPLET]
+        ) as mock_triplets,
         patch("helix.worker.__main__.train_embedding", return_value=_TRAIN_RESULT),
         patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock) as mock_promote,
         patch("helix.worker.__main__.QdrantAdapter"),
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
         patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
         patch("helix.worker.__main__._warm_models"),
-        patch("helix.worker.__main__.load_dataset", return_value=[MagicMock()]),
-        patch.dict(
-            "os.environ",
-            {"HELIX_CORPUS_PATH": "data/corpus.jsonl", "QDRANT_URL": "http://localhost:6333"},
-        ),
+        patch.dict("os.environ", {"QDRANT_URL": "http://localhost:6333"}),
     ):
         mock_mine.return_value = [_CASE]
         mock_promote.return_value = _PROMOTE_RESULT
 
         result = await _run_finetune_job(
             job_id="00000000-0000-4000-8000-000000000001",
-            train_split="evals/datasets/hotpotqa_train_1000.jsonl",
-            eval_split="evals/datasets/hotpotqa_dev_100.jsonl",
+            train_split="train",
+            eval_split="eval",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
 
@@ -97,6 +113,11 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
     assert result["config"]["batch_size"] == 4
     assert mock_promote.await_args.kwargs["active_alias"] == "corpus.active"
     assert "store" not in mock_promote.await_args.kwargs
+    # The labelled train split and the corpus (id → text) reach the miner and the triplets.
+    corpus = {"doc-wash": "Washington."}
+    assert [e.id for e in mock_mine.await_args.kwargs["train_dataset"]] == ["ex-001"]
+    assert mock_mine.await_args.kwargs["corpus"] == corpus
+    assert mock_triplets.call_args.args[1] == corpus
 
 
 @pytest.mark.asyncio
@@ -129,10 +150,10 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
 
         result = await _run_finetune_job(
             job_id="00000000-0000-4000-8000-000000000002",
-            train_split="t.jsonl",
-            eval_split="e.jsonl",
+            train_split="train",
+            eval_split="eval",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
 
@@ -149,15 +170,16 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
 
 
 @pytest.mark.asyncio
-async def test_run_finetune_job_no_failures(span_logger: SpanLogger) -> None:
+async def test_run_finetune_job_no_failures(tmp_path: Path, span_logger: SpanLogger) -> None:
     """Returns no_failures when mine_from_clickhouse returns empty list."""
     with patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine:
         mock_mine.return_value = []
         result = await _run_finetune_job(
             job_id="00000000-0000-4000-8000-000000000003",
-            train_split="train.jsonl",
-            eval_split="eval.jsonl",
+            train_split="train",
+            eval_split="eval",
             ch_http_url="http://localhost:8123",
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
 
@@ -167,14 +189,15 @@ async def test_run_finetune_job_no_failures(span_logger: SpanLogger) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_finetune_job_no_clickhouse_url(span_logger: SpanLogger) -> None:
+async def test_run_finetune_job_no_clickhouse_url(tmp_path: Path, span_logger: SpanLogger) -> None:
     """Raises RuntimeError when CLICKHOUSE_HTTP_URL is not set."""
     with pytest.raises(RuntimeError, match="CLICKHOUSE_HTTP_URL"):
         await _run_finetune_job(
             job_id="00000000-0000-4000-8000-000000000004",
-            train_split="train.jsonl",
-            eval_split="eval.jsonl",
+            train_split="train",
+            eval_split="eval",
             ch_http_url=None,
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
 
@@ -196,19 +219,52 @@ def test_main_reads_orchestrator_and_nats_from_env() -> None:
     kwargs = mock_run.call_args.kwargs
     assert kwargs["orchestrator"] == "grpc://helix-orchestrator:50051"
     assert kwargs["nats_url"] == "nats://helix-nats:4222"
-    assert kwargs["models_dir"] == "/models"
+    assert kwargs["data"].models == Path("/models")
 
 
-def test_main_models_dir_default_is_absolute() -> None:
+def test_main_data_paths_default_to_the_repo_data_dir() -> None:
+    """One absolute root, independent of the CWD (`make worker` runs from worker/)."""
+    env = dict.fromkeys(("HELIX_DATA_DIR", "BM25_PATH", "HELIX_CORPUS_PATH", "HELIX_MODELS_DIR"))
     with patch("helix.worker.__main__._run", new_callable=AsyncMock) as mock_run:
-        result = CliRunner().invoke(
-            main, ["--pool", "finetune_job"], env={"HELIX_MODELS_DIR": None}
-        )
+        result = CliRunner().invoke(main, ["--pool", "finetune_job"], env=env)
 
     assert result.exit_code == 0, result.output
-    models_dir = Path(mock_run.call_args.kwargs["models_dir"])
-    assert models_dir.is_absolute()
-    assert models_dir == Path.home() / ".helix" / "models"
+    data = mock_run.call_args.kwargs["data"]
+    assert DEFAULT_DATA_DIR.is_absolute() and DEFAULT_DATA_DIR.name == "data"
+    assert (DEFAULT_DATA_DIR.parent / "worker" / "helix" / "worker" / "data.py").is_file()
+    assert data == DataPaths(
+        root=DEFAULT_DATA_DIR,
+        bm25=DEFAULT_DATA_DIR / "bright_bm25_index.pkl",
+        corpus=DEFAULT_DATA_DIR / "corpus.jsonl",
+        models=DEFAULT_DATA_DIR / "models",
+    )
+
+
+def test_main_explicit_path_variables_win_over_the_data_dir(tmp_path: Path) -> None:
+    env = {
+        "HELIX_DATA_DIR": str(tmp_path / "root"),
+        "BM25_PATH": str(tmp_path / "b.pkl"),
+        "HELIX_CORPUS_PATH": str(tmp_path / "c.jsonl"),
+        "HELIX_MODELS_DIR": None,
+    }
+    with patch("helix.worker.__main__._run", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(main, [], env=env)
+
+    assert result.exit_code == 0, result.output
+    data = mock_run.call_args.kwargs["data"]
+    assert (data.bm25, data.corpus) == (tmp_path / "b.pkl", tmp_path / "c.jsonl")
+    assert data.models == tmp_path / "root" / "models"
+
+
+def test_main_missing_bm25_index_fails_readably(tmp_path: Path) -> None:
+    env = {"HELIX_DATA_DIR": str(tmp_path), "BM25_PATH": None, "REDIS_URL": None}
+    env["S3_ENDPOINT"] = None
+    result = CliRunner().invoke(main, [], env=env)
+
+    assert result.exit_code == 1
+    assert "BM25 index not found (expected at BM25_PATH or HELIX_DATA_DIR/" in result.output
+    assert str(tmp_path) not in result.output
+    assert "Traceback" not in result.output
 
 
 @contextmanager
@@ -243,11 +299,11 @@ async def test_run_finetune_job_swaps_the_requested_alias(
     with _stub_pipeline(lambda *a, **kw: _TRAIN_RESULT) as mock_promote:
         await _run_finetune_job(
             job_id="00000000-0000-4000-8000-000000000005",
-            train_split="t.jsonl",
-            eval_split="e.jsonl",
+            train_split="train",
+            eval_split="eval",
             corpus_alias="corpus.bright.active",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
     kwargs = mock_promote.await_args.kwargs
@@ -268,10 +324,10 @@ async def test_run_finetune_job_trains_with_shared_config(
     with _stub_pipeline(_train):
         await _run_finetune_job(
             job_id="00000000-0000-4000-8000-000000000006",
-            train_split="t.jsonl",
-            eval_split="e.jsonl",
+            train_split="train",
+            eval_split="eval",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
     assert seen["config"] is DEFAULT_TRAIN_CONFIG
@@ -284,8 +340,8 @@ def test_main_resolves_models_dir_to_absolute() -> None:
         result = CliRunner().invoke(main, [], env={"HELIX_MODELS_DIR": "rel/models"})
 
     assert result.exit_code == 0, result.output
-    models_dir = mock_run.call_args.kwargs["models_dir"]
-    assert Path(models_dir).is_absolute() and models_dir.endswith("rel/models")
+    models_dir = mock_run.call_args.kwargs["data"].models
+    assert models_dir.is_absolute() and str(models_dir).endswith("rel/models")
 
 
 @pytest.mark.asyncio
@@ -315,10 +371,10 @@ async def test_training_does_not_stall_the_event_loop(
         await asyncio.sleep(0.1)  # let the ticker start before training blocks
         await _run_finetune_job(
             job_id="00000000-0000-4000-8000-000000000007",
-            train_split="t.jsonl",
-            eval_split="e.jsonl",
+            train_split="train",
+            eval_split="eval",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
         stop.set()
@@ -377,11 +433,11 @@ async def test_run_finetune_job_wires_canary_lock_and_warmup(
         mock_promote.side_effect = _promote
         await _run_finetune_job(
             job_id=_JOB_A,
-            train_split="t.jsonl",
-            eval_split="e.jsonl",
+            train_split="train",
+            eval_split="eval",
             corpus_alias="corpus.x",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             redis=redis_sentinel,  # type: ignore[arg-type]
             span_logger=span_logger,
         )
@@ -416,10 +472,10 @@ async def test_finetune_jobs_train_one_at_a_time(tmp_path: Any, span_logger: Spa
             *(
                 _run_finetune_job(
                     job_id=job,
-                    train_split="t.jsonl",
-                    eval_split="e.jsonl",
+                    train_split="train",
+                    eval_split="eval",
                     ch_http_url="http://localhost:8123",
-                    models_dir=str(tmp_path),
+                    data=_data(tmp_path),
                     span_logger=span_logger,
                 )
                 for job in (_JOB_A, _JOB_B)
@@ -437,12 +493,91 @@ async def test_run_finetune_job_rejects_non_uuid_job_id(
     with pytest.raises(ValueError):
         await _run_finetune_job(
             job_id=job_id,
-            train_split="t.jsonl",
-            eval_split="e.jsonl",
+            train_split="train",
+            eval_split="eval",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
+
+
+_HOLDOUT = "hotpotqa_dev_holdout_500"
+
+
+@pytest.mark.parametrize("name", ["Train", "train\n", "a.b", "a-b", "x_holdout_y", "..", "/abs"])
+def test_split_name_rule(name: str) -> None:
+    with pytest.raises(ValueError, match="invalid split"):
+        split_name(name)
+    assert split_name("bright_biology_train") == "bright_biology_train"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("train_split", "eval_split"),
+    [
+        ("../../etc/passwd", "eval"),
+        ("train", "/etc/passwd"),
+        ("datasets/train", "eval"),
+        ("train", _HOLDOUT),
+        ("", "eval"),
+    ],
+)
+async def test_run_finetune_job_rejects_split_that_is_not_a_name(
+    train_split: str,
+    eval_split: str,
+    tmp_path: Path,
+    span_logger: SpanLogger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REST split values are names under the data root; holdout is refused even unlocked."""
+    data = _data(tmp_path)
+    (tmp_path / "datasets" / f"{_HOLDOUT}.jsonl").write_text(json.dumps(_EXAMPLE))
+    monkeypatch.setenv("HELIX_HOLDOUT_UNLOCK", "1")
+    with (
+        patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine,
+        pytest.raises(ValueError, match="invalid split"),
+    ):
+        await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split=train_split,
+            eval_split=eval_split,
+            ch_http_url="http://localhost:8123",
+            data=data,
+            span_logger=span_logger,
+        )
+    mock_mine.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_job_missing_split_fails_readably(
+    tmp_path: Path, span_logger: SpanLogger
+) -> None:
+    """The error reaches the runs API: it names the setting, never the worker's host path."""
+    with pytest.raises(FileNotFoundError) as exc_info:
+        await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="nope",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=_data(tmp_path),
+            span_logger=span_logger,
+        )
+    message = str(exc_info.value)
+    assert (
+        message == "dataset split 'nope' not found (expected at HELIX_DATA_DIR/datasets/nope.jsonl)"
+    )
+    assert str(tmp_path) not in message
+
+
+def test_split_symlinked_to_a_holdout_file_is_refused(tmp_path: Path) -> None:
+    """A link under datasets/ cannot smuggle a holdout file past the name rule (fake file)."""
+    data = _data(tmp_path)
+    fake = tmp_path / "fake_holdout_set.jsonl"
+    fake.write_text(json.dumps(_EXAMPLE))
+    (tmp_path / "datasets" / "innocent.jsonl").symlink_to(fake)
+    with pytest.raises(ValueError, match="links to a holdout file"):
+        data.split("innocent")
+    assert data.split("train") == tmp_path / "datasets" / "train.jsonl"
 
 
 @pytest.mark.asyncio
@@ -498,11 +633,11 @@ async def test_canary_models_are_released_before_the_training_slot(
     ):
         run = _run_finetune_job(
             job_id=_JOB_A,
-            train_split="t.jsonl",
-            eval_split="e.jsonl",
+            train_split="train",
+            eval_split="eval",
             corpus_alias="corpus.release",
             ch_http_url="http://localhost:8123",
-            models_dir=str(tmp_path),
+            data=_data(tmp_path),
             span_logger=span_logger,
         )
         if promote_fails:

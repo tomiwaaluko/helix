@@ -84,7 +84,11 @@ collector: build
 	./bin/collector
 
 # Run Python worker against local dev stack (remote mode)
-worker:
+# The worker resolves finetune split names under data/datasets/: default to the tracked splits.
+data/datasets:
+	mkdir -p data && ln -s ../evals/datasets data/datasets
+
+worker: data/datasets
 	cd worker && python3.12 -m helix.worker \
 	  --orchestrator grpc://localhost:50051 \
 	  --nats nats://localhost:4222 \

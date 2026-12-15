@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Fix: finetune splits are names, and the job loads its labelled data.** `train_split` and
+  `eval_split` must match `^[a-z0-9_]+$` and may not contain `holdout`, even with
+  `HELIX_HOLDOUT_UNLOCK=1` (`POST /api/v1/finetune-jobs` returns 400; the worker refuses them
+  too). They were arbitrary worker file paths. The worker resolves its BM25 index, corpus,
+  `datasets/<split>.jsonl` and models dir from one root, `HELIX_DATA_DIR` (default: the repo's
+  `data/`, independent of the CWD; `BM25_PATH`, `HELIX_CORPUS_PATH` and `HELIX_MODELS_DIR` still
+  win). The models dir now defaults to `<data root>/models`, not `~/.helix/models`. A missing file
+  fails with one readable line. Each job loads the train split and the corpus in a thread and passes
+  them to the miner and `build_triplets` (it passed `[]` and `{}`, so it could never mine a failure).
+  `make worker` links `data/datasets` to the tracked `evals/datasets`.
+
 - **Fix: the finetune worker now promotes the same way as `helix finetune`.** The hybrid canary
   moved to `helix/rag/promotion/backends.py` and both paths use it (the worker was dense-only).
   The worker evaluates and swaps the job's `corpus_alias` (it swapped `corpus.active`), trains

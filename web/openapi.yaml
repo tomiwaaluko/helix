@@ -688,10 +688,10 @@ components:
       properties:
         train_split:
           type: string
-          description: Path or alias of the training dataset.
+          description: Dataset name (^[a-z0-9_]+$, no holdout), read by the worker from HELIX_DATA_DIR/datasets/<name>.jsonl.
         eval_split:
           type: string
-          description: Path or alias of the evaluation dataset.
+          description: Dataset name (^[a-z0-9_]+$, no holdout), read by the worker from HELIX_DATA_DIR/datasets/<name>.jsonl.
         corpus_alias:
           type: string
           description: Qdrant collection alias to mine and promote (default corpus.active).

@@ -75,7 +75,7 @@ export function FinetuneJobTable() {
           <label className="text-xs font-medium">Train split</label>
           <input
             className="h-8 w-64 rounded border px-2 text-xs"
-            placeholder="evals/datasets/hotpotqa_train_1000.jsonl"
+            placeholder="hotpotqa_train_1000"
             value={trainSplit}
             onChange={(e) => setTrainSplit(e.target.value)}
           />
@@ -84,7 +84,7 @@ export function FinetuneJobTable() {
           <label className="text-xs font-medium">Eval split</label>
           <input
             className="h-8 w-64 rounded border px-2 text-xs"
-            placeholder="evals/datasets/hotpotqa_dev_100.jsonl"
+            placeholder="hotpotqa_dev_100"
             value={evalSplit}
             onChange={(e) => setEvalSplit(e.target.value)}
           />

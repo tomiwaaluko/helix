@@ -52,8 +52,8 @@ def _create_job(client: httpx.Client, headers: dict[str, str]) -> dict[str, obje
         "/api/v1/finetune-jobs",
         headers=headers,
         json={
-            "train_split": "evals/datasets/hotpotqa_train_1000.jsonl",
-            "eval_split": "evals/datasets/hotpotqa_dev_100.jsonl",
+            "train_split": "hotpotqa_train_1000",
+            "eval_split": "hotpotqa_dev_100",
         },
     )
     if resp.status_code == 503:
