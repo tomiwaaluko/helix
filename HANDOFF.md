@@ -5,6 +5,50 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.5 review fixes)
+
+**Timestamp:** 2026-12-15 12:41 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8f24985 Address PR review: one training per pod, safe job_id, Redis blips
+```
+```
+On branch fm/helix-promotion-parity
+Your branch is ahead of 'origin/fm/helix-promotion-parity' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix the review findings on the S2.5 PR (https://github.com/tomiwaaluko/helix/pull/8).
+All six are fixed on the same branch.
+
+**What shipped:**
+- `_TRAINING_SLOTS = asyncio.Semaphore(1)` around training and promotion in `_run_finetune_job`.
+  `RemoteEngine` starts every acked task with no limit, and the old blocking call was the only
+  thing keeping trainings one at a time (ISSUES.md).
+- `promotion_lock` logs any `RedisError` from renewal (and keeps retrying) and from release,
+  instead of raising after the swap.
+- `job_id` must parse as a UUID before it becomes a path, since that dir is `rmtree`'d.
+- `_warm_models` loads both embedders and the reranker in a thread before the lock is taken.
+- Candidate points carry `alias`. `prune_candidates(adapter, alias=...)` only touches that
+  alias's candidates; this supersedes "newest 3 stamped candidates" in the entry below.
+- Tests: canary/lock/warm-up ordering, sentinel backends, one training at a time, UUID refusal,
+  Redis blip after the swap, the index fn stamping `alias` and `indexed_at`. Each new guard was
+  checked by mutating the code: the guarded test fails.
+
+**What's next:** unchanged (S2.1 → S2.3 → S2.4, then S3.1).
+
+**Open questions / gotchas:**
+- The worker canary still uses the default `top_k=10` and ignores `HELIX_TOP_K`, while the CLI
+  passes `--top-k`. Both default to 10.
+- If promotion raises, the local checkpoint is kept (it is only deleted after upload).
+- The test of the module-level semaphore patches in a fresh `Semaphore`. A module-level asyncio
+  primitive binds to the first event loop that waits on it.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.5 promotion/training parity)
 
 **Timestamp:** 2026-12-15 12:20 EST
