@@ -15,7 +15,7 @@ M9b shipped the production failure miner: `POST /api/v1/finetune-jobs` creates a
 row, dispatches a NATS task, the worker runs mine → train → promote, and the gRPC `CompleteTask`
 hook (`FinalizeFinetuneJob`) writes the outcome back to Postgres.
 
-The `embedding_jobs` table (`migrations/202606150001_initial_schema.sql`) has existed since M1 but
+The `embedding_jobs` table (`migrations/202606150001_initial_schema.up.sql`) has existed since M1 but
 **is never written in production**:
 
 - `create_embedding_job` exists only on `SqliteStore` (`worker/helix/runtime/sqlite_store.py`).
@@ -85,7 +85,7 @@ checkpoints — **deferred**; the column already supports them.
 
 ### 1. Migration
 
-- `migrations/202606160002_embedding_jobs_finetune_link.sql` — add `finetune_job_id` column + index.
+- `migrations/202606160002_embedding_jobs_finetune_link.up.sql` — add `finetune_job_id` column + index.
 
 ### 2. Go store — `internal/store/embedding.go` (NEW)
 

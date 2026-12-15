@@ -202,7 +202,7 @@ proto:
 
 `migrations/` — timestamp-prefixed, up-only, as per conventions.
 
-### 4.1  `202606150001_initial_schema.sql`
+### 4.1  `202606150001_initial_schema.up.sql`
 
 Covers the 10 tables from `docs/data-model.md`. Only tables needed in M1 listed
 explicitly; the rest (datasets, evals, failure_cases, embedding_jobs) are created
@@ -471,7 +471,7 @@ Implementation must proceed in this order due to hard dependencies:
 
 1. **Proto files** — `proto/helix/v1/types.proto`, `orchestrator.proto`. No code before these are signed off.
 2. **`make proto` target** — verify stubs generate cleanly in Go and Python.
-3. **Migration 001** — `migrations/202606150001_initial_schema.sql`. Sign off on DDL before any Go code references it.
+3. **Migration 001** — `migrations/202606150001_initial_schema.up.sql`. Sign off on DDL before any Go code references it.
 4. **Docker Compose** — add Postgres + NATS; verify `make dev` boots clean.
 5. **Go orchestrator skeleton** — `cmd/orchestrator/main.go`, config, migration runner, health endpoint.
 6. **Go gRPC server** — implement `RegisterWorker`, `Heartbeat`, `CompleteTask`, `Checkpoint`.
@@ -493,7 +493,7 @@ Steps 1–4 are plan-phase deliverables (no code). Steps 5–13 are implementati
 M1 is done when:
 
 - [ ] `proto/helix/v1/` is committed and stubs regenerate cleanly (`make proto`).
-- [ ] `migrations/202606150001_initial_schema.sql` is committed and idempotent.
+- [ ] `migrations/202606150001_initial_schema.up.sql` is committed and idempotent.
 - [ ] `make dev` boots Qdrant + Postgres + NATS in one command.
 - [ ] `make build` produces `bin/orchestrator`.
 - [ ] `make test-integration` passes end-to-end: run submitted via REST, worker

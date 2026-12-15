@@ -5,6 +5,65 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (migration runner fix)
+
+**Timestamp:** 2026-12-15 11:25 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+59e5458 fix: address PR review on migration runner fix
+```
+```
+On branch fm/helix-fix-migrations
+Your branch is ahead of 'origin/fm/helix-fix-migrations' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Make the orchestrator's golang-migrate runner actually apply `migrations/`.
+Done; one PR on `fm/helix-fix-migrations`.
+
+**What shipped:**
+- The four Postgres migrations are renamed `*.sql` → `*.up.sql` (`git mv`, contents unchanged);
+  golang-migrate silently skipped them, so startup died with `first .: file does not exist`.
+- `cmd/orchestrator/main_test.go` `TestMigrationFilenames`: every file in `migrations/` must parse
+  as a golang-migrate up migration. `cmd/orchestrator/migrate_integration_test.go`
+  `TestRunMigrations_FreshDatabase` runs the real `runMigrations` twice into a throwaway schema and
+  checks `schema_migrations` = newest version, `dirty=false`. `make test-integration` now includes
+  `./cmd/...`.
+- Path/naming references updated in AGENTS.md, docs/ (PROJECT, data-model, m1/m9b/m10 plans),
+  ISSUES.md; the fixed ISSUES.md entry is removed.
+
+**Hand-migrated databases need a baseline** (also in `docs/data-model.md` "Migration policy").
+A DB built with `psql -f` has no `schema_migrations`; the orchestrator re-runs the first migration,
+fails with `type "run_status" already exists`, and leaves `202606150001, dirty=t`. Fix once
+(use the newest version actually applied if not all four were):
+```sql
+CREATE TABLE IF NOT EXISTS schema_migrations (version bigint NOT NULL PRIMARY KEY, dirty boolean NOT NULL);
+TRUNCATE schema_migrations;
+INSERT INTO schema_migrations (version, dirty) VALUES (202612150001, false);
+```
+Verified locally: fresh DB → `migrations applied`; hand-migrated DB fails, then starts after this SQL.
+
+**What's next:** cancelled finetune runs still leave `finetune_jobs`/`embedding_jobs` without a
+final status; design-level audit items (C1–C4, H2, H3, H6, H8) need written plans.
+
+**Open questions / gotchas:**
+- `runMigrations` reads `file://migrations` relative to the working directory, so any orchestrator
+  image must ship `migrations/` next to its working dir. There are still no Dockerfiles.
+- `infra/helm/README.md` and `NOTES.txt` suggest `/app/orchestrator migrate`; no such subcommand
+  exists (migrations run at startup only).
+- `golangci-lint` was not available locally; `go vet` + `gofmt` were run instead.
+- CI runs no Go tests (`.github/workflows/` has only `helm-lint.yml` and `holdout-guard.yml`), so
+  `TestMigrationFilenames` only guards local `make test` runs. Follow-up: a CI job running
+  `go test ./cmd/... ./internal/... ./gen/...`.
+- PR review follow-up (same PR): the integration test now drops its schema before closing the
+  connection (it leaked one per run), duplicate migration versions fail `TestMigrationFilenames`,
+  the ISSUES.md entry is kept and marked fixed, and the migration lists include `202612150001`.
+
+---
+
 ## 2026-12-15 — Devin → next session (gap-audit small bugs)
 
 **Timestamp:** 2026-12-15 01:13 EST

@@ -35,7 +35,7 @@ GET /api/v1/finetune-jobs/{job_id}  → detail (per-phase timing, metrics)
 
 ### 1. Postgres migration
 
-New migration: `migrations/202606160001_finetune_jobs.sql`
+New migration: `migrations/202606160001_finetune_jobs.up.sql`
 
 ```sql
 CREATE TABLE finetune_jobs (

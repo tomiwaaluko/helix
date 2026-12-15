@@ -160,7 +160,7 @@
 
 ## Pipeline / design traps
 
-### Orchestrator migration runner finds no migration files (unfixed)
+### Orchestrator migration runner finds no migration files (fixed)
 
 - **Date / session:** 2026-12-15, Devin
 - **Symptom:** Running golang-migrate over `migrations/` (as `cmd/orchestrator/main.go`
@@ -169,11 +169,16 @@
 - **Root cause:** golang-migrate's file source only matches `<version>_<title>.up.sql`
   (`source.Regex`); every Postgres migration here is named `<version>_<title>.sql`, so the
   source holds zero migrations and `m.Up()` returns `os.ErrNotExist`, not `ErrNoChange`.
-- **Fix:** none yet (out of scope for the small-bugs PR; renaming or switching the runner needs a
-  decision because applied DBs track versions). The store integration test applies
-  `migrations/*.sql` in order into a throwaway schema instead of using golang-migrate.
-- **Guard:** none. A test that runs `runMigrations` against Postgres would catch it.
-- **Watch for:** "migrations failed" / "file does not exist" in orchestrator startup logs.
+- **Fix:** the Postgres migrations are renamed to `*.up.sql` (contents unchanged). Databases
+  migrated by hand need a one-time `schema_migrations` baseline row; the SQL is in
+  `docs/data-model.md` "Migration policy".
+- **Guard:** `cmd/orchestrator/main_test.go` `TestMigrationFilenames` (every file parses as an up
+  migration, no duplicate versions; `make test`) and `cmd/orchestrator/migrate_integration_test.go`
+  `TestRunMigrations_FreshDatabase` (real `runMigrations` on a fresh schema; `make test-integration`).
+- **Watch for:** "migrations failed" / "file does not exist" in orchestrator startup logs (a
+  misnamed file). On a hand-migrated DB without the baseline: `type "run_status" already exists`
+  on first start, then `Dirty database version 202606150001. Fix and force version.` on every
+  restart; apply the baseline SQL.
 
 ### Store SQL referenced columns and enum values that do not exist
 
@@ -184,7 +189,7 @@
 - **Root cause:** `internal/store` had no tests against a real Postgres, so SQL written against an
   imagined schema (`embedding_jobs.run_id`, `updated_at`) and an unpadded `%x%x` "UUID" shipped.
 - **Fix:** phase update joins `finetune_jobs.run_id` → `embedding_jobs.finetune_job_id`; migration
-  `202612150001_embedding_job_outcome_statuses.sql`; worker IDs from `gen_random_uuid()`.
+  `202612150001_embedding_job_outcome_statuses.up.sql`; worker IDs from `gen_random_uuid()`.
 - **Guard:** `internal/store/store_integration_test.go` (`-tags integration`, needs `DATABASE_URL`;
   wired into `make test-integration`).
 - **Watch for:** new store SQL without a matching integration test.

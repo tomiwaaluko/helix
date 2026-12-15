@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Fix: orchestrator migrations never ran.** golang-migrate only loads `*.up.sql`, so
+  `runMigrations` found nothing and the orchestrator exited at startup with
+  `first .: file does not exist`. Postgres migrations are renamed to `*.up.sql` (contents
+  unchanged). New guards: `TestMigrationFilenames` (unit) and `TestRunMigrations_FreshDatabase`
+  (`-tags integration`, now part of `make test-integration`). Databases migrated by hand need a
+  `schema_migrations` baseline row; see `docs/data-model.md` "Migration policy".
+
 - **Fix: small production bugs from the gap audit.** Worker IDs now come from
   `gen_random_uuid()` (the unpadded `%x%x` ID was rejected as a UUID ~23.5% of the time) and
   generated run trace IDs are 32-hex W3C IDs. Unauthenticated `GET /healthz` for the Helm probes.
