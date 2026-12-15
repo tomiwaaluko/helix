@@ -20,9 +20,12 @@ build real ``Embedder`` instances lazily (model loading deferred to first call).
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import random
 import statistics
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -42,6 +45,9 @@ RetrieveFn = Callable[[str, str, int], Awaitable[list[str]]]
 
 _POINT_NAMESPACE = uuid.UUID("a4f0c8d2-6b1e-4e3a-9c7d-0e1f2a3b4c5d")
 ACTIVE_ALIAS = "corpus.active"
+_CANDIDATE_PREFIX = "corpus.candidate."
+
+logger = logging.getLogger(__name__)
 
 
 def _load_jsonl(path: str) -> list[dict[str, Any]]:
@@ -77,7 +83,36 @@ class PromoteResult:
 
 def candidate_collection(job_id: str) -> str:
     """Canonical name for the candidate Qdrant collection."""
-    return f"corpus.candidate.{job_id}"
+    return f"{_CANDIDATE_PREFIX}{job_id}"
+
+
+async def prune_candidates(adapter: QdrantAdapter, *, alias: str, keep: int = 3) -> list[str]:
+    """Delete ``alias``'s candidate collections beyond the ``keep`` most recently indexed.
+
+    Only candidates stamped with ``alias`` are considered, so a caller holding the
+    per-alias promotion lock never races another alias's evaluation. Never deletes a
+    collection that any alias points at (a promoted candidate is live). Collections
+    without an ``indexed_at`` stamp (pre-stamp or still empty) are left alone, since
+    their age is unknown. Returns the deleted names.
+    """
+    targets = await adapter.alias_targets()
+    stamped: list[tuple[float, str]] = []
+    for name in await adapter.collection_names():
+        if not name.startswith(_CANDIDATE_PREFIX) or name in targets:
+            continue
+        payload = await adapter.first_payload(name)
+        if (
+            payload
+            and payload.get("alias") == alias
+            and isinstance(payload.get("indexed_at"), int | float)
+        ):
+            stamped.append((float(payload["indexed_at"]), name))
+    stamped.sort(reverse=True)
+    doomed = [name for _, name in stamped[keep:]]
+    for name in doomed:
+        await adapter.delete_collection(name)
+        logger.info("pruned archived candidate collection %s", name)
+    return doomed
 
 
 def _gold_doc_ids(example: Example) -> set[str]:
@@ -116,6 +151,7 @@ def _make_default_index_fn(
     checkpoint_dir: str,
     adapter: QdrantAdapter,
     config: PromoteConfig,
+    alias: str,
 ) -> IndexFn:
     """Real backend: embed corpus with candidate model and upsert into collection."""
 
@@ -134,7 +170,13 @@ def _make_default_index_fn(
             for doc in docs
             for chunk in chunk_document(str(doc["id"]), str(doc["text"]), str(doc["source"]))
         ]
-        vectors = embedder.embed_documents([c.text for c in chunks]) if chunks else []
+        # Corpus embedding is minutes of CPU/GPU work: keep the event loop (heartbeats) free.
+        vectors = (
+            await asyncio.to_thread(embedder.embed_documents, [c.text for c in chunks])
+            if chunks
+            else []
+        )
+        indexed_at = time.time()
         points = [
             Point(
                 id=str(uuid.uuid5(_POINT_NAMESPACE, c.chunk_id)),
@@ -144,6 +186,9 @@ def _make_default_index_fn(
                     "chunk_id": c.chunk_id,
                     "text": c.text,
                     "source": c.source,
+                    # alias + indexed_at scope and order candidates for prune_candidates
+                    "alias": alias,
+                    "indexed_at": indexed_at,
                 },
             )
             for c, v in zip(chunks, vectors, strict=True)
@@ -157,6 +202,7 @@ def _make_default_index_fn(
 def _make_default_retrieve_fn(
     checkpoint_dir: str,
     adapter: QdrantAdapter,
+    candidate: str,
 ) -> RetrieveFn:
     """Real backend: embed query with the appropriate model and search the collection."""
     from helix.tools.embedder import Embedder
@@ -166,12 +212,10 @@ def _make_default_retrieve_fn(
     candidate_embedder = Embedder(model_name=checkpoint_dir)
 
     async def _retrieve(query: str, collection: str, k: int) -> list[str]:
-        if collection == ACTIVE_ALIAS:
-            vec = baseline_embedder.embed_queries([query])[0]
-            results = await adapter.search(vec, top_k=k)
-        else:
-            vec = candidate_embedder.embed_queries([query])[0]
-            results = await adapter.search_in(collection, vec, top_k=k)
+        # Route on the candidate name, not ACTIVE_ALIAS, so any active_alias works.
+        embedder = candidate_embedder if collection == candidate else baseline_embedder
+        vec = embedder.embed_queries([query])[0]
+        results = await adapter.search_in(collection, vec, top_k=k)
         return [str(r.payload.get("doc_id", "")) for r in results]
 
     return _retrieve
@@ -184,7 +228,7 @@ async def promote_candidate(
     job_id: str,
     *,
     adapter: QdrantAdapter,
-    store: SqliteStore,
+    store: SqliteStore | None = None,
     config: PromoteConfig | None = None,
     index_fn: IndexFn | None = None,
     retrieve_fn: RetrieveFn | None = None,
@@ -195,8 +239,9 @@ async def promote_candidate(
     Raises ``ValueError`` when ``examples`` is empty — there is nothing to measure.
 
     The ``active_alias`` (default ``corpus.active``) is swapped to the candidate collection
-    only when ``after.mean > before.mean``.  The job record in ``store`` is updated to
-    ``promoted`` or ``archived`` with full CI metrics regardless of outcome.
+    only when ``after.mean > before.mean``.  When a ``store`` is given (the CLI), its job
+    record is updated to ``promoted`` or ``archived`` with full CI metrics regardless of
+    outcome; the worker passes none and reports the result through ``CompleteTask``.
     """
     if not examples:
         raise ValueError("promote_candidate requires at least one example")
@@ -206,10 +251,11 @@ async def promote_candidate(
     corpus = str(corpus_path)
     coll = candidate_collection(job_id)
 
-    _index = index_fn or _make_default_index_fn(ckpt, adapter, cfg)
-    _retrieve = retrieve_fn or _make_default_retrieve_fn(ckpt, adapter)
+    _index = index_fn or _make_default_index_fn(ckpt, adapter, cfg, active_alias)
+    _retrieve = retrieve_fn or _make_default_retrieve_fn(ckpt, adapter, coll)
 
-    await store.update_embedding_job(job_id, status="evaluating")
+    if store is not None:
+        await store.update_embedding_job(job_id, status="evaluating")
 
     # Step 1: index corpus with candidate model (does not touch corpus.active)
     await _index(corpus, coll)
@@ -243,12 +289,12 @@ async def promote_candidate(
         "after": after_ci,
         "delta_mean": round(delta, 6),
     }
-    artifact_uri = f"data/models/{job_id}" if promoted else None
-    await store.update_embedding_job(
-        job_id,
-        status=status,
-        metrics=metrics,
-        artifact_uri=artifact_uri,
-    )
+    if store is not None:
+        await store.update_embedding_job(
+            job_id,
+            status=status,
+            metrics=metrics,
+            artifact_uri=ckpt if promoted else None,
+        )
 
     return PromoteResult(job_id=job_id, status=status, collection=coll, metrics=metrics)

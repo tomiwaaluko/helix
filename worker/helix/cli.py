@@ -40,15 +40,14 @@ from helix.logging import SpanLogger
 from helix.rag.chunker import Chunk, TokenCounter, chunk_document
 from helix.rag.indexer import IndexResult, index_corpus
 from helix.rag.miner.miner import mine_failures, mine_from_clickhouse, to_store_row
+from helix.rag.promotion.backends import build_promotion_backends
 from helix.rag.promotion.promote import (
-    IndexFn,
     PromoteConfig,
-    RetrieveFn,
     candidate_collection,
     promote_candidate,
 )
 from helix.rag.retriever import HybridRetriever
-from helix.rag.trainer.train import TrainConfig, train_embedding
+from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainConfig, train_embedding
 from helix.rag.trainer.train import TrainFn as _TrainFn
 from helix.rag.trainer.triplets import build_triplets
 from helix.runtime.sqlite_store import SqliteStore
@@ -127,52 +126,6 @@ def _build_store(db_path: str) -> SqliteStore:
 def _train_backend() -> _TrainFn | None:
     """``None`` runs the real sentence-transformers fit; tests inject a stub."""
     return None
-
-
-def _build_promotion_backends(
-    *,
-    checkpoint_dir: str,
-    adapter: QdrantAdapter,
-    candidate_collection: str,
-    bm25_path: str,
-    top_k: int,
-    span_logger: SpanLogger,
-) -> tuple[IndexFn | None, RetrieveFn | None]:
-    """Return (index_fn, retrieve_fn) for the promotion canary.
-
-    The canary runs the *full hybrid pipeline* (dense + BM25 + rerank) so the
-    promotion decision reflects end-to-end retrieval, not dense recall in
-    isolation: a candidate that improves dense recall but is washed out by the
-    reranker should not be promoted. Both arms share the BM25 index and reranker
-    (model-independent); only the dense embedder and its target collection differ:
-
-    * ``corpus.active`` → base embedder over the live alias (matches ``make eval``).
-    * candidate collection → the fine-tuned checkpoint over its fresh collection.
-
-    Returns ``None`` for ``index_fn`` so promotion re-embeds the corpus with the
-    candidate model via its default indexer; only retrieval is overridden here.
-    """
-    bm25 = BM25Index.load(bm25_path)
-    reranker = _build_reranker()
-    base_retriever = HybridRetriever(
-        _build_embedder(span_logger), adapter, bm25, reranker, span_logger=span_logger
-    )
-    candidate_retriever = HybridRetriever(
-        _build_candidate_embedder(checkpoint_dir, span_logger),
-        adapter.for_collection(candidate_collection),
-        bm25,
-        reranker,
-        span_logger=span_logger,
-    )
-
-    async def _retrieve(query: str, collection: str, k: int) -> list[str]:
-        retriever = candidate_retriever if collection == candidate_collection else base_retriever
-        docs = await retriever.retrieve(query, top_k=k)
-        # Doc-level, order-preserving dedup — matches how the workflow builds
-        # Answer.metadata["retrieved_doc_ids"], so recall is measured identically.
-        return list(dict.fromkeys(doc.id for doc in docs))
-
-    return None, _retrieve
 
 
 # --- Shared helpers ----------------------------------------------------------
@@ -439,7 +392,8 @@ async def _finetune(
                 return FinetuneResult(
                     job_id, "no_triplets", len(cases), 0, None, None, failures_skipped=skipped
                 )
-            train_embedding(
+            await asyncio.to_thread(
+                train_embedding,
                 triplets,
                 output_dir,
                 base_model=base_model,
@@ -452,12 +406,13 @@ async def _finetune(
 
             # --- Phase 3: promote — canary-eval on the dev split, swap on lift ---
             eval_dataset = load_dataset(eval_dataset_path)
-            index_fn, retrieve_fn = _build_promotion_backends(
-                checkpoint_dir=output_dir,
+            index_fn, retrieve_fn = build_promotion_backends(
+                base_embedder=_build_embedder(span_logger),
+                candidate_embedder=_build_candidate_embedder(output_dir, span_logger),
+                reranker=_build_reranker(),
                 adapter=adapter,
                 candidate_collection=candidate_collection(job_id),
                 bm25_path=bm25_path,
-                top_k=top_k,
                 span_logger=span_logger,
             )
             promote_result = await promote_candidate(
@@ -646,16 +601,18 @@ def eval(
 @click.option("--top-k", default=10, show_default=True, type=int)
 @click.option("--model", default=None, help="Override the LLM (default LiteLLM model).")
 @click.option("--base-model", default="nomic-ai/nomic-embed-text-v1.5", show_default=True)
-@click.option("--models-dir", default=DEFAULT_MODELS_DIR, show_default=True)
+@click.option(
+    "--models-dir",
+    default=DEFAULT_MODELS_DIR,
+    show_default=True,
+    envvar="HELIX_MODELS_DIR",
+    type=click.Path(file_okay=False, resolve_path=True),
+)
 @click.option("--db", "db_path", default=DEFAULT_DB_PATH, show_default=True)
-@click.option("--epochs", default=3, show_default=True, type=int)
-# batch_size=4 keeps MultipleNegativesRankingLoss training within the slice's
-# 15 GB CPU box: peak RSS scales with batch_size * (anchor+positive+negatives) *
-# seq_len * layers, and 16 OOM-killed the run mid-fit (~16 GB). 4 peaks ~7 GB.
-# Raise it on a GPU / larger-memory host where headroom allows.
-@click.option("--batch-size", default=4, show_default=True, type=int)
-@click.option("--lr", default=2e-5, show_default=True, type=float)
-@click.option("--seed", default=0, show_default=True, type=int)
+@click.option("--epochs", default=DEFAULT_TRAIN_CONFIG.epochs, show_default=True, type=int)
+@click.option("--batch-size", default=DEFAULT_TRAIN_CONFIG.batch_size, show_default=True, type=int)
+@click.option("--lr", default=DEFAULT_TRAIN_CONFIG.lr, show_default=True, type=float)
+@click.option("--seed", default=DEFAULT_TRAIN_CONFIG.seed, show_default=True, type=int)
 @click.option("--no-cache", is_flag=True, help="Disable the LLM response cache.")
 @click.option("--spans", default=None, help="Span JSONL path (default data/spans.jsonl).")
 @click.option(

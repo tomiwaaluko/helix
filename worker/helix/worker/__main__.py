@@ -14,13 +14,17 @@ and reports completion via gRPC CompleteTask.
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import logging
 import os
+import shutil
+import sys
 import tarfile
-import tempfile
+import traceback
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -28,12 +32,18 @@ from helix import configure_redis
 from helix.eval.harness import load_dataset
 from helix.logging import SpanLogger
 from helix.rag.miner.miner import FailureCase, mine_from_clickhouse
-from helix.rag.promotion.promote import promote_candidate
+from helix.rag.promotion.backends import build_promotion_backends
+from helix.rag.promotion.lock import promotion_lock
+from helix.rag.promotion.promote import (
+    PromoteResult,
+    candidate_collection,
+    promote_candidate,
+    prune_candidates,
+)
 from helix.rag.retriever import HybridRetriever
-from helix.rag.trainer.train import TrainConfig, TrainResult, train_embedding
+from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainResult, train_embedding
 from helix.rag.trainer.triplets import build_triplets
 from helix.runtime.remote_engine import RemoteEngine, emit_task_checkpoint
-from helix.runtime.sqlite_store import SqliteStore
 from helix.tools.blob import BlobStore
 from helix.tools.bm25 import BM25Index
 from helix.tools.llm_cache import LLMCache
@@ -41,6 +51,12 @@ from helix.tools.qdrant_adapter import QdrantAdapter
 from helix.tools.rate_limit import RedisRateLimiter
 from helix.tools.redis_conn import get_redis
 from helix.workflows.deep_research import ResearchDeps, deep_research, using_research_deps
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
+
+    from helix.tools.embedder import Embedder
+    from helix.tools.reranker import Reranker
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,6 +66,10 @@ logger = logging.getLogger("helix.worker")
 
 # Absolute and independent of both the CWD and the install layout; the chart overrides it.
 DEFAULT_MODELS_DIR = str(Path.home() / ".helix" / "models")
+
+# One fit (~7 GB peak) per pod: RemoteEngine starts every acked task at once, so training
+# and the candidate corpus embed are capped here (the finetune pool limit is 8Gi).
+_TRAINING_SLOTS = asyncio.Semaphore(1)
 
 
 def _build_deps(
@@ -129,6 +149,72 @@ async def _upload_artifact(output_dir: str, job_id: str) -> str | None:
     return uri
 
 
+def _warm_models(embedders: tuple[Embedder, ...], reranker: Reranker) -> None:
+    """Force the lazy model loads (blocking; run via ``asyncio.to_thread``)."""
+    for embedder in embedders:
+        embedder.embed_queries(["warmup"])
+    reranker.rerank("warmup", ["warmup"])
+
+
+async def _promote_job(
+    *,
+    job_id: str,
+    output_dir: str,
+    eval_split: str,
+    corpus_alias: str,
+    bm25_path: str,
+    redis: Redis | None,
+    span_logger: SpanLogger,
+) -> PromoteResult:
+    """Canary-evaluate and maybe promote. The canary models live only in this frame."""
+    from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
+
+    qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
+    corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
+    eval_examples = load_dataset(eval_split)
+    adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
+    async with adapter:
+        base_embedder = _build_embedder(span_logger)
+        candidate_embedder = _build_candidate_embedder(output_dir, span_logger)
+        reranker = _build_reranker()
+        # Cold model loads take tens of seconds: do them off the loop and before the lock,
+        # so neither heartbeats nor the Redis lease stall while the lock is held.
+        await asyncio.to_thread(_warm_models, (base_embedder, candidate_embedder), reranker)
+        index_fn, retrieve_fn = build_promotion_backends(
+            base_embedder=base_embedder,
+            candidate_embedder=candidate_embedder,
+            reranker=reranker,
+            adapter=adapter,
+            candidate_collection=candidate_collection(job_id),
+            bm25_path=bm25_path,
+            span_logger=span_logger,
+        )
+        async with promotion_lock(corpus_alias, redis):
+            result = await promote_candidate(
+                checkpoint_dir=output_dir,
+                corpus_path=corpus_path,
+                examples=eval_examples,
+                job_id=job_id,
+                adapter=adapter,
+                index_fn=index_fn,
+                retrieve_fn=retrieve_fn,
+                active_alias=corpus_alias,
+            )
+            try:
+                await prune_candidates(adapter, alias=corpus_alias)
+            except Exception:  # cleanup must not fail a job whose promotion already landed
+                logger.exception("finetune_job %s: pruning candidate collections failed", job_id)
+    return result
+
+
+def _release_models() -> None:
+    """Free the canary models (GBs) before the next training is admitted."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 async def _run_finetune_job(
     *,
     job_id: str,
@@ -137,6 +223,8 @@ async def _run_finetune_job(
     corpus_alias: str = "corpus.active",
     ch_http_url: str | None = None,
     models_dir: str = DEFAULT_MODELS_DIR,
+    bm25_path: str = "data/bright_bm25_index.pkl",
+    redis: Redis | None = None,
     span_logger: SpanLogger,
 ) -> dict[str, Any]:
     """Run the mine → train → promote pipeline for a production finetune job.
@@ -144,6 +232,8 @@ async def _run_finetune_job(
     Returns a dict compatible with FinetuneTaskOutput (Go store) so the gRPC
     CompleteTask hook can update finetune_jobs in Postgres.
     """
+    # job_id is task input and names the dir rmtree'd below: only a UUID may reach a path.
+    job_id = str(uuid.UUID(job_id))
     output_dir = str(Path(models_dir) / job_id)
 
     # Phase 1: mine failures from ClickHouse.
@@ -181,36 +271,38 @@ async def _run_finetune_job(
             "triplets": 0,
         }
 
-    train_result: TrainResult = train_embedding(triplets, output_dir, config=TrainConfig())
-    logger.info(
-        "finetune_job %s: trained %d triplets → %s",
-        job_id,
-        train_result.triplets_count,
-        output_dir,
-    )
-
-    # Phase 3: promote — use a throw-away SQLiteStore for the canary step.
-    await emit_task_checkpoint("evaluating")
-    # The promotion outcome is returned; Postgres finetune_jobs is updated by
-    # the orchestrator's CompleteTask hook, not from here.
-    tmp_db = str(Path(tempfile.mkdtemp()) / f"finetune-{job_id}.db")
-    async with SqliteStore(tmp_db) as store:
-        await store.create_embedding_job("nomic-ai/nomic-embed-text-v1.5", {})
-        qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
-        adapter = QdrantAdapter(
-            url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger
+    async with _TRAINING_SLOTS:
+        # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
+        train_result: TrainResult = await asyncio.to_thread(
+            train_embedding, triplets, output_dir, config=DEFAULT_TRAIN_CONFIG
         )
-        eval_examples = load_dataset(eval_split)
-
-        corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
-        promote_result = await promote_candidate(
-            checkpoint_dir=output_dir,
-            corpus_path=corpus_path,
-            examples=eval_examples,
-            job_id=job_id,
-            adapter=adapter,
-            store=store,
+        logger.info(
+            "finetune_job %s: trained %d triplets → %s",
+            job_id,
+            train_result.triplets_count,
+            output_dir,
         )
+
+        # Phase 3: promote with the same hybrid canary as `helix finetune`.
+        # The promotion outcome is returned; Postgres finetune_jobs is updated by
+        # the orchestrator's CompleteTask hook, not from here.
+        await emit_task_checkpoint("evaluating")
+        try:
+            promote_result = await _promote_job(
+                job_id=job_id,
+                output_dir=output_dir,
+                eval_split=eval_split,
+                corpus_alias=corpus_alias,
+                bm25_path=bm25_path,
+                redis=redis,
+                span_logger=span_logger,
+            )
+        except BaseException as exc:
+            # The traceback pins _promote_job's frame and with it the canary models.
+            traceback.clear_frames(exc.__traceback__)
+            raise
+        finally:
+            _release_models()
 
     before = promote_result.metrics.get("before", {}).get("mean", 0.0)
     after = promote_result.metrics.get("after", {}).get("mean", 0.0)
@@ -224,6 +316,8 @@ async def _run_finetune_job(
 
     # Upload the trained checkpoint to MinIO (no-op when S3 is unconfigured).
     artifact_uri = await _upload_artifact(output_dir, job_id)
+    if artifact_uri is not None:
+        await asyncio.to_thread(shutil.rmtree, output_dir, ignore_errors=True)
 
     result: dict[str, Any] = {
         "job_id": job_id,
@@ -256,7 +350,12 @@ async def _run_finetune_job(
 @click.option("--collection", default="corpus.active", envvar="HELIX_COLLECTION")
 @click.option("--top-k", default=10, type=int, envvar="HELIX_TOP_K")
 @click.option("--model", default=None, envvar="HELIX_DEFAULT_MODEL")
-@click.option("--models-dir", default=DEFAULT_MODELS_DIR, envvar="HELIX_MODELS_DIR")
+@click.option(
+    "--models-dir",
+    default=DEFAULT_MODELS_DIR,
+    envvar="HELIX_MODELS_DIR",
+    type=click.Path(file_okay=False, resolve_path=True),
+)
 def main(
     orchestrator: str,
     nats_url: str,
@@ -342,6 +441,8 @@ async def _run(
             corpus_alias=str(kw.get("corpus_alias", "corpus.active")),
             ch_http_url=ch_http_url,
             models_dir=models_dir,
+            bm25_path=bm25_path,
+            redis=redis,
             span_logger=span_logger,
         )
 

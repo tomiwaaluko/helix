@@ -38,7 +38,11 @@ class TrainConfig:
     """Fine-tune hyperparameters (mirrors data-model.md embedding_jobs.config)."""
 
     lr: float = 2e-5
-    batch_size: int = 16
+    # batch_size=4 keeps MultipleNegativesRankingLoss training within the slice's
+    # 15 GB CPU box: peak RSS scales with batch_size * (anchor+positive+negatives) *
+    # seq_len * layers, and 16 OOM-killed the run mid-fit (~16 GB). 4 peaks ~7 GB.
+    # Raise it on a GPU / larger-memory host where headroom allows (ISSUES.md).
+    batch_size: int = 4
     epochs: int = 3
     loss: str = "info_nce"
     negatives_per_query: int = 4
@@ -47,6 +51,10 @@ class TrainConfig:
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+# Shared by the CLI (`helix finetune`) and the production finetune worker.
+DEFAULT_TRAIN_CONFIG = TrainConfig()
 
 
 @dataclass

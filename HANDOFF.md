@@ -5,6 +5,132 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.5: free canary models; merged master)
+
+**Timestamp:** 2026-12-15 13:32 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+4d2e51f Free canary models before the next training is admitted
+```
+```
+On branch fm/helix-promotion-parity
+Your branch is ahead of 'origin/fm/helix-promotion-parity' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix the external P2 on https://github.com/tomiwaaluko/helix/pull/8. Done.
+
+**What shipped:**
+- Merged `origin/master` (PR 7) into the branch with a merge commit, so no force-push was needed.
+  The worker `--models-dir` keeps master's default `~/.helix/models` and this branch's
+  `resolve_path`. `_run(models_dir)` is required, as on master.
+- The canary (embedders, reranker, retrieve closure, BM25) moved into `_promote_job`. Its frame
+  ends inside `_TRAINING_SLOTS`. On failure `traceback.clear_frames` drops the frames the
+  exception pins. `_release_models()` (gc, plus `torch.cuda.empty_cache()` when CUDA is present)
+  runs before the slot is released.
+- Test `test_canary_models_are_released_before_the_training_slot[success|failure]`: weakrefs to
+  the three models must be dead when the slot's `release()` runs. It fails (3 alive) on the
+  previous worker code, and the failure case also fails without `clear_frames`.
+
+**What's next:** unchanged.
+
+**Open questions / gotchas:**
+- Tests must not use `MagicMock` for anything that receives the models: mocks record their
+  call args, and those keep the models alive. The release test uses plain functions.
+
+---
+
+## 2026-12-15 — Devin → next session (S2.5 review fixes)
+
+**Timestamp:** 2026-12-15 12:41 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8f24985 Address PR review: one training per pod, safe job_id, Redis blips
+```
+```
+On branch fm/helix-promotion-parity
+Your branch is ahead of 'origin/fm/helix-promotion-parity' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix the review findings on the S2.5 PR (https://github.com/tomiwaaluko/helix/pull/8).
+All six are fixed on the same branch.
+
+**What shipped:**
+- `_TRAINING_SLOTS = asyncio.Semaphore(1)` around training and promotion in `_run_finetune_job`.
+  `RemoteEngine` starts every acked task with no limit, and the old blocking call was the only
+  thing keeping trainings one at a time (ISSUES.md).
+- `promotion_lock` logs any `RedisError` from renewal (and keeps retrying) and from release,
+  instead of raising after the swap.
+- `job_id` must parse as a UUID before it becomes a path, since that dir is `rmtree`'d.
+- `_warm_models` loads both embedders and the reranker in a thread before the lock is taken.
+- Candidate points carry `alias`. `prune_candidates(adapter, alias=...)` only touches that
+  alias's candidates; this supersedes "newest 3 stamped candidates" in the entry below.
+- Tests: canary/lock/warm-up ordering, sentinel backends, one training at a time, UUID refusal,
+  Redis blip after the swap, the index fn stamping `alias` and `indexed_at`. Each new guard was
+  checked by mutating the code: the guarded test fails.
+
+**What's next:** unchanged (S2.1 → S2.3 → S2.4, then S3.1).
+
+**Open questions / gotchas:**
+- The worker canary still uses the default `top_k=10` and ignores `HELIX_TOP_K`, while the CLI
+  passes `--top-k`. Both default to 10.
+- If promotion raises, the local checkpoint is kept (it is only deleted after upload).
+- The test of the module-level semaphore patches in a fresh `Semaphore`. A module-level asyncio
+  primitive binds to the first event loop that waits on it.
+
+---
+
+## 2026-12-15 — Devin → next session (S2.5 promotion/training parity)
+
+**Timestamp:** 2026-12-15 12:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+94e6178 Make the finetune worker promote and train like the CLI
+```
+```
+On branch fm/helix-promotion-parity
+nothing to commit, working tree clean
+```
+
+**Current task:** Gap-audit slice S2.5 (H8, N4, H3 training part). Done; one PR on
+`fm/helix-promotion-parity`.
+
+**What shipped:**
+- `helix/rag/promotion/backends.py` `build_promotion_backends` (hybrid canary) is used by the
+  CLI and the worker. The worker passes `active_alias=corpus_alias`, so it evaluates the alias
+  it swaps.
+- `TrainConfig.batch_size` defaults to 4; `DEFAULT_TRAIN_CONFIG` is shared. `--models-dir`
+  (CLI and worker) reads `HELIX_MODELS_DIR` and resolves it to an absolute path.
+- `promote_candidate(store=None)` replaces the worker's throwaway SQLite store. Training and the
+  corpus embedding run in `asyncio.to_thread`.
+- `helix/rag/promotion/lock.py` `promotion_lock`: redis-py `Lock` on `helix:promote:<alias>`
+  renewed every ttl/3, or a per-process `asyncio.Lock` without Redis.
+- `prune_candidates` keeps the newest 3 stamped `corpus.candidate.*` collections and never deletes
+  an alias target. Candidate points now carry an `indexed_at` payload. Collections indexed before
+  this change have no stamp and are never pruned; drop them by hand if needed. The worker deletes
+  the local checkpoint once it is uploaded to MinIO.
+
+**What's next:** S2.1 (split names), S2.3 (miner inputs), then S2.4, all in the same
+`worker/__main__.py` lane; S3.1 significance gate builds on the shared promote code.
+
+**Open questions / gotchas:**
+- Pruning runs only in the worker, not in `helix finetune`, so research runs keep their
+  candidate collections for flip analysis.
+- A lost Redis lock (e.g. a Redis restart mid-promotion) is logged but not fenced before the swap
+  (`shortcut:` comment in `lock.py`).
+- The canary's per-query embed and rerank still run on the event loop: short calls, but a slow
+  reranker can delay heartbeats between queries.
+
+---
+
 ## 2026-12-15 — Devin → next session (PR 7 review fixes)
 
 **Timestamp:** 2026-12-15 12:31 EST

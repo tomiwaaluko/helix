@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **Fix: the finetune worker now promotes the same way as `helix finetune`.** The hybrid canary
+  moved to `helix/rag/promotion/backends.py` and both paths use it (the worker was dense-only).
+  The worker evaluates and swaps the job's `corpus_alias` (it swapped `corpus.active`), trains
+  with the shared `DEFAULT_TRAIN_CONFIG` (`batch_size` 4, not 16), resolves `HELIX_MODELS_DIR`
+  to an absolute path, and runs training and corpus embedding in threads so heartbeats keep
+  flowing. Promotions on one alias are serialized (Redis lock with renewal, or a per-process
+  `asyncio.Lock`). The throwaway SQLite store is gone (`promote_candidate`'s `store` is
+  optional). The local checkpoint is deleted after upload, and archived candidate collections
+  beyond the newest 3 for the job's alias are pruned (never an alias target; points now carry
+  `alias` and `indexed_at`). A worker runs one training at a time, refuses a non-UUID `job_id`,
+  loads the canary models in a thread before taking the lock and frees them before the next
+  training starts, and a Redis error after the swap is logged instead of failing the job.
+
 - **API hardening and chart wiring.** Unauthenticated `GET /readyz` (Postgres ping only; `503`
   with no internal detail), and the chart's orchestrator readiness probe now targets it. The
   orchestrator's NATS client reconnects forever (the default gave up after ~2 minutes), and

@@ -175,6 +175,22 @@ class QdrantAdapter:
             for hit in response.points
         ]
 
+    async def collection_names(self) -> list[str]:
+        response = await self._client.get_collections()
+        return [c.name for c in response.collections]
+
+    async def alias_targets(self) -> set[str]:
+        """Collections that any alias currently points at."""
+        response = await self._client.get_aliases()
+        return {a.collection_name for a in response.aliases}
+
+    async def first_payload(self, collection_name: str) -> dict[str, Any] | None:
+        points, _ = await self._client.scroll(collection_name=collection_name, limit=1)
+        return (points[0].payload or {}) if points else None
+
+    async def delete_collection(self, collection_name: str) -> None:
+        await self._client.delete_collection(collection_name=collection_name)
+
     async def aclose(self) -> None:
         await self._client.close()
 
