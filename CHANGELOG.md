@@ -1,12 +1,15 @@
 ## Unreleased
 
-- **API hardening and chart wiring.** Unauthenticated `GET /readyz` (Postgres ping + NATS
-  connection; `503` with no internal detail when either is down), and the chart's orchestrator
-  readiness probe now targets it. Request bodies are capped at 1 MiB (`413`), and the bearer token
-  is compared with `subtle.ConstantTimeCompare`. Worker `--models-dir` reads `HELIX_MODELS_DIR` and
-  defaults to the absolute repo-root `data/models`. Chart sets `HELIX_ENV=production` on both
-  worker pools (disables the LLM response cache) and moves Qdrant to `v1.12.0` (compose's version;
-  the code needs the Query API from 1.10). `helm-lint.yml` asserts all three.
+- **API hardening and chart wiring.** Unauthenticated `GET /readyz` (Postgres ping only; `503`
+  with no internal detail), and the chart's orchestrator readiness probe now targets it. The
+  orchestrator's NATS client reconnects forever (the default gave up after ~2 minutes), and
+  `/healthz` fails only if that connection is permanently closed. Request bodies are capped at
+  1 MiB (`413`), and the bearer token is compared with `subtle.ConstantTimeCompare`. Worker
+  `--models-dir` reads `HELIX_MODELS_DIR` and defaults to `~/.helix/models`; the chart's finetune
+  pool sets it to an emptyDir at `/models`. Chart sets `HELIX_ENV=production` on both worker pools
+  (disables the LLM response cache) and moves Qdrant to `v1.12.0` (compose's version; the code
+  needs the Query API from 1.10; existing PVCs must step through 1.10.x and 1.11.x).
+  `helm-lint.yml` asserts the probes, env, volume, and image.
 
 - **CI gate + Postgres store harness.** New `.github/workflows/ci.yml` runs Go (build, vet, test,
   `go mod tidy` check, golangci-lint), Python 3.12 (ruff, `mypy --strict`, pytest) and web (lint,

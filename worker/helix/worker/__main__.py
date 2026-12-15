@@ -48,8 +48,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("helix.worker")
 
-# Anchored at the repo root, not the CWD, so checkpoints never land in worker/data/models.
-DEFAULT_MODELS_DIR = str(Path(__file__).resolve().parents[3] / "data" / "models")
+# Absolute and independent of both the CWD and the install layout; the chart overrides it.
+DEFAULT_MODELS_DIR = str(Path.home() / ".helix" / "models")
 
 
 def _build_deps(

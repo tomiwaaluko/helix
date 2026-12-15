@@ -199,4 +199,4 @@ def test_main_models_dir_default_is_absolute() -> None:
     assert result.exit_code == 0, result.output
     models_dir = Path(mock_run.call_args.kwargs["models_dir"])
     assert models_dir.is_absolute()
-    assert models_dir == Path(__file__).resolve().parents[2] / "data" / "models"
+    assert models_dir == Path.home() / ".helix" / "models"

@@ -119,9 +119,12 @@ type MockPublisher struct {
 	PublishTaskEnvelopeFn func(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error
 	Published             []*helixv1.TaskEnvelope
 	Disconnected          bool // zero value reports a connected NATS client
+	Closed                bool
 }
 
 func (p *MockPublisher) IsConnected() bool { return !p.Disconnected }
+
+func (p *MockPublisher) IsClosed() bool { return p.Closed }
 
 func (p *MockPublisher) PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error {
 	if p.PublishTaskEnvelopeFn != nil {

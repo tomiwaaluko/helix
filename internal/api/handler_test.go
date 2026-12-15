@@ -123,13 +123,26 @@ func TestBearerAuth_WrongToken_Returns401(t *testing.T) {
 	}
 }
 
-func TestHealthz_NoAuth_Returns200(t *testing.T) {
-	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
-	r := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("want 200, got %d", w.Code)
+func TestHealthz(t *testing.T) {
+	cases := []struct {
+		name string
+		pub  *testutil.MockPublisher
+		want int
+	}{
+		{"nats connected", &testutil.MockPublisher{}, http.StatusOK},
+		{"nats reconnecting", &testutil.MockPublisher{Disconnected: true}, http.StatusOK},
+		{"nats closed for good", &testutil.MockPublisher{Disconnected: true, Closed: true}, http.StatusServiceUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHandler(&testutil.MockStore{}, tc.pub)
+			r := httptest.NewRequest(http.MethodGet, "/healthz", nil) // no token: probes are unauthenticated
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("want %d, got %d", tc.want, w.Code)
+			}
+		})
 	}
 }
 
@@ -160,25 +173,34 @@ func TestBearerAuth_TokenVariants(t *testing.T) {
 }
 
 func TestReadyz(t *testing.T) {
+	blocked := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 	cases := []struct {
 		name         string
-		pingErr      error
+		ping         func(context.Context) error
 		disconnected bool
 		want         int
 	}{
 		{"postgres and nats up", nil, false, http.StatusOK},
-		{"postgres down", fmt.Errorf("dial tcp 10.0.0.5:5432: connection refused"), false, http.StatusServiceUnavailable},
-		{"nats disconnected", nil, true, http.StatusServiceUnavailable},
+		{"postgres down", func(context.Context) error {
+			return fmt.Errorf("dial tcp 10.0.0.5:5432: connection refused")
+		}, false, http.StatusServiceUnavailable},
+		{"postgres hangs", blocked, false, http.StatusServiceUnavailable},
+		{"nats disconnected only", nil, true, http.StatusOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &testutil.MockStore{PingFn: func(context.Context) error { return tc.pingErr }}
+			s := &testutil.MockStore{PingFn: tc.ping}
 			h := newHandler(s, &testutil.MockPublisher{Disconnected: tc.disconnected})
 			r := httptest.NewRequest(http.MethodGet, "/readyz", nil) // no token: probes are unauthenticated
 			w := httptest.NewRecorder()
+			start := time.Now()
 			h.ServeHTTP(w, r)
 			if w.Code != tc.want {
 				t.Fatalf("want %d, got %d", tc.want, w.Code)
+			}
+			// The chart's readiness probe has timeoutSeconds: 3.
+			if elapsed := time.Since(start); elapsed >= 3*time.Second {
+				t.Fatalf("readyz took %s, must answer before the probe times out", elapsed)
 			}
 			if strings.Contains(w.Body.String(), "10.0.0.5") {
 				t.Fatalf("readyz leaked internal detail: %s", w.Body.String())

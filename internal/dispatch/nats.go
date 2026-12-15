@@ -14,8 +14,10 @@ import (
 // Publisher is the minimal interface the API layer needs from the dispatcher.
 type Publisher interface {
 	PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error
-	// IsConnected reports whether the NATS connection is up (used by GET /readyz).
+	// IsConnected reports whether the NATS connection is up (logged by GET /readyz).
 	IsConnected() bool
+	// IsClosed reports whether the connection is permanently closed (fails GET /healthz).
+	IsClosed() bool
 }
 
 const (
@@ -24,6 +26,10 @@ const (
 	completionSubj  = "helix.events.completion"
 	durableConsumer = "orchestrator-completions"
 )
+
+// connectOptions retry reconnects forever; the nats.go default gives up after ~2 minutes and
+// leaves the connection closed for good.
+var connectOptions = []nats.Option{nats.MaxReconnects(-1)}
 
 // Client wraps a NATS connection and JetStream context for task dispatch.
 type Client struct {
@@ -34,7 +40,7 @@ type Client struct {
 // NewClient connects to NATS, obtains a JetStream context, and ensures the
 // HELIX_TASKS stream exists.
 func NewClient(url string) (*Client, error) {
-	conn, err := nats.Connect(url)
+	conn, err := nats.Connect(url, connectOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("dispatch: connect to NATS at %q: %w", url, err)
 	}
@@ -111,6 +117,11 @@ func (c *Client) SubscribeCompletions(ctx context.Context, handler func(result *
 // IsConnected reports whether the underlying NATS connection is up.
 func (c *Client) IsConnected() bool {
 	return c.conn.IsConnected()
+}
+
+// IsClosed reports whether the underlying NATS connection is permanently closed.
+func (c *Client) IsClosed() bool {
+	return c.conn.IsClosed()
 }
 
 // Close drains and closes the underlying NATS connection.

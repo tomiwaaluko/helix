@@ -152,9 +152,7 @@ func (h *Handler) Router() http.Handler {
 	r.Use(limitBody)
 
 	// Unauthenticated so kubelet liveness/readiness probes can reach them.
-	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	})
+	r.Get("/healthz", h.healthz)
 	r.Get("/readyz", h.readyz)
 
 	r.Group(func(r chi.Router) {
@@ -216,16 +214,27 @@ type createRunBody struct {
 	SubmittedBy  string          `json:"submitted_by"`
 }
 
-// readyz reports 200 only when Postgres answers a ping and NATS is connected.
+// healthz is the liveness probe. It fails only when the NATS connection is closed for
+// good, which a restart fixes; transient dependency outages must not restart the pod.
+func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
+	if h.nats.IsClosed() {
+		h.logger.ErrorContext(r.Context(), "liveness check failed: nats connection closed")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// readyz is the readiness probe: 200 only when Postgres answers a ping. NATS is only logged,
+// because the Service also carries gRPC CompleteTask/Checkpoint, which need just Postgres.
 // Failure detail is logged, not returned, because the route is unauthenticated.
 func (h *Handler) readyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
 	defer cancel()
-	err := h.store.Ping(ctx)
-	if err == nil && !h.nats.IsConnected() {
-		err = errors.New("nats: not connected")
+	if !h.nats.IsConnected() {
+		h.logger.WarnContext(ctx, "readiness: nats not connected (dispatch will fail until it reconnects)")
 	}
-	if err != nil {
+	if err := h.store.Ping(ctx); err != nil {
 		h.logger.WarnContext(ctx, "readiness check failed", "error", err)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 		return

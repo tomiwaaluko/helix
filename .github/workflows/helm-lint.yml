@@ -43,3 +43,6 @@ jobs:
           echo "$orch" | grep -A2 'readinessProbe:' | grep -q 'path: /readyz'
           [ "$(echo "$out" | grep -A1 'name: HELIX_ENV' | grep -c 'value: "production"')" -eq 2 ]
           echo "$out" | grep -q 'image: "qdrant/qdrant:v1.12.0"'
+          echo "$out" | grep -A1 'name: HELIX_MODELS_DIR' | grep -q 'value: /models'
+          echo "$out" | grep -B1 'mountPath: /models' | grep -q 'name: models'
+          echo "$out" | grep -A1 'name: models' | grep -q 'emptyDir: {}'
