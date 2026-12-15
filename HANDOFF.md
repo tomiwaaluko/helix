@@ -5,6 +5,48 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (gap-audit small bugs)
+
+**Timestamp:** 2026-12-15 01:13 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+a97d13d fix: worker IDs, healthz, worker env wiring, cancel, embedding-job status
+```
+```
+On branch fm/helix-fix-small-bugs
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix the small mechanical bugs from the gap audit (H4, H1 partial, H7, H5, C2
+trace-id part) as one PR on `fm/helix-fix-small-bugs`. Done; PR open for review.
+
+**What shipped:**
+- `RegisterWorker` uses `gen_random_uuid()`; generated run trace IDs are 32-hex (W3C).
+- Unauthenticated `GET /healthz` registered before `bearerAuth` (chi group).
+- Worker `--orchestrator`/`--nats` bind `HELIX_ORCHESTRATOR_GRPC_URL`/`NATS_URL`; Helm sets the
+  gRPC URL on both worker pools, mounts `CLICKHOUSE_HTTP_URL` on finetune workers, NATS gets
+  `--http_port` (Helm + compose). helm-lint CI asserts the rendered wiring.
+- `CompleteTask` returns `superseded` for cancelled tasks.
+- `UpdateEmbeddingJobPhase` joins `finetune_jobs.run_id` → `embedding_jobs.finetune_job_id`;
+  migration `202612150001` adds `no_failures`/`no_triplets`/`done` to `embedding_job_status`.
+- `internal/store/store_integration_test.go` — first Postgres-backed store tests (throwaway
+  schema per test); `make test-integration` now passes `DATABASE_URL`.
+
+**What's next:** the design-level audit items (C1–C4, H2, H3, H6, H8) need written plans.
+
+**Open questions / gotchas:**
+- **Orchestrator migration runner is broken** (logged in ISSUES.md, not fixed): golang-migrate
+  only reads `*.up.sql`, our files are `*.sql`, so `runMigrations` fails with
+  `first .: file does not exist`. Needs a decision (rename vs. different runner).
+- Pre-existing, unrelated failures with current deps: `mypy --strict` on
+  `helix/rag/trainer/train.py:138` and `tests/test_cli.py::test_promotion_hybrid_retrieve_fn_routes_and_dedupes`
+  (qdrant-client "already exists"); both fail on the untouched base commit too.
+- Not done from the audit's H1/H7: Dockerfiles, 404 for unknown run cancel, cancel propagation
+  to workers, marking embedding jobs failed on task failure.
+
+---
+
 ## 2026-06-16 — Claude Code → next session (artifact upload + helm CI)
 
 **Last commit:** (run `git log -1 --oneline` to confirm)
