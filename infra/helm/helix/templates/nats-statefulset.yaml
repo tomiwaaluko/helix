@@ -25,6 +25,7 @@ spec:
           args:
             - "--jetstream"
             - "--store_dir=/data"
+            - "--http_port={{ .Values.nats.monitorPort }}"
           ports:
             - name: client
               containerPort: {{ .Values.nats.port }}

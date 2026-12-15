@@ -237,8 +237,15 @@ async def _run_finetune_job(
 
 
 @click.command()
-@click.option("--orchestrator", default="grpc://localhost:50051", help="Go orchestrator gRPC URL")
-@click.option("--nats", "nats_url", default="nats://localhost:4222", help="NATS URL")
+@click.option(
+    "--orchestrator",
+    default="grpc://localhost:50051",
+    envvar="HELIX_ORCHESTRATOR_GRPC_URL",
+    help="Go orchestrator gRPC URL",
+)
+@click.option(
+    "--nats", "nats_url", default="nats://localhost:4222", envvar="NATS_URL", help="NATS URL"
+)
 @click.option("--pool", default="research", help="Worker pool name")
 @click.option("--qdrant-url", default="http://localhost:6333", envvar="QDRANT_URL")
 @click.option("--qdrant-path", default=None, envvar="QDRANT_PATH")

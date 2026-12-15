@@ -2,10 +2,11 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -63,7 +64,9 @@ func (s *postgresStore) CreateRun(ctx context.Context, in CreateRunInput) (Run, 
 
 	traceID := in.TraceID
 	if traceID == "" {
-		traceID = fmt.Sprintf("%x-%x", rand.Int63(), rand.Int63()) //nolint:gosec // non-crypto uniqueness
+		var b [16]byte
+		_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error
+		traceID = hex.EncodeToString(b[:])
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -276,18 +279,18 @@ func (s *postgresStore) CancelRun(ctx context.Context, runID string) error {
 
 // RegisterWorker inserts a new worker record and returns Worker with a 30-second lease.
 func (s *postgresStore) RegisterWorker(ctx context.Context, pool string, capabilities []string, maxConcurrency int) (Worker, error) {
-	workerID := fmt.Sprintf("%x%x", rand.Int63(), rand.Int63()) //nolint:gosec // non-crypto uniqueness
-
 	capsJSON, err := json.Marshal(capabilities)
 	if err != nil {
 		return Worker{}, fmt.Errorf("store: marshal capabilities: %w", err)
 	}
 
-	_, err = s.pool.Exec(ctx,
+	var workerID string
+	err = s.pool.QueryRow(ctx,
 		`INSERT INTO workers (id, pool, capabilities, status)
-		 VALUES ($1, $2, $3::jsonb, 'active')`,
-		workerID, pool, capsJSON,
-	)
+		 VALUES (gen_random_uuid(), $1, $2::jsonb, 'active')
+		 RETURNING id`,
+		pool, capsJSON,
+	).Scan(&workerID)
 	if err != nil {
 		return Worker{}, fmt.Errorf("store: register worker: %w", err)
 	}
@@ -352,7 +355,7 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 		return "", fmt.Errorf("store: lock task %q: %w", result.TaskID, err)
 	}
 
-	if currentStatus == TaskStatusSucceeded || currentStatus == TaskStatusFailed {
+	if currentStatus == TaskStatusSucceeded || currentStatus == TaskStatusFailed || currentStatus == TaskStatusCancelled {
 		if err = tx.Rollback(ctx); err != nil {
 			return "", fmt.Errorf("store: rollback superseded: %w", err)
 		}

@@ -123,6 +123,16 @@ func TestBearerAuth_WrongToken_Returns401(t *testing.T) {
 	}
 }
 
+func TestHealthz_NoAuth_Returns200(t *testing.T) {
+	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
+	r := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", w.Code)
+	}
+}
+
 func TestBearerAuth_CorrectToken_Passes(t *testing.T) {
 	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
 	r := authed(httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil))

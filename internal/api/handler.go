@@ -141,27 +141,35 @@ func (h *Handler) WithEmbeddingJobs(ej embeddingJobStorer) *Handler {
 func (h *Handler) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(h.bearerAuth)
 
-	r.Post("/api/v1/runs", h.createRun)
-	r.Get("/api/v1/runs", h.listRuns)
-	r.Get("/api/v1/runs/{run_id}", h.getRun)
-	r.Post("/api/v1/runs/{run_id}/cancel", h.cancelRun)
-	r.Get("/api/v1/runs/{run_id}/trace", h.getTrace)
+	// Unauthenticated so kubelet liveness/readiness probes can reach it.
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
 
-	r.Post("/api/v1/evals/{eval_id}/events", h.recordEvalEvents)
-	r.Get("/api/v1/evals", h.listEvals)
-	r.Get("/api/v1/evals/{eval_id}", h.getEval)
+	r.Group(func(r chi.Router) {
+		r.Use(h.bearerAuth)
 
-	r.Get("/api/v1/retrievals", h.listRetrievals)
-	r.Get("/api/v1/llm-calls", h.listLlmCalls)
+		r.Post("/api/v1/runs", h.createRun)
+		r.Get("/api/v1/runs", h.listRuns)
+		r.Get("/api/v1/runs/{run_id}", h.getRun)
+		r.Post("/api/v1/runs/{run_id}/cancel", h.cancelRun)
+		r.Get("/api/v1/runs/{run_id}/trace", h.getTrace)
 
-	r.Post("/api/v1/finetune-jobs", h.createFinetuneJob)
-	r.Get("/api/v1/finetune-jobs", h.listFinetuneJobs)
-	r.Get("/api/v1/finetune-jobs/{job_id}", h.getFinetuneJob)
+		r.Post("/api/v1/evals/{eval_id}/events", h.recordEvalEvents)
+		r.Get("/api/v1/evals", h.listEvals)
+		r.Get("/api/v1/evals/{eval_id}", h.getEval)
 
-	r.Get("/api/v1/embedding-jobs", h.listEmbeddingJobs)
-	r.Get("/api/v1/embedding-jobs/{job_id}", h.getEmbeddingJob)
+		r.Get("/api/v1/retrievals", h.listRetrievals)
+		r.Get("/api/v1/llm-calls", h.listLlmCalls)
+
+		r.Post("/api/v1/finetune-jobs", h.createFinetuneJob)
+		r.Get("/api/v1/finetune-jobs", h.listFinetuneJobs)
+		r.Get("/api/v1/finetune-jobs/{job_id}", h.getFinetuneJob)
+
+		r.Get("/api/v1/embedding-jobs", h.listEmbeddingJobs)
+		r.Get("/api/v1/embedding-jobs/{job_id}", h.getEmbeddingJob)
+	})
 
 	return r
 }

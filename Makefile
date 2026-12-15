@@ -95,10 +95,11 @@ test: web-test
 	go test ./cmd/... ./internal/... ./gen/... -count=1
 
 # End-to-end integration test (requires make dev running).
-# Set CLICKHOUSE_URL, REDIS_URL, S3_ENDPOINT, and HELIX_INTEGRATION=1.
+# Set CLICKHOUSE_URL, DATABASE_URL, REDIS_URL, S3_ENDPOINT, and HELIX_INTEGRATION=1.
 test-integration:
 	cd worker && HELIX_INTEGRATION=1 python3.12 -m pytest tests/integration/ -x -q -v
 	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://localhost:9000?database=default} \
+	DATABASE_URL=$${DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
 	  go test -tags integration ./internal/... -count=1 -timeout 300s -v
 
 # ── Dashboard (web/) ──────────────────────────────────────────────────────────

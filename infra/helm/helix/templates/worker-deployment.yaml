@@ -39,6 +39,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: DATABASE_URL
+            - name: HELIX_ORCHESTRATOR_GRPC_URL
+              value: "grpc://{{ include "helix.fullname" . }}-orchestrator:{{ .Values.orchestrator.grpcPort }}"
             - name: NATS_URL
               valueFrom:
                 secretKeyRef:
@@ -120,6 +122,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: DATABASE_URL
+            - name: HELIX_ORCHESTRATOR_GRPC_URL
+              value: "grpc://{{ include "helix.fullname" . }}-orchestrator:{{ .Values.orchestrator.grpcPort }}"
             - name: NATS_URL
               valueFrom:
                 secretKeyRef:
@@ -140,6 +144,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: CLICKHOUSE_URL
+            - name: CLICKHOUSE_HTTP_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: CLICKHOUSE_HTTP_URL
             - name: S3_ENDPOINT
               valueFrom:
                 secretKeyRef:

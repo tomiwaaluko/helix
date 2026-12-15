@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Fix: small production bugs from the gap audit.** Worker IDs now come from
+  `gen_random_uuid()` (the unpadded `%x%x` ID was rejected as a UUID ~23.5% of the time) and
+  generated run trace IDs are 32-hex W3C IDs. Unauthenticated `GET /healthz` for the Helm probes.
+  Worker reads `--orchestrator`/`--nats` from `HELIX_ORCHESTRATOR_GRPC_URL`/`NATS_URL`; the chart
+  sets the gRPC URL and mounts `CLICKHOUSE_HTTP_URL` on finetune workers; NATS (Helm + compose)
+  enables its 8222 monitor port. `CompleteTask` treats a cancelled task as superseded.
+  `UpdateEmbeddingJobPhase` joins through `finetune_jobs.run_id` (it referenced missing columns),
+  and migration `202612150001` adds `no_failures`/`no_triplets`/`done` to `embedding_job_status`.
+  New Postgres-backed store tests (`go test -tags integration ./internal/store/...`).
+
 - **M10-deferred: Model-artifact upload + presigned download.**
   The trained checkpoint is now tar+gzipped and uploaded to MinIO
   (`s3://helix-blobs/artifacts/<job_id>.tar.gz`) via the new `BlobStore.put_artifact`;

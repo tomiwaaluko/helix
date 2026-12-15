@@ -10,12 +10,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from click.testing import CliRunner
 
 from helix.logging import SpanLogger
 from helix.rag.miner.miner import FailureCase
 from helix.rag.promotion.promote import PromoteResult
 from helix.rag.trainer.train import TrainConfig, TrainResult
-from helix.worker.__main__ import _run_finetune_job
+from helix.worker.__main__ import _run_finetune_job, main
 
 _CASE = FailureCase(
     example_id="ex-001",
@@ -166,3 +167,21 @@ async def test_run_finetune_job_no_clickhouse_url(span_logger: SpanLogger) -> No
             ch_http_url=None,
             span_logger=span_logger,
         )
+
+
+def test_main_reads_orchestrator_and_nats_from_env() -> None:
+    """Deployed pods pass endpoints via env, not CLI flags (Helm sets only --pool)."""
+    with patch("helix.worker.__main__._run", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(
+            main,
+            ["--pool", "finetune_job"],
+            env={
+                "HELIX_ORCHESTRATOR_GRPC_URL": "grpc://helix-orchestrator:50051",
+                "NATS_URL": "nats://helix-nats:4222",
+            },
+        )
+
+    assert result.exit_code == 0, result.output
+    kwargs = mock_run.call_args.kwargs
+    assert kwargs["orchestrator"] == "grpc://helix-orchestrator:50051"
+    assert kwargs["nats_url"] == "nats://helix-nats:4222"
