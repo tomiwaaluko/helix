@@ -11,10 +11,13 @@
 
 **Last commit / working tree** (verbatim, taken right before this entry was committed):
 ```
-2821251 fix: name Postgres migrations *.up.sql so the orchestrator applies them
+59e5458 fix: address PR review on migration runner fix
 ```
 ```
 On branch fm/helix-fix-migrations
+Your branch is ahead of 'origin/fm/helix-fix-migrations' by 1 commit.
+  (use "git push" to publish your local commits)
+
 nothing to commit, working tree clean
 ```
 
@@ -52,6 +55,12 @@ final status; design-level audit items (C1–C4, H2, H3, H6, H8) need written pl
 - `infra/helm/README.md` and `NOTES.txt` suggest `/app/orchestrator migrate`; no such subcommand
   exists (migrations run at startup only).
 - `golangci-lint` was not available locally; `go vet` + `gofmt` were run instead.
+- CI runs no Go tests (`.github/workflows/` has only `helm-lint.yml` and `holdout-guard.yml`), so
+  `TestMigrationFilenames` only guards local `make test` runs. Follow-up: a CI job running
+  `go test ./cmd/... ./internal/... ./gen/...`.
+- PR review follow-up (same PR): the integration test now drops its schema before closing the
+  connection (it leaked one per run), duplicate migration versions fail `TestMigrationFilenames`,
+  the ISSUES.md entry is kept and marked fixed, and the migration lists include `202612150001`.
 
 ---
 
