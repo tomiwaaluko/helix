@@ -135,7 +135,7 @@ def _default_train_fn(
     # Cap the sequence length to the corpus chunk size (passages are indexed at
     # <=512 tokens) so a stray long passage cannot balloon training memory; this is
     # a no-op for in-distribution passages but bounds the worst case on the CPU box.
-    model.max_seq_length = min(model.max_seq_length, _MAX_TRAIN_SEQ_LEN)
+    model.max_seq_length = min(model.max_seq_length or _MAX_TRAIN_SEQ_LEN, _MAX_TRAIN_SEQ_LEN)
     examples = [InputExample(texts=t.to_texts()) for t in triplets]
     # A list of InputExample is the canonical sentence-transformers map-style
     # dataset (supports __getitem__/__len__); torch's stub only accepts Dataset.

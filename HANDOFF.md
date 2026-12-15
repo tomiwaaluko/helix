@@ -39,10 +39,133 @@ H3, H6, H8); a CI job that runs `go test` (still none).
 - The absolute models-dir default is `Path(__file__).parents[3]`, correct for this checkout and
   editable installs; a non-editable container install must set `HELIX_MODELS_DIR` (the chart
   does not yet; no Dockerfiles exist).
-- Still pre-existing and unrelated: `mypy --strict` on `helix/rag/trainer/train.py:138` and
-  `test_promotion_hybrid_retrieve_fn_routes_and_dedupes` fail on the base commit too.
+- Merged master's CI gate (PR #5) into the branch; it fixes the `train.py:138` mypy error and the
+  `test_promotion_hybrid_retrieve_fn_routes_and_dedupes` failure that were red on the base commit.
 - No Go, helm, or python3.12 on PATH here; used `/tmp/helix-ci-go`, `/tmp/helix-ci-venv`, and a
   helm binary in `/tmp`. `golangci-lint` not run; `go vet` (incl. `-tags integration`) + `gofmt` were.
+
+---
+
+## 2026-12-15 — Devin → next session (CI gate rebased on PR 6, reds fixed)
+
+**Timestamp:** 2026-12-15 12:00 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+6bd9299 Log the dependency-drift reds in ISSUES
+```
+```
+On branch fm/helix-ci-gate
+Your branch and 'origin/fm/helix-ci-gate' have diverged,
+and have 11 and 5 different commits each, respectively.
+  (use "git pull" if you want to integrate the remote branch with yours)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** https://github.com/tomiwaaluko/helix/pull/5, rebased on master after
+https://github.com/tomiwaaluko/helix/pull/6 merged. Done; PR open for review.
+
+**What shipped (one commit each):**
+- Review finding 2: `TestRunMigrations_FreshDatabase` reads `HELIX_TEST_DATABASE_URL` (was
+  `DATABASE_URL`), `make test-store` runs `./cmd/orchestrator/ ./internal/store/...`, so the CI
+  `store` job runs the real `runMigrations` guard. The store harness's pre-rename filename shortcut
+  is gone (every migration is `*.up.sql`). ISSUES.md guard lines updated.
+- `go mod tidy` output committed (indirect markers + go.sum only; no version changes).
+- `train.py` caps an unset (`None`) `max_seq_length` too, which fixes `mypy --strict`.
+- The promotion test's candidate alias no longer equals its collection name (qdrant-client 1.20).
+
+This closes the "pending finding 2" and the list of master's reds in the two entries below; with
+these, every CI job is expected green. Making the jobs required in branch protection is a
+maintainer step.
+
+**Gotchas:** Python deps still float (`>=`), so the `python` job can go red from upstream releases
+alone (ISSUES.md "Floating `>=` pins").
+
+---
+
+## 2026-12-15 — Devin → next session (CI gate review fixes)
+
+**Timestamp:** 2026-12-15 11:46 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+0e8525f Address PR review: surface CI reds, isolate torch index, add holdout and tagged vet checks
+```
+```
+On branch fm/helix-ci-gate
+Your branch is ahead of 'origin/fm/helix-ci-gate' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review fixes on https://github.com/tomiwaaluko/helix/pull/5 (review
+https://github.com/tomiwaaluko/helix/pull/5#pullrequestreview-6355740389). Done except finding 2.
+
+**What shipped:** dropped job-level `continue-on-error` (the jobs are not required, so the known
+reds below stay non-blocking but now show the workflow run as failed); torch installs from the
+CPU index with `--index-url`, then the project from PyPI only; the python job runs
+`scripts/check_holdout_integrity.py`; `go vet -tags integration ./...`; `timeout-minutes` on every
+job; the smoke test also asserts `SubmittedBy` and `TaskIDs == [task.ID]`. This supersedes the
+previous entry's "drops `continue-on-error`" next step; its list of master's reds still holds.
+
+**Pending (finding 2, waits on https://github.com/tomiwaaluko/helix/pull/6):** once PR 6 merges,
+rebase and make `test-store` run `./cmd/orchestrator/ ./internal/store/...` with one env var for
+both (PR 6's `migrate_integration_test.go` reads `DATABASE_URL`), so CI runs the `runMigrations`
+guard. Expect conflicts in `Makefile`, `ISSUES.md`, `CHANGELOG.md`, `HANDOFF.md`; the ISSUES.md
+"Guard: none for `runMigrations`" line goes stale then.
+
+---
+
+## 2026-12-15 — Devin → next session (CI gate + store harness)
+
+**Timestamp:** 2026-12-15 11:29 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f15ebbd Run go mod tidy check last so it cannot skew earlier Go steps
+```
+```
+On branch fm/helix-ci-gate
+Your branch is ahead of 'origin/fm/helix-ci-gate' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Plan slices S0.1 (minimal CI gate) and S0.2 (Postgres store test harness) as one
+PR on `fm/helix-ci-gate`: https://github.com/tomiwaaluko/helix/pull/5. Done; PR open for review.
+
+**What shipped:**
+- `.github/workflows/ci.yml` on every PR and master push: `go`, `store`, `python`, `web` jobs, all
+  `continue-on-error: true`; check steps run after an earlier failure so one run lists every red.
+  `permissions: contents: read`; actions pinned by commit SHA; golangci-lint v2.15.0.
+- Store tests (`-tags integration`, `internal/store`) now need `HELIX_TEST_DATABASE_URL` and
+  migrate through golang-migrate, renaming pre-rename `*.sql` to `*.up.sql` in a temp dir (drop
+  that once the rename lands). New `TestCreateRun_GetRun` smoke test; `make test-store`;
+  `make test-integration` also passes `HELIX_TEST_DATABASE_URL`.
+
+**Master's reds (first CI run, 49588846326) — follow-up fixes, not fixed here:**
+- `go` / `go mod tidy is clean`: 11 direct requires (chi, pgx, grpc, nats, migrate, lib/pq,
+  clickhouse-go, minio, uuid, protobuf, otlp) are marked `// indirect`, and go.sum has stale or
+  missing entries (80 h1 lines change). Fix: commit `go mod tidy` output. Build, vet, test and
+  golangci-lint (default linters) are green.
+- `python` / `mypy --strict`: `helix/rag/trainer/train.py:138` —
+  `min(model.max_seq_length, …)` is `int | None` under current sentence-transformers stubs.
+- `python` / `pytest`: `tests/test_cli.py::test_promotion_hybrid_retrieve_fn_routes_and_dedupes`
+  fails with `ValueError: Collection corpus.candidate.jobX already exists` on qdrant-client
+  1.20.1 (raised by the local client while creating that alias; cause not investigated). 196 others
+  pass; ruff is green. Both Python reds likely come from the floating `>=` pins (M11).
+- `web` and `store`: green.
+
+**What's next:** fix the three reds above, then the maintainer makes the jobs required in branch
+protection and drops `continue-on-error`. After the `*.up.sql` rename lands, remove the rename
+shortcut in `migrationsDir` (`internal/store/store_integration_test.go`).
+
+**Gotchas:** the store harness tolerating old names hides that `runMigrations` in
+`cmd/orchestrator/main.go` finds zero migrations until the rename lands (ISSUES.md). The Python
+job installs CPU-only torch via `PIP_EXTRA_INDEX_URL`.
 
 ---
 
