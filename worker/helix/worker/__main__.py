@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from helix import configure_redis
+from helix.eval.corpus import load_corpus
 from helix.eval.harness import load_dataset
 from helix.logging import SpanLogger
 from helix.rag.miner.miner import FailureCase, mine_from_clickhouse
@@ -50,6 +51,7 @@ from helix.tools.llm_cache import LLMCache
 from helix.tools.qdrant_adapter import QdrantAdapter
 from helix.tools.rate_limit import RedisRateLimiter
 from helix.tools.redis_conn import get_redis
+from helix.worker.data import DEFAULT_DATA_DIR, DataPaths, require_file
 from helix.workflows.deep_research import ResearchDeps, deep_research, using_research_deps
 
 if TYPE_CHECKING:
@@ -64,9 +66,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("helix.worker")
 
-# Absolute and independent of both the CWD and the install layout; the chart overrides it.
-DEFAULT_MODELS_DIR = str(Path.home() / ".helix" / "models")
-
 # One fit (~7 GB peak) per pod: RemoteEngine starts every acked task at once, so training
 # and the candidate corpus embed are capped here (the finetune pool limit is 8Gi).
 _TRAINING_SLOTS = asyncio.Semaphore(1)
@@ -76,7 +75,7 @@ def _build_deps(
     *,
     qdrant_url: str,
     qdrant_path: str | None,
-    bm25_path: str,
+    bm25_path: Path,
     collection_alias: str,
     top_k: int,
     model: str | None,
@@ -160,9 +159,10 @@ async def _promote_job(
     *,
     job_id: str,
     output_dir: str,
-    eval_split: str,
+    eval_path: Path,
+    corpus_path: Path,
     corpus_alias: str,
-    bm25_path: str,
+    bm25_path: Path,
     redis: Redis | None,
     span_logger: SpanLogger,
 ) -> PromoteResult:
@@ -170,8 +170,7 @@ async def _promote_job(
     from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
 
     qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
-    corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
-    eval_examples = load_dataset(eval_split)
+    eval_examples = await asyncio.to_thread(load_dataset, eval_path)
     adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
     async with adapter:
         base_embedder = _build_embedder(span_logger)
@@ -186,13 +185,13 @@ async def _promote_job(
             reranker=reranker,
             adapter=adapter,
             candidate_collection=candidate_collection(job_id),
-            bm25_path=bm25_path,
+            bm25_path=str(bm25_path),
             span_logger=span_logger,
         )
         async with promotion_lock(corpus_alias, redis):
             result = await promote_candidate(
                 checkpoint_dir=output_dir,
-                corpus_path=corpus_path,
+                corpus_path=str(corpus_path),
                 examples=eval_examples,
                 job_id=job_id,
                 adapter=adapter,
@@ -222,8 +221,7 @@ async def _run_finetune_job(
     eval_split: str,
     corpus_alias: str = "corpus.active",
     ch_http_url: str | None = None,
-    models_dir: str = DEFAULT_MODELS_DIR,
-    bm25_path: str = "data/bright_bm25_index.pkl",
+    data: DataPaths,
     redis: Redis | None = None,
     span_logger: SpanLogger,
 ) -> dict[str, Any]:
@@ -234,16 +232,22 @@ async def _run_finetune_job(
     """
     # job_id is task input and names the dir rmtree'd below: only a UUID may reach a path.
     job_id = str(uuid.UUID(job_id))
-    output_dir = str(Path(models_dir) / job_id)
+    output_dir = str(data.models / job_id)
+    # Splits are REST-supplied names: validate both (and find the files) before hours of work.
+    train_path, eval_path = data.split(train_split), data.split(eval_split)
+    corpus_path = require_file(data.corpus, "corpus")
 
-    # Phase 1: mine failures from ClickHouse.
-    # train_dataset is omitted — mine_from_clickhouse uses all traces in ClickHouse.
     if not ch_http_url:
         raise RuntimeError("CLICKHOUSE_HTTP_URL must be set for production finetune jobs")
 
+    # Phase 1: mine the labelled train questions' failures from ClickHouse.
+    train_examples, corpus = await asyncio.to_thread(
+        lambda: (load_dataset(train_path), load_corpus(corpus_path))
+    )
     await emit_task_checkpoint("mining")
     cases: list[FailureCase] = await mine_from_clickhouse(
-        train_dataset=[],
+        train_dataset=train_examples,
+        corpus=corpus,
         ch_http_url=ch_http_url,
     )
     if not cases:
@@ -259,7 +263,7 @@ async def _run_finetune_job(
 
     # Phase 2: build triplets and train.
     await emit_task_checkpoint("training")
-    triplets = build_triplets(cases, {})
+    triplets = build_triplets(cases, corpus)
     if not triplets:
         logger.info("finetune_job %s: no triplets — archived", job_id)
         return {
@@ -291,9 +295,10 @@ async def _run_finetune_job(
             promote_result = await _promote_job(
                 job_id=job_id,
                 output_dir=output_dir,
-                eval_split=eval_split,
+                eval_path=eval_path,
+                corpus_path=corpus_path,
                 corpus_alias=corpus_alias,
-                bm25_path=bm25_path,
+                bm25_path=data.bm25,
                 redis=redis,
                 span_logger=span_logger,
             )
@@ -346,42 +351,50 @@ async def _run_finetune_job(
 @click.option("--pool", default="research", help="Worker pool name")
 @click.option("--qdrant-url", default="http://localhost:6333", envvar="QDRANT_URL")
 @click.option("--qdrant-path", default=None, envvar="QDRANT_PATH")
-@click.option("--bm25", "bm25_path", default="data/bright_bm25_index.pkl", envvar="BM25_PATH")
+@click.option(
+    "--data-dir",
+    default=str(DEFAULT_DATA_DIR),
+    envvar="HELIX_DATA_DIR",
+    help="Root for the BM25 index, corpus, datasets/<split>.jsonl and models",
+)
+@click.option("--bm25", "bm25_path", default=None, envvar="BM25_PATH")
+@click.option("--corpus", "corpus_path", default=None, envvar="HELIX_CORPUS_PATH")
 @click.option("--collection", default="corpus.active", envvar="HELIX_COLLECTION")
 @click.option("--top-k", default=10, type=int, envvar="HELIX_TOP_K")
 @click.option("--model", default=None, envvar="HELIX_DEFAULT_MODEL")
-@click.option(
-    "--models-dir",
-    default=DEFAULT_MODELS_DIR,
-    envvar="HELIX_MODELS_DIR",
-    type=click.Path(file_okay=False, resolve_path=True),
-)
+@click.option("--models-dir", default=None, envvar="HELIX_MODELS_DIR")
 def main(
     orchestrator: str,
     nats_url: str,
     pool: str,
     qdrant_url: str,
     qdrant_path: str | None,
-    bm25_path: str,
+    data_dir: str,
+    bm25_path: str | None,
+    corpus_path: str | None,
     collection: str,
     top_k: int,
     model: str | None,
-    models_dir: str,
+    models_dir: str | None,
 ) -> None:
-    asyncio.run(
-        _run(
-            orchestrator=orchestrator,
-            nats_url=nats_url,
-            pool=pool,
-            qdrant_url=qdrant_url,
-            qdrant_path=qdrant_path,
-            bm25_path=bm25_path,
-            collection=collection,
-            top_k=top_k,
-            model=model,
-            models_dir=models_dir,
+    # Resolved once here, so neither a relative variable nor a later CWD moves them.
+    data = DataPaths.resolve(data_dir, bm25=bm25_path, corpus=corpus_path, models=models_dir)
+    try:
+        asyncio.run(
+            _run(
+                orchestrator=orchestrator,
+                nats_url=nats_url,
+                pool=pool,
+                qdrant_url=qdrant_url,
+                qdrant_path=qdrant_path,
+                collection=collection,
+                top_k=top_k,
+                model=model,
+                data=data,
+            )
         )
-    )
+    except FileNotFoundError as exc:  # a missing data file at startup: one line, no traceback
+        raise click.ClickException(str(exc)) from exc
 
 
 async def _run(
@@ -391,11 +404,10 @@ async def _run(
     pool: str,
     qdrant_url: str,
     qdrant_path: str | None,
-    bm25_path: str,
     collection: str,
     top_k: int,
     model: str | None,
-    models_dir: str,
+    data: DataPaths,
 ) -> None:
     span_logger = SpanLogger()
 
@@ -416,7 +428,7 @@ async def _run(
     deps = _build_deps(
         qdrant_url=qdrant_url,
         qdrant_path=qdrant_path,
-        bm25_path=bm25_path,
+        bm25_path=require_file(data.bm25, "BM25 index"),
         collection_alias=collection,
         top_k=top_k,
         model=model,
@@ -440,8 +452,7 @@ async def _run(
             eval_split=str(kw.get("eval_split", "")),
             corpus_alias=str(kw.get("corpus_alias", "corpus.active")),
             ch_http_url=ch_http_url,
-            models_dir=models_dir,
-            bm25_path=bm25_path,
+            data=data,
             redis=redis,
             span_logger=span_logger,
         )

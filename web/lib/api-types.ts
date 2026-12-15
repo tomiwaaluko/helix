@@ -397,9 +397,9 @@ export interface components {
             updated_at: string;
         };
         CreateFinetuneJobRequest: {
-            /** @description Path or alias of the training dataset. */
+            /** @description Dataset name (^[a-z0-9_]+$, no holdout), read by the worker from HELIX_DATA_DIR/datasets/<name>.jsonl. */
             train_split: string;
-            /** @description Path or alias of the evaluation dataset. */
+            /** @description Dataset name (^[a-z0-9_]+$, no holdout), read by the worker from HELIX_DATA_DIR/datasets/<name>.jsonl. */
             eval_split: string;
             /** @description Qdrant collection alias to mine and promote (default corpus.active). */
             corpus_alias?: string;

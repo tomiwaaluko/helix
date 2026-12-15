@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -802,6 +803,14 @@ func (h *Handler) listLlmCalls(w http.ResponseWriter, r *http.Request) {
 
 // ── finetune-jobs endpoints ───────────────────────────────────────────────────
 
+// splitName is the dataset-name rule the worker also enforces (worker/helix/worker/data.py).
+var splitName = regexp.MustCompile(`^[a-z0-9_]+$`)
+
+// validSplit refuses paths and, whatever the unlock variable says, the holdout set.
+func validSplit(s string) bool {
+	return splitName.MatchString(s) && !strings.Contains(s, "holdout")
+}
+
 // createFinetuneJobBody is the request body for POST /api/v1/finetune-jobs.
 type createFinetuneJobBody struct {
 	TrainSplit  string `json:"train_split"`
@@ -823,8 +832,10 @@ func (h *Handler) createFinetuneJob(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &body) {
 		return
 	}
-	if body.TrainSplit == "" || body.EvalSplit == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "train_split and eval_split are required"})
+	if !validSplit(body.TrainSplit) || !validSplit(body.EvalSplit) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "train_split and eval_split must be dataset names matching ^[a-z0-9_]+$ (holdout splits are refused)",
+		})
 		return
 	}
 	if body.CorpusAlias == "" {

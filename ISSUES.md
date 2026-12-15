@@ -25,6 +25,27 @@
 
 ## Fine-tune loop
 
+### Production finetune job could never mine a failure; its splits were arbitrary paths
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** every `POST /api/v1/finetune-jobs` ended `no_failures`. `train_split` was accepted
+  and ignored, and `eval_split` was opened as whatever path the REST caller sent.
+- **Root cause:** the worker called `mine_from_clickhouse(train_dataset=[])` (the miner only walks
+  the labelled examples, so `[]` mines nothing) and `build_triplets(cases, {})` (no gold text, so
+  every case is dropped). `eval_split` went straight to `load_dataset`, whose only guard is a
+  `"holdout" in path` substring check that the unlock variable turns off.
+- **Fix:** splits are names (`^[a-z0-9_]+$`, never containing `holdout`, whatever
+  `HELIX_HOLDOUT_UNLOCK` says), checked by the orchestrator (400) and the worker
+  (`helix/worker/data.py`), and resolved to `<HELIX_DATA_DIR>/datasets/<name>.jsonl`. The job
+  loads the train split and the corpus once, in a thread, and passes both to the miner and
+  `build_triplets`. `make eval-final` is untouched: it reads the holdout through the harness.
+- **Guard:** `TestCreateFinetuneJob_Returns400_WhenSplitIsNotAName`,
+  `test_run_finetune_job_rejects_split_that_is_not_a_name`, `test_split_name_rule`, and the
+  corpus assertions in `test_run_finetune_job_promoted`. The un-mocked miner → triplets test
+  is still S2.3.
+- **Watch for:** a job failing with `dataset split '<name>' not found at …/datasets/<name>.jsonl`:
+  the worker's data root has no such file (run `make worker`, or link or copy the splits there).
+
 ### Mining evaluate() is all-or-nothing — 1 000-question run killed before commit
 
 - **Date / session:** 2026-06-13, Claude Code
@@ -459,6 +480,12 @@
   records the real checkpoint dir as `artifact_uri` (it was a hardcoded `data/models/<job>`).
   A relative path still resolves against the launch CWD; set `HELIX_MODELS_DIR` absolute to pin
   it. Guard: `test_main_resolves_models_dir_to_absolute`.
+- **Update (2026-12-15, Devin):** the worker's models dir now defaults to `<HELIX_DATA_DIR>/models`,
+  and the data root defaults to the repo's `data/` from `Path(__file__)`, so `make worker`'s
+  `cd worker` no longer matters. On a non-editable install that default points into the Python
+  install tree, but the worker then stops at startup on the missing BM25 index (one readable line)
+  before it writes anything, so set `HELIX_DATA_DIR` there. Guard:
+  `test_main_data_paths_default_to_the_repo_data_dir`.
 - **Watch for:** a promoted/archived job whose `artifact_uri` path is missing under the root — check
   the launch CWD and `worker/data/models/` before assuming the checkpoint was deleted.
 

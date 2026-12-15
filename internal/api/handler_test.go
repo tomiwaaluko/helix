@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1139,7 +1140,7 @@ func newFinetuneHandler(fj *mockFinetuneJobStorer) http.Handler {
 
 func TestCreateFinetuneJob_Returns503_WhenNotConfigured(t *testing.T) {
 	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
-	body := strings.NewReader(`{"train_split":"train.jsonl","eval_split":"eval.jsonl"}`)
+	body := strings.NewReader(`{"train_split":"train","eval_split":"eval"}`)
 	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/finetune-jobs", body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1161,10 +1162,42 @@ func TestCreateFinetuneJob_Returns400_WhenMissingSplit(t *testing.T) {
 	}
 }
 
+func TestCreateFinetuneJob_Returns400_WhenSplitIsNotAName(t *testing.T) {
+	for _, tc := range []struct{ name, train, eval string }{
+		{"traversal", "../../etc/passwd", "eval"},
+		{"absolute path", "train", "/etc/passwd"},
+		{"relative path", "evals/datasets/hotpotqa_train_1000.jsonl", "eval"},
+		{"holdout", "train", "hotpotqa_dev_holdout_500"},
+		{"uppercase", "Train", "eval"},
+		{"trailing newline", "train\n", "eval"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := false
+			h := newFinetuneHandler(&mockFinetuneJobStorer{
+				createFn: func(context.Context, store.FinetuneJobInput) (store.FinetuneJob, error) {
+					created = true
+					return store.FinetuneJob{}, nil
+				},
+			})
+			b, _ := json.Marshal(map[string]string{"train_split": tc.train, "eval_split": tc.eval})
+			r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/finetune-jobs", bytes.NewReader(b)))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("want 400, got %d: %s", w.Code, w.Body.String())
+			}
+			if created {
+				t.Error("an invalid split must not create a job")
+			}
+		})
+	}
+}
+
 func TestCreateFinetuneJob_HappyPath_Returns201(t *testing.T) {
 	fj := &mockFinetuneJobStorer{}
 	h := newFinetuneHandler(fj)
-	body := strings.NewReader(`{"train_split":"train.jsonl","eval_split":"eval.jsonl"}`)
+	body := strings.NewReader(`{"train_split":"train","eval_split":"eval"}`)
 	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/finetune-jobs", body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
