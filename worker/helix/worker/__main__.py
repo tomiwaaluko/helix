@@ -14,11 +14,14 @@ and reports completion via gRPC CompleteTask.
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import logging
 import os
 import shutil
+import sys
 import tarfile
+import traceback
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -31,7 +34,12 @@ from helix.logging import SpanLogger
 from helix.rag.miner.miner import FailureCase, mine_from_clickhouse
 from helix.rag.promotion.backends import build_promotion_backends
 from helix.rag.promotion.lock import promotion_lock
-from helix.rag.promotion.promote import candidate_collection, promote_candidate, prune_candidates
+from helix.rag.promotion.promote import (
+    PromoteResult,
+    candidate_collection,
+    promote_candidate,
+    prune_candidates,
+)
 from helix.rag.retriever import HybridRetriever
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainResult, train_embedding
 from helix.rag.trainer.triplets import build_triplets
@@ -148,6 +156,65 @@ def _warm_models(embedders: tuple[Embedder, ...], reranker: Reranker) -> None:
     reranker.rerank("warmup", ["warmup"])
 
 
+async def _promote_job(
+    *,
+    job_id: str,
+    output_dir: str,
+    eval_split: str,
+    corpus_alias: str,
+    bm25_path: str,
+    redis: Redis | None,
+    span_logger: SpanLogger,
+) -> PromoteResult:
+    """Canary-evaluate and maybe promote. The canary models live only in this frame."""
+    from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
+
+    qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
+    corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
+    eval_examples = load_dataset(eval_split)
+    adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
+    async with adapter:
+        base_embedder = _build_embedder(span_logger)
+        candidate_embedder = _build_candidate_embedder(output_dir, span_logger)
+        reranker = _build_reranker()
+        # Cold model loads take tens of seconds: do them off the loop and before the lock,
+        # so neither heartbeats nor the Redis lease stall while the lock is held.
+        await asyncio.to_thread(_warm_models, (base_embedder, candidate_embedder), reranker)
+        index_fn, retrieve_fn = build_promotion_backends(
+            base_embedder=base_embedder,
+            candidate_embedder=candidate_embedder,
+            reranker=reranker,
+            adapter=adapter,
+            candidate_collection=candidate_collection(job_id),
+            bm25_path=bm25_path,
+            span_logger=span_logger,
+        )
+        async with promotion_lock(corpus_alias, redis):
+            result = await promote_candidate(
+                checkpoint_dir=output_dir,
+                corpus_path=corpus_path,
+                examples=eval_examples,
+                job_id=job_id,
+                adapter=adapter,
+                index_fn=index_fn,
+                retrieve_fn=retrieve_fn,
+                active_alias=corpus_alias,
+            )
+            try:
+                await prune_candidates(adapter, alias=corpus_alias)
+            except Exception:  # cleanup must not fail a job whose promotion already landed
+                logger.exception("finetune_job %s: pruning candidate collections failed", job_id)
+    return result
+
+
+def _release_models() -> None:
+    """Free the canary models (GBs) before the next training is admitted."""
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 async def _run_finetune_job(
     *,
     job_id: str,
@@ -220,47 +287,22 @@ async def _run_finetune_job(
         # The promotion outcome is returned; Postgres finetune_jobs is updated by
         # the orchestrator's CompleteTask hook, not from here.
         await emit_task_checkpoint("evaluating")
-        from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
-
-        qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
-        corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
-        eval_examples = load_dataset(eval_split)
-        adapter = QdrantAdapter(
-            url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger
-        )
-        async with adapter:
-            base_embedder = _build_embedder(span_logger)
-            candidate_embedder = _build_candidate_embedder(output_dir, span_logger)
-            reranker = _build_reranker()
-            # Cold model loads take tens of seconds: do them off the loop and before the lock,
-            # so neither heartbeats nor the Redis lease stall while the lock is held.
-            await asyncio.to_thread(_warm_models, (base_embedder, candidate_embedder), reranker)
-            index_fn, retrieve_fn = build_promotion_backends(
-                base_embedder=base_embedder,
-                candidate_embedder=candidate_embedder,
-                reranker=reranker,
-                adapter=adapter,
-                candidate_collection=candidate_collection(job_id),
+        try:
+            promote_result = await _promote_job(
+                job_id=job_id,
+                output_dir=output_dir,
+                eval_split=eval_split,
+                corpus_alias=corpus_alias,
                 bm25_path=bm25_path,
+                redis=redis,
                 span_logger=span_logger,
             )
-            async with promotion_lock(corpus_alias, redis):
-                promote_result = await promote_candidate(
-                    checkpoint_dir=output_dir,
-                    corpus_path=corpus_path,
-                    examples=eval_examples,
-                    job_id=job_id,
-                    adapter=adapter,
-                    index_fn=index_fn,
-                    retrieve_fn=retrieve_fn,
-                    active_alias=corpus_alias,
-                )
-                try:
-                    await prune_candidates(adapter, alias=corpus_alias)
-                except Exception:  # cleanup must not fail a job whose promotion already landed
-                    logger.exception(
-                        "finetune_job %s: pruning candidate collections failed", job_id
-                    )
+        except BaseException as exc:
+            # The traceback pins _promote_job's frame and with it the canary models.
+            traceback.clear_frames(exc.__traceback__)
+            raise
+        finally:
+            _release_models()
 
     before = promote_result.metrics.get("before", {}).get("mean", 0.0)
     after = promote_result.metrics.get("after", {}).get("mean", 0.0)

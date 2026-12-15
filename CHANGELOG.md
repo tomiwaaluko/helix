@@ -10,8 +10,8 @@
   optional). The local checkpoint is deleted after upload, and archived candidate collections
   beyond the newest 3 for the job's alias are pruned (never an alias target; points now carry
   `alias` and `indexed_at`). A worker runs one training at a time, refuses a non-UUID `job_id`,
-  loads the canary models in a thread before taking the lock, and a Redis error after the swap
-  is logged instead of failing the job.
+  loads the canary models in a thread before taking the lock and frees them before the next
+  training starts, and a Redis error after the swap is logged instead of failing the job.
 
 - **API hardening and chart wiring.** Unauthenticated `GET /readyz` (Postgres ping only; `503`
   with no internal detail), and the chart's orchestrator readiness probe now targets it. The

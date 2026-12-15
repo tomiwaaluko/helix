@@ -443,3 +443,73 @@ async def test_run_finetune_job_rejects_non_uuid_job_id(
             models_dir=str(tmp_path),
             span_logger=span_logger,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("promote_fails", [False, True])
+async def test_canary_models_are_released_before_the_training_slot(
+    promote_fails: bool, tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """The next ~7 GB fit is admitted on slot release: no canary model may still be alive."""
+    import weakref
+
+    import helix.cli as cli_mod
+
+    refs: list[weakref.ref[Any]] = []
+    alive_at_release: list[int] = []
+
+    class _Model:
+        def embed_queries(self, texts: list[str]) -> list[list[float]]:
+            return [[0.0] for _ in texts]
+
+        def rerank(self, query: str, passages: list[str], top_k: int = 10) -> list[Any]:
+            return []
+
+    def _model(*_: Any) -> _Model:
+        model = _Model()
+        refs.append(weakref.ref(model))
+        return model
+
+    def _backends(*, base_embedder: Any, candidate_embedder: Any, reranker: Any, **_: Any) -> Any:
+        async def _retrieve(query: str, collection: str, k: int) -> list[str]:
+            return [str(id(m)) for m in (base_embedder, candidate_embedder, reranker)]
+
+        return None, _retrieve
+
+    async def _promote(**kwargs: Any) -> PromoteResult:
+        if promote_fails:
+            raise RuntimeError("canary failed")
+        return _PROMOTE_RESULT
+
+    class _CheckingSlot(asyncio.Semaphore):
+        def release(self) -> None:
+            alive_at_release.append(sum(ref() is not None for ref in refs))
+            super().release()
+
+    with (
+        _stub_pipeline(lambda *a, **kw: _TRAIN_RESULT),
+        patch.object(cli_mod, "_build_embedder", _model),
+        patch.object(cli_mod, "_build_candidate_embedder", _model),
+        patch.object(cli_mod, "_build_reranker", _model),
+        patch("helix.worker.__main__._warm_models", new=lambda *a: None),
+        patch("helix.worker.__main__.build_promotion_backends", new=_backends),
+        patch("helix.worker.__main__.promote_candidate", new=_promote),
+        patch("helix.worker.__main__._TRAINING_SLOTS", _CheckingSlot(1)),
+    ):
+        run = _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="t.jsonl",
+            eval_split="e.jsonl",
+            corpus_alias="corpus.release",
+            ch_http_url="http://localhost:8123",
+            models_dir=str(tmp_path),
+            span_logger=span_logger,
+        )
+        if promote_fails:
+            with pytest.raises(RuntimeError, match="canary failed"):
+                await run
+        else:
+            await run
+
+    assert len(refs) == 3
+    assert alive_at_release == [0]
