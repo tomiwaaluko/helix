@@ -354,10 +354,10 @@ Core tables:
 Migrations on disk:
 
 ```
-migrations/202606150001_initial_schema.sql              -- core tables
-migrations/202606160001_finetune_jobs.sql               -- M9b finetune_jobs
-migrations/202606160002_embedding_jobs_finetune_link.sql -- M10 FK + index
-migrations/clickhouse/202606150001_initial_schema.sql   -- ClickHouse tables
+migrations/202606150001_initial_schema.up.sql               -- core tables
+migrations/202606160001_finetune_jobs.up.sql                -- M9b finetune_jobs
+migrations/202606160002_embedding_jobs_finetune_link.up.sql -- M10 FK + index
+migrations/clickhouse/202606150001_initial_schema.sql       -- ClickHouse tables
 ```
 
 Example — `embedding_jobs.metrics` shape:
@@ -901,7 +901,7 @@ SPEC.md AGENTS.md CLAUDE.md CODEX.md CHANGELOG.md HANDOFF.md ISSUES.md README.md
 - **TypeScript:** App Router, server components by default; TanStack Query (no direct
   fetch in components); shadcn/ui only; Tailwind; API types generated, never
   hand-written.
-- **SQL:** `snake_case`; up-only migrations named `YYYYMMDDHHMM_description.sql`,
+- **SQL:** `snake_case`; up-only migrations named `YYYYMMDDHHMM_description.up.sql`,
   never edited after merge; explicit indices on hot-path WHERE/JOIN columns;
   ClickHouse 90-day TTL by default.
 - **Protobuf:** one service per file; field numbers never reused (removed →

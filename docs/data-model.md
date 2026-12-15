@@ -495,7 +495,16 @@ Blobs are content-hashed; deduplication is opportunistic (identical prompts map 
 
 ## Migration policy
 
-- Migrations live in `migrations/` with timestamp-prefixed filenames.
+- Migrations live in `migrations/` named `<YYYYMMDDHHMM>_<description>.up.sql`. The orchestrator applies them at startup with golang-migrate, whose file source silently ignores any other name; `cmd/orchestrator` `TestMigrationFilenames` enforces the convention.
+- golang-migrate records the applied version in `schema_migrations` (one row). A database whose migrations were applied by hand (e.g. `psql -f`) has no such row, so the orchestrator would re-run the first migration and fail with `dirty=true`. Baseline it once to the newest migration that was applied by hand (here, all four):
+
+  ```sql
+  CREATE TABLE IF NOT EXISTS schema_migrations (version bigint NOT NULL PRIMARY KEY, dirty boolean NOT NULL);
+  TRUNCATE schema_migrations;
+  INSERT INTO schema_migrations (version, dirty) VALUES (202612150001, false);
+  ```
+
+  The `TRUNCATE` also clears a `dirty` row left by a failed startup. If only some migrations were applied, use the version of the last one applied; the orchestrator applies the rest.
 - Up-only. We do not write down migrations. Reverting a schema change requires writing a forward migration that undoes it.
 - ClickHouse migrations use `ON CLUSTER` clauses gated by a Helm value (single-node dev does not need them).
 - Every breaking schema change bumps the workflow spec version that depends on it.

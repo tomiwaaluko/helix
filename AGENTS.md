@@ -27,8 +27,8 @@ The full stack on disk:
   `/runs/[id]`, `/runs/[id]/trace`, `/evals`, `/evals/[id]`, `/retrievals`, `/llm-calls`,
   `/finetune-jobs`, `/embeddings`. BFF route handlers in `web/app/api/`; types from `web/openapi.yaml`.
 - **Postgres 15** for run/task/worker state + `finetune_jobs` + `embedding_jobs`
-  (`migrations/202606150001_initial_schema.sql`, `202606160001_finetune_jobs.sql`,
-  `202606160002_embedding_jobs_finetune_link.sql`)
+  (`migrations/202606150001_initial_schema.up.sql`, `202606160001_finetune_jobs.up.sql`,
+  `202606160002_embedding_jobs_finetune_link.up.sql`)
 - **NATS JetStream** for task dispatch (`helix.tasks.dispatch.<pool>`)
 - **ClickHouse 24** for spans + `retrievals` + `llm_calls` + `eval_events` (all live)
 - **Redis 7** for the exactly-once sentinel and the LLM rate limiter (`worker/helix/runtime/idempotency.py`, `worker/helix/tools/rate_limit.py`)
@@ -185,7 +185,7 @@ Always run `make fmt && make lint && make test` before claiming work is done. In
 ### SQL (production)
 
 - `snake_case` everywhere.
-- Migrations are up-only. Name: `YYYYMMDDHHMM_description.sql`. Never edit a migration after it is merged to main.
+- Migrations are up-only. Name: `YYYYMMDDHHMM_description.up.sql` (golang-migrate only loads `*.up.sql`). Never edit a migration after it is merged to main.
 - Indices are explicit. Columns used in WHERE or JOIN of any hot path get an index in the same migration that adds them.
 - ClickHouse tables default to 90-day TTL on the partition key unless documented otherwise.
 

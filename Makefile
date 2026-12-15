@@ -100,7 +100,7 @@ test-integration:
 	cd worker && HELIX_INTEGRATION=1 python3.12 -m pytest tests/integration/ -x -q -v
 	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://localhost:9000?database=default} \
 	DATABASE_URL=$${DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
-	  go test -tags integration ./internal/... -count=1 -timeout 300s -v
+	  go test -tags integration ./cmd/... ./internal/... -count=1 -timeout 300s -v
 
 # ── Dashboard (web/) ──────────────────────────────────────────────────────────
 # Kept out of the node-free `make test`/`make lint` gate; run `make web-gate`
