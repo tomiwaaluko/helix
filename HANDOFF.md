@@ -37,6 +37,8 @@ Findings 5-6 needed no change.
 
 **Open questions / gotchas:** none new.
 
+---
+
 ## 2026-12-15 — Devin → next session (S2.1: safe split names, one data root)
 
 **Timestamp:** 2026-12-15 18:16 EST
