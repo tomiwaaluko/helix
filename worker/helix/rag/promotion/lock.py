@@ -25,7 +25,7 @@ _local_locks: dict[str, asyncio.Lock] = {}
 
 
 async def _renew(lock: Lock, every_s: float) -> None:
-    from redis.exceptions import LockError
+    from redis.exceptions import LockError, RedisError
 
     while True:
         await asyncio.sleep(every_s)
@@ -36,6 +36,9 @@ async def _renew(lock: Lock, every_s: float) -> None:
             # before the swap; add a fencing check in promote_candidate if this shows up.
             logger.error("promotion lock %s lost while held", lock.name)
             return
+        except RedisError:
+            # A blip: the lease may still be valid, so keep trying on the next tick.
+            logger.warning("promotion lock %s renewal failed", lock.name, exc_info=True)
 
 
 @contextlib.asynccontextmanager
@@ -48,7 +51,7 @@ async def promotion_lock(
             yield
         return
 
-    from redis.exceptions import LockError
+    from redis.exceptions import RedisError
 
     lock = redis.lock(f"{_KEY_PREFIX}:{alias}", timeout=ttl_s, sleep=1.0, thread_local=False)
     await lock.acquire()
@@ -61,5 +64,5 @@ async def promotion_lock(
             await renewer
         try:
             await lock.release()
-        except LockError:
-            logger.error("promotion lock %s was not held at release", lock.name)
+        except RedisError:  # the work is done; an unreleased lock just expires after ttl_s
+            logger.error("promotion lock %s release failed", lock.name, exc_info=True)

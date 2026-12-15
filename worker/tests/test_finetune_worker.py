@@ -7,9 +7,10 @@ promotion backends so the tests run without ClickHouse, Qdrant, or a GPU.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -37,14 +38,14 @@ _CASE = FailureCase(
 _TRIPLET = MagicMock()
 _TRAIN_RESULT = TrainResult(
     base_model="nomic-ai/nomic-embed-text-v1.5",
-    output_dir="/tmp/finetune-test-job",
+    output_dir="/tmp/finetune-00000000-0000-4000-8000-000000000001",
     triplets_count=3,
     config=TrainConfig(),
 )
 _PROMOTE_RESULT = PromoteResult(
-    job_id="test-job",
+    job_id="00000000-0000-4000-8000-000000000001",
     status="promoted",
-    collection="corpus.candidate.test-job",
+    collection="corpus.candidate.00000000-0000-4000-8000-000000000001",
     metrics={"before": {"mean": 0.72}, "after": {"mean": 0.81}},
 )
 
@@ -65,6 +66,7 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
         patch("helix.worker.__main__.QdrantAdapter"),
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
         patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
+        patch("helix.worker.__main__._warm_models"),
         patch("helix.worker.__main__.load_dataset", return_value=[MagicMock()]),
         patch.dict(
             "os.environ",
@@ -75,7 +77,7 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
         mock_promote.return_value = _PROMOTE_RESULT
 
         result = await _run_finetune_job(
-            job_id="test-job",
+            job_id="00000000-0000-4000-8000-000000000001",
             train_split="evals/datasets/hotpotqa_train_1000.jsonl",
             eval_split="evals/datasets/hotpotqa_dev_100.jsonl",
             ch_http_url="http://localhost:8123",
@@ -83,7 +85,7 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
             span_logger=span_logger,
         )
 
-    assert result["job_id"] == "test-job"
+    assert result["job_id"] == "00000000-0000-4000-8000-000000000001"
     assert result["outcome"] == "promoted"
     assert result["failures"] == 1
     assert result["triplets"] == 3
@@ -100,12 +102,14 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
 @pytest.mark.asyncio
 async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: SpanLogger) -> None:
     """When S3 is configured, the checkpoint is tarred + uploaded and the URI returned."""
-    output_dir = tmp_path / "art-job"
+    output_dir = tmp_path / "00000000-0000-4000-8000-000000000002"
     output_dir.mkdir()
     (output_dir / "model.bin").write_bytes(b"weights")
 
     blob = MagicMock()
-    blob.put_artifact = AsyncMock(return_value="s3://helix-blobs/artifacts/art-job.tar.gz")
+    blob.put_artifact = AsyncMock(
+        return_value="s3://helix-blobs/artifacts/00000000-0000-4000-8000-000000000002.tar.gz"
+    )
 
     with (
         patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine,
@@ -115,6 +119,7 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
         patch("helix.worker.__main__.QdrantAdapter"),
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
         patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
+        patch("helix.worker.__main__._warm_models"),
         patch("helix.worker.__main__.load_dataset", return_value=[MagicMock()]),
         patch("helix.worker.__main__.BlobStore.from_env", return_value=blob),
         patch.dict("os.environ", {"S3_ENDPOINT": "http://localhost:9100"}),
@@ -123,7 +128,7 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
         mock_promote.return_value = _PROMOTE_RESULT
 
         result = await _run_finetune_job(
-            job_id="art-job",
+            job_id="00000000-0000-4000-8000-000000000002",
             train_split="t.jsonl",
             eval_split="e.jsonl",
             ch_http_url="http://localhost:8123",
@@ -131,7 +136,10 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
             span_logger=span_logger,
         )
 
-    assert result["artifact_uri"] == "s3://helix-blobs/artifacts/art-job.tar.gz"
+    assert (
+        result["artifact_uri"]
+        == "s3://helix-blobs/artifacts/00000000-0000-4000-8000-000000000002.tar.gz"
+    )
     blob.put_artifact.assert_awaited_once()
     # The uploaded payload is a non-empty gzip tarball.
     uploaded_bytes = blob.put_artifact.await_args.args[0]
@@ -146,7 +154,7 @@ async def test_run_finetune_job_no_failures(span_logger: SpanLogger) -> None:
     with patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine:
         mock_mine.return_value = []
         result = await _run_finetune_job(
-            job_id="job-nf",
+            job_id="00000000-0000-4000-8000-000000000003",
             train_split="train.jsonl",
             eval_split="eval.jsonl",
             ch_http_url="http://localhost:8123",
@@ -163,7 +171,7 @@ async def test_run_finetune_job_no_clickhouse_url(span_logger: SpanLogger) -> No
     """Raises RuntimeError when CLICKHOUSE_HTTP_URL is not set."""
     with pytest.raises(RuntimeError, match="CLICKHOUSE_HTTP_URL"):
         await _run_finetune_job(
-            job_id="job-nc",
+            job_id="00000000-0000-4000-8000-000000000004",
             train_split="train.jsonl",
             eval_split="eval.jsonl",
             ch_http_url=None,
@@ -208,6 +216,7 @@ def _stub_pipeline(train: Any) -> Iterator[AsyncMock]:
             patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None))
         )
         stack.enter_context(patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock))
+        stack.enter_context(patch("helix.worker.__main__._warm_models"))
         stack.enter_context(patch("helix.worker.__main__.load_dataset", return_value=[MagicMock()]))
         yield promote
 
@@ -219,7 +228,7 @@ async def test_run_finetune_job_swaps_the_requested_alias(
     """corpus_alias=X is both evaluated and swapped (not corpus.active)."""
     with _stub_pipeline(lambda *a, **kw: _TRAIN_RESULT) as mock_promote:
         await _run_finetune_job(
-            job_id="alias-job",
+            job_id="00000000-0000-4000-8000-000000000005",
             train_split="t.jsonl",
             eval_split="e.jsonl",
             corpus_alias="corpus.bright.active",
@@ -229,7 +238,7 @@ async def test_run_finetune_job_swaps_the_requested_alias(
         )
     kwargs = mock_promote.await_args.kwargs
     assert kwargs["active_alias"] == "corpus.bright.active"
-    assert kwargs["checkpoint_dir"] == str(tmp_path / "alias-job")
+    assert kwargs["checkpoint_dir"] == str(tmp_path / "00000000-0000-4000-8000-000000000005")
 
 
 @pytest.mark.asyncio
@@ -244,7 +253,7 @@ async def test_run_finetune_job_trains_with_shared_config(
 
     with _stub_pipeline(_train):
         await _run_finetune_job(
-            job_id="cfg-job",
+            job_id="00000000-0000-4000-8000-000000000006",
             train_split="t.jsonl",
             eval_split="e.jsonl",
             ch_http_url="http://localhost:8123",
@@ -291,7 +300,7 @@ async def test_training_does_not_stall_the_event_loop(
         ticker = asyncio.create_task(_heartbeat())
         await asyncio.sleep(0.1)  # let the ticker start before training blocks
         await _run_finetune_job(
-            job_id="lag-job",
+            job_id="00000000-0000-4000-8000-000000000007",
             train_split="t.jsonl",
             eval_split="e.jsonl",
             ch_http_url="http://localhost:8123",
@@ -312,3 +321,111 @@ def test_cli_and_worker_share_promotion_backends_and_train_config() -> None:
     assert cli_mod.build_promotion_backends is worker_mod.build_promotion_backends
     batch_opt = next(p for p in cli_mod.finetune.params if p.name == "batch_size")
     assert batch_opt.default == DEFAULT_TRAIN_CONFIG.batch_size
+
+
+_JOB_A = "00000000-0000-4000-8000-0000000000a1"
+_JOB_B = "00000000-0000-4000-8000-0000000000b2"
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_job_wires_canary_lock_and_warmup(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """Shared backends reach promote_candidate; models warm before the lock; prune is scoped."""
+    events: list[str] = []
+    index_sentinel, retrieve_sentinel = object(), object()
+    redis_sentinel = object()
+
+    @asynccontextmanager
+    async def _recording_lock(alias: str, redis: Any = None) -> AsyncIterator[None]:
+        events.append(f"lock:{alias}:{redis is redis_sentinel}")
+        yield
+        events.append("unlock")
+
+    async def _promote(**kwargs: Any) -> PromoteResult:
+        events.append("promote")
+        return _PROMOTE_RESULT
+
+    async def _prune(adapter: Any, *, alias: str) -> list[str]:
+        events.append(f"prune:{alias}")
+        return []
+
+    with (
+        _stub_pipeline(lambda *a, **kw: _TRAIN_RESULT) as mock_promote,
+        patch(
+            "helix.worker.__main__.build_promotion_backends",
+            return_value=(index_sentinel, retrieve_sentinel),
+        ),
+        patch("helix.worker.__main__.promotion_lock", _recording_lock),
+        patch("helix.worker.__main__.prune_candidates", side_effect=_prune),
+        patch("helix.worker.__main__._warm_models", side_effect=lambda *a: events.append("warm")),
+    ):
+        mock_promote.side_effect = _promote
+        await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="t.jsonl",
+            eval_split="e.jsonl",
+            corpus_alias="corpus.x",
+            ch_http_url="http://localhost:8123",
+            models_dir=str(tmp_path),
+            redis=redis_sentinel,  # type: ignore[arg-type]
+            span_logger=span_logger,
+        )
+
+    kwargs = mock_promote.await_args.kwargs
+    assert kwargs["index_fn"] is index_sentinel
+    assert kwargs["retrieve_fn"] is retrieve_sentinel
+    assert events == ["warm", "lock:corpus.x:True", "promote", "prune:corpus.x", "unlock"]
+
+
+@pytest.mark.asyncio
+async def test_finetune_jobs_train_one_at_a_time(tmp_path: Any, span_logger: SpanLogger) -> None:
+    """RemoteEngine runs acked tasks concurrently; only one ~7 GB fit may run per pod."""
+    active = peak = 0
+    mu = threading.Lock()
+
+    def _train(*args: Any, **kwargs: Any) -> TrainResult:
+        nonlocal active, peak
+        with mu:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.3)
+        with mu:
+            active -= 1
+        return _TRAIN_RESULT
+
+    with (
+        _stub_pipeline(_train),
+        patch("helix.worker.__main__._TRAINING_SLOTS", asyncio.Semaphore(1)),
+    ):
+        await asyncio.gather(
+            *(
+                _run_finetune_job(
+                    job_id=job,
+                    train_split="t.jsonl",
+                    eval_split="e.jsonl",
+                    ch_http_url="http://localhost:8123",
+                    models_dir=str(tmp_path),
+                    span_logger=span_logger,
+                )
+                for job in (_JOB_A, _JOB_B)
+            )
+        )
+    assert peak == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_id", ["", "..", "../etc", "not-a-uuid"])
+async def test_run_finetune_job_rejects_non_uuid_job_id(
+    job_id: str, tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """job_id names a dir that is rmtree'd; anything but a UUID is refused before any I/O."""
+    with pytest.raises(ValueError):
+        await _run_finetune_job(
+            job_id=job_id,
+            train_split="t.jsonl",
+            eval_split="e.jsonl",
+            ch_http_url="http://localhost:8123",
+            models_dir=str(tmp_path),
+            span_logger=span_logger,
+        )

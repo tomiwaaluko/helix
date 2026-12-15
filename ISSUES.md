@@ -185,6 +185,22 @@
 
 ## Pipeline / design traps
 
+### Moving training off the event loop let one worker run several trainings at once
+
+- **Date / session:** 2026-12-15, Devin (PR 8 review)
+- **Symptom:** a reviewer repro ran two `_run_finetune_job` calls under `asyncio.gather` and saw
+  2 trainings at the same time. Each fit peaks around 7 GB and the finetune pod limit is 8Gi, so
+  this means an OOM kill, and both tasks are already acked, so both are lost.
+- **Root cause:** `RemoteEngine.run` acks each NATS message and starts it with
+  `asyncio.create_task`, with no limit on concurrent tasks. The blocking `train_embedding` call
+  used to hold the event loop, and that alone kept trainings one at a time. Wrapping it in
+  `asyncio.to_thread` (to keep heartbeats flowing) removed that serialization.
+- **Fix:** a module-level `asyncio.Semaphore(1)` (`_TRAINING_SLOTS` in `worker/__main__.py`)
+  around training and promotion.
+- **Guard:** `test_finetune_jobs_train_one_at_a_time`.
+- **Watch for:** any other blocking call moved into a thread inside a task handler. The engine
+  itself still has no concurrency limit (audit H3, slice S5.1).
+
 ### Orchestrator migration runner finds no migration files (fixed)
 
 - **Date / session:** 2026-12-15, Devin

@@ -86,12 +86,14 @@ def candidate_collection(job_id: str) -> str:
     return f"{_CANDIDATE_PREFIX}{job_id}"
 
 
-async def prune_candidates(adapter: QdrantAdapter, *, keep: int = 3) -> list[str]:
-    """Delete candidate collections beyond the ``keep`` most recently indexed.
+async def prune_candidates(adapter: QdrantAdapter, *, alias: str, keep: int = 3) -> list[str]:
+    """Delete ``alias``'s candidate collections beyond the ``keep`` most recently indexed.
 
-    Never deletes a collection that any alias points at (a promoted candidate is
-    live). Collections without an ``indexed_at`` stamp (pre-stamp or still empty)
-    are left alone, since their age is unknown. Returns the deleted names.
+    Only candidates stamped with ``alias`` are considered, so a caller holding the
+    per-alias promotion lock never races another alias's evaluation. Never deletes a
+    collection that any alias points at (a promoted candidate is live). Collections
+    without an ``indexed_at`` stamp (pre-stamp or still empty) are left alone, since
+    their age is unknown. Returns the deleted names.
     """
     targets = await adapter.alias_targets()
     stamped: list[tuple[float, str]] = []
@@ -99,7 +101,11 @@ async def prune_candidates(adapter: QdrantAdapter, *, keep: int = 3) -> list[str
         if not name.startswith(_CANDIDATE_PREFIX) or name in targets:
             continue
         payload = await adapter.first_payload(name)
-        if payload and isinstance(payload.get("indexed_at"), int | float):
+        if (
+            payload
+            and payload.get("alias") == alias
+            and isinstance(payload.get("indexed_at"), int | float)
+        ):
             stamped.append((float(payload["indexed_at"]), name))
     stamped.sort(reverse=True)
     doomed = [name for _, name in stamped[keep:]]
@@ -145,6 +151,7 @@ def _make_default_index_fn(
     checkpoint_dir: str,
     adapter: QdrantAdapter,
     config: PromoteConfig,
+    alias: str,
 ) -> IndexFn:
     """Real backend: embed corpus with candidate model and upsert into collection."""
 
@@ -179,7 +186,9 @@ def _make_default_index_fn(
                     "chunk_id": c.chunk_id,
                     "text": c.text,
                     "source": c.source,
-                    "indexed_at": indexed_at,  # orders candidates for prune_candidates
+                    # alias + indexed_at scope and order candidates for prune_candidates
+                    "alias": alias,
+                    "indexed_at": indexed_at,
                 },
             )
             for c, v in zip(chunks, vectors, strict=True)
@@ -242,7 +251,7 @@ async def promote_candidate(
     corpus = str(corpus_path)
     coll = candidate_collection(job_id)
 
-    _index = index_fn or _make_default_index_fn(ckpt, adapter, cfg)
+    _index = index_fn or _make_default_index_fn(ckpt, adapter, cfg, active_alias)
     _retrieve = retrieve_fn or _make_default_retrieve_fn(ckpt, adapter, coll)
 
     if store is not None:

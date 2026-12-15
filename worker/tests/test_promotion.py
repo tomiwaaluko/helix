@@ -444,20 +444,22 @@ async def test_prune_candidates_keeps_newest_and_alias_targets() -> None:
 
     adapter = QdrantAdapter(client=AsyncQdrantClient(location=":memory:"))
 
-    async def _make(name: str, indexed_at: float | None) -> None:
+    async def _make(name: str, indexed_at: float | None, alias: str = "corpus.active") -> None:
         await adapter.create_collection(name, vector_size=2)
         if indexed_at is not None:
-            payload = {"doc_id": "d", "indexed_at": indexed_at}
+            payload = {"doc_id": "d", "alias": alias, "indexed_at": indexed_at}
             await adapter.upsert_to(name, [Point(id=1, vector=[1.0, 0.0], payload=payload)])
 
     for i in range(6):  # job0 oldest … job5 newest
         await _make(candidate_collection(f"job{i}"), indexed_at=float(i))
     await _make(candidate_collection("unstamped"), indexed_at=None)
+    # Another alias's old candidate: its own lock holder owns it, so it is not ours to prune.
+    await _make(candidate_collection("other"), indexed_at=-1.0, alias="corpus.bright.active")
     await _make("corpus.base", indexed_at=0.0)
     # job0 is the oldest but live behind an alias: never pruned.
     await adapter.set_alias("corpus.active", candidate_collection("job0"))
 
-    deleted = await prune_candidates(adapter, keep=3)
+    deleted = await prune_candidates(adapter, alias="corpus.active", keep=3)
     remaining = set(await adapter.collection_names())
     await adapter.aclose()
 
@@ -466,6 +468,7 @@ async def test_prune_candidates_keeps_newest_and_alias_targets() -> None:
     assert remaining == {
         "corpus.base",
         candidate_collection("unstamped"),
+        candidate_collection("other"),
         candidate_collection("job0"),
         candidate_collection("job3"),
         candidate_collection("job4"),
@@ -560,3 +563,93 @@ async def test_promotion_lock_redis_serializes_and_renews() -> None:
         await asyncio.sleep(0.05)  # > ttl/3: the renewer must have extended the lease
     assert redis.calls[0] == "acquire" and redis.calls[-1] == "release"
     assert "reacquire" in redis.calls
+
+
+async def test_default_index_fn_stamps_alias_and_indexed_at(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pruning depends on the stamp: every candidate point carries alias + indexed_at."""
+    import helix.rag.chunker as chunker
+    import helix.tools.embedder as embedder_mod
+    from helix.rag.chunker import Chunk
+    from helix.rag.promotion.promote import PromoteConfig, _make_default_index_fn
+
+    class _StubEmbedder:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(embedder_mod, "Embedder", _StubEmbedder)
+    monkeypatch.setattr(
+        chunker,
+        "chunk_document",
+        lambda doc_id, text, source: [Chunk(f"{doc_id}#0", doc_id, text, source, 1)],
+    )
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text('{"id": "d1", "text": "t", "source": "s"}\n', encoding="utf-8")
+
+    upserted: list[Any] = []
+
+    class _Adapter:
+        async def create_collection(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        async def upsert_to(self, collection: str, points: list[Any]) -> None:
+            upserted.extend(points)
+
+    index = _make_default_index_fn("ckpt", _Adapter(), PromoteConfig(), "corpus.x")  # type: ignore[arg-type]
+    await index(str(corpus), "corpus.candidate.j")
+
+    assert upserted
+    for point in upserted:
+        assert point.payload["alias"] == "corpus.x"
+        assert isinstance(point.payload["indexed_at"], float)
+
+
+class _BlipLock:
+    name = "helix:promote:a"
+
+    def __init__(self, fail_on: str) -> None:
+        self.fail_on = fail_on
+        self.renewals = 0
+
+    async def acquire(self) -> bool:
+        return True
+
+    async def reacquire(self) -> bool:
+        from redis.exceptions import ConnectionError as RedisConnError
+
+        self.renewals += 1
+        if self.fail_on == "reacquire":
+            raise RedisConnError("redis blip")
+        return True
+
+    async def release(self) -> None:
+        from redis.exceptions import ConnectionError as RedisConnError
+
+        if self.fail_on == "release":
+            raise RedisConnError("redis down")
+
+
+@pytest.mark.parametrize("fail_on", ["reacquire", "release"])
+async def test_promotion_lock_survives_redis_blip_after_the_swap(fail_on: str) -> None:
+    """A Redis error after the body (the swap) has landed must not fail the job."""
+    import asyncio
+
+    from helix.rag.promotion.lock import promotion_lock
+
+    lock = _BlipLock(fail_on)
+
+    class _Redis:
+        def lock(self, name: str, **kw: Any) -> _BlipLock:
+            return lock
+
+    swapped = False
+    async with promotion_lock("a", _Redis(), ttl_s=0.03):  # type: ignore[arg-type]
+        await asyncio.sleep(0.05)
+        swapped = True
+    assert swapped
+    if fail_on == "reacquire":
+        assert lock.renewals >= 2, "renewer must keep retrying after a blip"

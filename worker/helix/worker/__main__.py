@@ -19,6 +19,7 @@ import logging
 import os
 import shutil
 import tarfile
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,11 +47,18 @@ from helix.workflows.deep_research import ResearchDeps, deep_research, using_res
 if TYPE_CHECKING:
     from redis.asyncio import Redis
 
+    from helix.tools.embedder import Embedder
+    from helix.tools.reranker import Reranker
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
 )
 logger = logging.getLogger("helix.worker")
+
+# One fit (~7 GB peak) per pod: RemoteEngine starts every acked task at once, so training
+# and the candidate corpus embed are capped here (the finetune pool limit is 8Gi).
+_TRAINING_SLOTS = asyncio.Semaphore(1)
 
 
 def _build_deps(
@@ -130,6 +138,13 @@ async def _upload_artifact(output_dir: str, job_id: str) -> str | None:
     return uri
 
 
+def _warm_models(embedders: tuple[Embedder, ...], reranker: Reranker) -> None:
+    """Force the lazy model loads (blocking; run via ``asyncio.to_thread``)."""
+    for embedder in embedders:
+        embedder.embed_queries(["warmup"])
+    reranker.rerank("warmup", ["warmup"])
+
+
 async def _run_finetune_job(
     *,
     job_id: str,
@@ -147,6 +162,8 @@ async def _run_finetune_job(
     Returns a dict compatible with FinetuneTaskOutput (Go store) so the gRPC
     CompleteTask hook can update finetune_jobs in Postgres.
     """
+    # job_id is task input and names the dir rmtree'd below: only a UUID may reach a path.
+    job_id = str(uuid.UUID(job_id))
     output_dir = str(Path(models_dir) / job_id)
 
     # Phase 1: mine failures from ClickHouse.
@@ -184,52 +201,63 @@ async def _run_finetune_job(
             "triplets": 0,
         }
 
-    # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
-    train_result: TrainResult = await asyncio.to_thread(
-        train_embedding, triplets, output_dir, config=DEFAULT_TRAIN_CONFIG
-    )
-    logger.info(
-        "finetune_job %s: trained %d triplets → %s",
-        job_id,
-        train_result.triplets_count,
-        output_dir,
-    )
-
-    # Phase 3: promote with the same hybrid canary as `helix finetune`.
-    # The promotion outcome is returned; Postgres finetune_jobs is updated by
-    # the orchestrator's CompleteTask hook, not from here.
-    await emit_task_checkpoint("evaluating")
-    from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
-
-    qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
-    corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
-    eval_examples = load_dataset(eval_split)
-    adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
-    async with adapter:
-        index_fn, retrieve_fn = build_promotion_backends(
-            base_embedder=_build_embedder(span_logger),
-            candidate_embedder=_build_candidate_embedder(output_dir, span_logger),
-            reranker=_build_reranker(),
-            adapter=adapter,
-            candidate_collection=candidate_collection(job_id),
-            bm25_path=bm25_path,
-            span_logger=span_logger,
+    async with _TRAINING_SLOTS:
+        # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
+        train_result: TrainResult = await asyncio.to_thread(
+            train_embedding, triplets, output_dir, config=DEFAULT_TRAIN_CONFIG
         )
-        async with promotion_lock(corpus_alias, redis):
-            promote_result = await promote_candidate(
-                checkpoint_dir=output_dir,
-                corpus_path=corpus_path,
-                examples=eval_examples,
-                job_id=job_id,
+        logger.info(
+            "finetune_job %s: trained %d triplets → %s",
+            job_id,
+            train_result.triplets_count,
+            output_dir,
+        )
+
+        # Phase 3: promote with the same hybrid canary as `helix finetune`.
+        # The promotion outcome is returned; Postgres finetune_jobs is updated by
+        # the orchestrator's CompleteTask hook, not from here.
+        await emit_task_checkpoint("evaluating")
+        from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
+
+        qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
+        corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
+        eval_examples = load_dataset(eval_split)
+        adapter = QdrantAdapter(
+            url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger
+        )
+        async with adapter:
+            base_embedder = _build_embedder(span_logger)
+            candidate_embedder = _build_candidate_embedder(output_dir, span_logger)
+            reranker = _build_reranker()
+            # Cold model loads take tens of seconds: do them off the loop and before the lock,
+            # so neither heartbeats nor the Redis lease stall while the lock is held.
+            await asyncio.to_thread(_warm_models, (base_embedder, candidate_embedder), reranker)
+            index_fn, retrieve_fn = build_promotion_backends(
+                base_embedder=base_embedder,
+                candidate_embedder=candidate_embedder,
+                reranker=reranker,
                 adapter=adapter,
-                index_fn=index_fn,
-                retrieve_fn=retrieve_fn,
-                active_alias=corpus_alias,
+                candidate_collection=candidate_collection(job_id),
+                bm25_path=bm25_path,
+                span_logger=span_logger,
             )
-            try:
-                await prune_candidates(adapter)
-            except Exception:  # cleanup must not fail a job whose promotion already landed
-                logger.exception("finetune_job %s: pruning candidate collections failed", job_id)
+            async with promotion_lock(corpus_alias, redis):
+                promote_result = await promote_candidate(
+                    checkpoint_dir=output_dir,
+                    corpus_path=corpus_path,
+                    examples=eval_examples,
+                    job_id=job_id,
+                    adapter=adapter,
+                    index_fn=index_fn,
+                    retrieve_fn=retrieve_fn,
+                    active_alias=corpus_alias,
+                )
+                try:
+                    await prune_candidates(adapter, alias=corpus_alias)
+                except Exception:  # cleanup must not fail a job whose promotion already landed
+                    logger.exception(
+                        "finetune_job %s: pruning candidate collections failed", job_id
+                    )
 
     before = promote_result.metrics.get("before", {}).get("mean", 0.0)
     after = promote_result.metrics.get("after", {}).get("mean", 0.0)
