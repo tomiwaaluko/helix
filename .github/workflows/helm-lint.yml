@@ -31,3 +31,10 @@ jobs:
         run: helm template helix infra/helm/helix >/dev/null
       - name: helm template (production values)
         run: helm template helix infra/helm/helix --values infra/helm/helix/values-prod.yaml >/dev/null
+      - name: Assert runtime wiring in rendered chart
+        run: |
+          out=$(helm template helix infra/helm/helix)
+          echo "$out" | grep -q -- '- "--http_port=8222"'
+          [ "$(echo "$out" | grep -c 'name: HELIX_ORCHESTRATOR_GRPC_URL')" -eq 2 ]
+          echo "$out" | grep -q 'value: "grpc://helix-orchestrator:50051"'
+          echo "$out" | grep -q 'key: CLICKHOUSE_HTTP_URL'

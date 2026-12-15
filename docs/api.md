@@ -72,6 +72,8 @@ service Embeddings {
 
 JSON over HTTPS. Authenticated via bearer token in `Authorization: Bearer <token>` for v1. SSE endpoints use the same auth header.
 
+`GET /healthz` (outside `/api/v1/`) is unauthenticated and returns `200 {"status":"ok"}`; it exists for liveness/readiness probes.
+
 ### Runs
 
 | Method | Path | Purpose |

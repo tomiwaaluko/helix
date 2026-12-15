@@ -160,6 +160,35 @@
 
 ## Pipeline / design traps
 
+### Orchestrator migration runner finds no migration files (unfixed)
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** Running golang-migrate over `migrations/` (as `cmd/orchestrator/main.go`
+  `runMigrations` does) fails with `first .: file does not exist`, so the orchestrator would
+  exit with "migrations failed" at startup.
+- **Root cause:** golang-migrate's file source only matches `<version>_<title>.up.sql`
+  (`source.Regex`); every Postgres migration here is named `<version>_<title>.sql`, so the
+  source holds zero migrations and `m.Up()` returns `os.ErrNotExist`, not `ErrNoChange`.
+- **Fix:** none yet (out of scope for the small-bugs PR; renaming or switching the runner needs a
+  decision because applied DBs track versions). The store integration test applies
+  `migrations/*.sql` in order into a throwaway schema instead of using golang-migrate.
+- **Guard:** none. A test that runs `runMigrations` against Postgres would catch it.
+- **Watch for:** "migrations failed" / "file does not exist" in orchestrator startup logs.
+
+### Store SQL referenced columns and enum values that do not exist
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** Every embedding-job phase checkpoint logged `column ej.run_id does not exist`;
+  `no_failures`/`no_triplets`/`done` outcomes failed with `invalid input value for enum
+  embedding_job_status`; ~1 in 4 worker registrations failed `invalid input syntax for type uuid`.
+- **Root cause:** `internal/store` had no tests against a real Postgres, so SQL written against an
+  imagined schema (`embedding_jobs.run_id`, `updated_at`) and an unpadded `%x%x` "UUID" shipped.
+- **Fix:** phase update joins `finetune_jobs.run_id` → `embedding_jobs.finetune_job_id`; migration
+  `202612150001_embedding_job_outcome_statuses.sql`; worker IDs from `gen_random_uuid()`.
+- **Guard:** `internal/store/store_integration_test.go` (`-tags integration`, needs `DATABASE_URL`;
+  wired into `make test-integration`).
+- **Watch for:** new store SQL without a matching integration test.
+
 ### Training OOM-killed — MultipleNegativesRankingLoss memory scales with batch_size
 
 - **Date / session:** 2026-06-12, Claude Code
