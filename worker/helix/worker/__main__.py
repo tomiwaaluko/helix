@@ -17,10 +17,10 @@ import asyncio
 import io
 import logging
 import os
+import shutil
 import tarfile
-import tempfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
@@ -28,12 +28,13 @@ from helix import configure_redis
 from helix.eval.harness import load_dataset
 from helix.logging import SpanLogger
 from helix.rag.miner.miner import FailureCase, mine_from_clickhouse
-from helix.rag.promotion.promote import promote_candidate
+from helix.rag.promotion.backends import build_promotion_backends
+from helix.rag.promotion.lock import promotion_lock
+from helix.rag.promotion.promote import candidate_collection, promote_candidate, prune_candidates
 from helix.rag.retriever import HybridRetriever
-from helix.rag.trainer.train import TrainConfig, TrainResult, train_embedding
+from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainResult, train_embedding
 from helix.rag.trainer.triplets import build_triplets
 from helix.runtime.remote_engine import RemoteEngine, emit_task_checkpoint
-from helix.runtime.sqlite_store import SqliteStore
 from helix.tools.blob import BlobStore
 from helix.tools.bm25 import BM25Index
 from helix.tools.llm_cache import LLMCache
@@ -41,6 +42,9 @@ from helix.tools.qdrant_adapter import QdrantAdapter
 from helix.tools.rate_limit import RedisRateLimiter
 from helix.tools.redis_conn import get_redis
 from helix.workflows.deep_research import ResearchDeps, deep_research, using_research_deps
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
 
 logging.basicConfig(
     level=logging.INFO,
@@ -134,6 +138,8 @@ async def _run_finetune_job(
     corpus_alias: str = "corpus.active",
     ch_http_url: str | None = None,
     models_dir: str = "data/models",
+    bm25_path: str = "data/bright_bm25_index.pkl",
+    redis: Redis | None = None,
     span_logger: SpanLogger,
 ) -> dict[str, Any]:
     """Run the mine → train → promote pipeline for a production finetune job.
@@ -178,7 +184,10 @@ async def _run_finetune_job(
             "triplets": 0,
         }
 
-    train_result: TrainResult = train_embedding(triplets, output_dir, config=TrainConfig())
+    # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
+    train_result: TrainResult = await asyncio.to_thread(
+        train_embedding, triplets, output_dir, config=DEFAULT_TRAIN_CONFIG
+    )
     logger.info(
         "finetune_job %s: trained %d triplets → %s",
         job_id,
@@ -186,28 +195,41 @@ async def _run_finetune_job(
         output_dir,
     )
 
-    # Phase 3: promote — use a throw-away SQLiteStore for the canary step.
-    await emit_task_checkpoint("evaluating")
+    # Phase 3: promote with the same hybrid canary as `helix finetune`.
     # The promotion outcome is returned; Postgres finetune_jobs is updated by
     # the orchestrator's CompleteTask hook, not from here.
-    tmp_db = str(Path(tempfile.mkdtemp()) / f"finetune-{job_id}.db")
-    async with SqliteStore(tmp_db) as store:
-        await store.create_embedding_job("nomic-ai/nomic-embed-text-v1.5", {})
-        qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
-        adapter = QdrantAdapter(
-            url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger
-        )
-        eval_examples = load_dataset(eval_split)
+    await emit_task_checkpoint("evaluating")
+    from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
 
-        corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
-        promote_result = await promote_candidate(
-            checkpoint_dir=output_dir,
-            corpus_path=corpus_path,
-            examples=eval_examples,
-            job_id=job_id,
+    qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
+    corpus_path = os.environ.get("HELIX_CORPUS_PATH", "data/corpus.jsonl")
+    eval_examples = load_dataset(eval_split)
+    adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
+    async with adapter:
+        index_fn, retrieve_fn = build_promotion_backends(
+            base_embedder=_build_embedder(span_logger),
+            candidate_embedder=_build_candidate_embedder(output_dir, span_logger),
+            reranker=_build_reranker(),
             adapter=adapter,
-            store=store,
+            candidate_collection=candidate_collection(job_id),
+            bm25_path=bm25_path,
+            span_logger=span_logger,
         )
+        async with promotion_lock(corpus_alias, redis):
+            promote_result = await promote_candidate(
+                checkpoint_dir=output_dir,
+                corpus_path=corpus_path,
+                examples=eval_examples,
+                job_id=job_id,
+                adapter=adapter,
+                index_fn=index_fn,
+                retrieve_fn=retrieve_fn,
+                active_alias=corpus_alias,
+            )
+            try:
+                await prune_candidates(adapter)
+            except Exception:  # cleanup must not fail a job whose promotion already landed
+                logger.exception("finetune_job %s: pruning candidate collections failed", job_id)
 
     before = promote_result.metrics.get("before", {}).get("mean", 0.0)
     after = promote_result.metrics.get("after", {}).get("mean", 0.0)
@@ -221,6 +243,8 @@ async def _run_finetune_job(
 
     # Upload the trained checkpoint to MinIO (no-op when S3 is unconfigured).
     artifact_uri = await _upload_artifact(output_dir, job_id)
+    if artifact_uri is not None:
+        await asyncio.to_thread(shutil.rmtree, output_dir, ignore_errors=True)
 
     result: dict[str, Any] = {
         "job_id": job_id,
@@ -253,6 +277,12 @@ async def _run_finetune_job(
 @click.option("--collection", default="corpus.active", envvar="HELIX_COLLECTION")
 @click.option("--top-k", default=10, type=int, envvar="HELIX_TOP_K")
 @click.option("--model", default=None, envvar="HELIX_DEFAULT_MODEL")
+@click.option(
+    "--models-dir",
+    default="data/models",
+    envvar="HELIX_MODELS_DIR",
+    type=click.Path(file_okay=False, resolve_path=True),
+)
 def main(
     orchestrator: str,
     nats_url: str,
@@ -263,6 +293,7 @@ def main(
     collection: str,
     top_k: int,
     model: str | None,
+    models_dir: str,
 ) -> None:
     asyncio.run(
         _run(
@@ -275,6 +306,7 @@ def main(
             collection=collection,
             top_k=top_k,
             model=model,
+            models_dir=models_dir,
         )
     )
 
@@ -290,6 +322,7 @@ async def _run(
     collection: str,
     top_k: int,
     model: str | None,
+    models_dir: str = "data/models",
 ) -> None:
     span_logger = SpanLogger()
 
@@ -334,6 +367,9 @@ async def _run(
             eval_split=str(kw.get("eval_split", "")),
             corpus_alias=str(kw.get("corpus_alias", "corpus.active")),
             ch_http_url=ch_http_url,
+            models_dir=models_dir,
+            bm25_path=bm25_path,
+            redis=redis,
             span_logger=span_logger,
         )
 

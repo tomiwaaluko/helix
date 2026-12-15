@@ -264,15 +264,7 @@ def _patch_finetune_backends(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(cli_mod, "_train_backend", lambda: _stub_train_fn)
 
-    def _build_backends(
-        *,
-        checkpoint_dir: str,
-        adapter: Any,
-        candidate_collection: str,
-        bm25_path: str,
-        top_k: int,
-        span_logger: Any,
-    ) -> tuple[Any, Any]:
+    def _build_backends(*, adapter: Any, **_: Any) -> tuple[Any, Any]:
         async def _index(corpus_path: str, collection: str) -> None:
             captured["indexed"].append((corpus_path, collection))
             # Create the (empty) collection so the real alias swap on promotion resolves.
@@ -284,7 +276,7 @@ def _patch_finetune_backends(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
         return _index, _retrieve
 
-    monkeypatch.setattr(cli_mod, "_build_promotion_backends", _build_backends)
+    monkeypatch.setattr(cli_mod, "build_promotion_backends", _build_backends)
     return captured
 
 
@@ -500,7 +492,7 @@ def test_promotion_hybrid_retrieve_fn_routes_and_dedupes(
 ) -> None:
     """The real canary retrieve_fn runs the full hybrid pipeline against the right collection.
 
-    Exercises ``_build_promotion_backends`` end-to-end (HybridRetriever + RRF + rerank)
+    Exercises ``build_promotion_backends`` end-to-end (HybridRetriever + RRF + rerank)
     over real embedded Qdrant + BM25 — only the embedder model load is stubbed — and
     verifies the active vs candidate routing and doc-level dedup.
     """
@@ -509,22 +501,13 @@ def test_promotion_hybrid_retrieve_fn_routes_and_dedupes(
     import helix.cli as c
     from helix.rag.chunker import chunk_document
     from helix.rag.indexer import index_corpus
+    from helix.rag.promotion.backends import build_promotion_backends
     from helix.tools.bm25 import BM25Index
     from helix.tools.embedder import Embedder
     from helix.tools.qdrant_adapter import QdrantAdapter
 
     pytest.importorskip("qdrant_client")
     from qdrant_client import AsyncQdrantClient
-
-    monkeypatch.setattr(
-        c, "_build_embedder", lambda sl: Embedder(span_logger=sl, encode_fn=_encode)
-    )
-    monkeypatch.setattr(
-        c,
-        "_build_candidate_embedder",
-        lambda ckpt, sl: Embedder(span_logger=sl, encode_fn=_encode),
-    )
-    monkeypatch.setattr(c, "_build_reranker", lambda: Reranker(predict_fn=_overlap))
 
     async def _drive() -> tuple[list[str], list[str]]:
         embedder = Embedder(encode_fn=_encode)
@@ -547,15 +530,15 @@ def test_promotion_hybrid_retrieve_fn_routes_and_dedupes(
             alias="corpus.candidate",
             vector_size=_DIM,
         )
-        _, retrieve_fn = c._build_promotion_backends(
-            checkpoint_dir="ckpt",
+        _, retrieve_fn = build_promotion_backends(
+            base_embedder=Embedder(encode_fn=_encode),
+            candidate_embedder=Embedder(encode_fn=_encode),
+            reranker=Reranker(predict_fn=_overlap),
             adapter=adapter,
             candidate_collection="corpus.candidate.jobX",
             bm25_path="bm25.pkl",
-            top_k=3,
             span_logger=c._span_logger(None),
         )
-        assert retrieve_fn is not None
         active = await retrieve_fn("apple varieties", "corpus.active", 3)
         candidate = await retrieve_fn("apple varieties", "corpus.candidate.jobX", 3)
         await adapter.aclose()

@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Fix: the finetune worker now promotes the same way as `helix finetune`.** The hybrid canary
+  moved to `helix/rag/promotion/backends.py` and both paths use it (the worker was dense-only).
+  The worker evaluates and swaps the job's `corpus_alias` (it swapped `corpus.active`), trains
+  with the shared `DEFAULT_TRAIN_CONFIG` (`batch_size` 4, not 16), resolves `HELIX_MODELS_DIR`
+  to an absolute path, and runs training and corpus embedding in threads so heartbeats keep
+  flowing. Promotions on one alias are serialized (Redis lock with renewal, or a per-process
+  `asyncio.Lock`). The throwaway SQLite store is gone (`promote_candidate`'s `store` is
+  optional). The local checkpoint is deleted after upload, and archived candidate collections
+  beyond the newest 3 are pruned (never an alias target; points now carry `indexed_at`).
+
 - **CI gate + Postgres store harness.** New `.github/workflows/ci.yml` runs Go (build, vet, test,
   `go mod tidy` check, golangci-lint), Python 3.12 (ruff, `mypy --strict`, pytest) and web (lint,
   test, build) on every PR, plus the store tests against a `postgres:15` service. The jobs are not

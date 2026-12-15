@@ -263,7 +263,7 @@ async def test_promote_candidate_updates_job_on_promotion(tmp_path: Path) -> Non
 
     assert job is not None
     assert job.status == "promoted"
-    assert job.artifact_uri == "data/models/job-1"
+    assert job.artifact_uri == "ckpt"  # the real checkpoint dir, not a guessed path
     assert job.promoted_at is not None
     assert job.metrics is not None
     assert "before" in job.metrics
@@ -397,3 +397,166 @@ async def test_promote_candidate_returns_correct_result_type(
     assert isinstance(result, PromoteResult)
     assert result.job_id == "job-2"
     assert result.collection == coll
+
+
+# ---------------------------------------------------------------------------
+# Worker parity: store-less promotion onto a non-default alias
+# ---------------------------------------------------------------------------
+
+
+async def test_promote_candidate_without_store_evaluates_and_swaps_given_alias() -> None:
+    """The evaluated alias is the swapped alias, and no store is needed (worker path)."""
+    coll = candidate_collection("job-3")
+    adapter = _StubAdapter()
+    seen: list[str] = []
+
+    async def _retrieve(query: str, collection: str, k: int) -> list[str]:
+        seen.append(collection)
+        return [_GOLD_ID] if collection == coll else [_NEG_ID]
+
+    result = await promote_candidate(
+        "ckpt",
+        "corpus.jsonl",
+        [_EXAMPLE],
+        "job-3",
+        adapter=adapter,  # type: ignore[arg-type]
+        index_fn=_make_index_fn(),
+        retrieve_fn=_retrieve,
+        active_alias="corpus.bright.active",
+    )
+
+    assert result.status == "promoted"
+    assert seen == ["corpus.bright.active", coll]
+    assert adapter.aliases == {"corpus.bright.active": coll}
+
+
+# ---------------------------------------------------------------------------
+# prune_candidates
+# ---------------------------------------------------------------------------
+
+
+async def test_prune_candidates_keeps_newest_and_alias_targets() -> None:
+    pytest.importorskip("qdrant_client")
+    from qdrant_client import AsyncQdrantClient
+
+    from helix.rag.promotion.promote import prune_candidates
+    from helix.tools.qdrant_adapter import Point, QdrantAdapter
+
+    adapter = QdrantAdapter(client=AsyncQdrantClient(location=":memory:"))
+
+    async def _make(name: str, indexed_at: float | None) -> None:
+        await adapter.create_collection(name, vector_size=2)
+        if indexed_at is not None:
+            payload = {"doc_id": "d", "indexed_at": indexed_at}
+            await adapter.upsert_to(name, [Point(id=1, vector=[1.0, 0.0], payload=payload)])
+
+    for i in range(6):  # job0 oldest … job5 newest
+        await _make(candidate_collection(f"job{i}"), indexed_at=float(i))
+    await _make(candidate_collection("unstamped"), indexed_at=None)
+    await _make("corpus.base", indexed_at=0.0)
+    # job0 is the oldest but live behind an alias: never pruned.
+    await adapter.set_alias("corpus.active", candidate_collection("job0"))
+
+    deleted = await prune_candidates(adapter, keep=3)
+    remaining = set(await adapter.collection_names())
+    await adapter.aclose()
+
+    # Non-target stamped candidates are job1..job5; the newest 3 (job3..job5) stay.
+    assert sorted(deleted) == [candidate_collection("job1"), candidate_collection("job2")]
+    assert remaining == {
+        "corpus.base",
+        candidate_collection("unstamped"),
+        candidate_collection("job0"),
+        candidate_collection("job3"),
+        candidate_collection("job4"),
+        candidate_collection("job5"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# promotion_lock
+# ---------------------------------------------------------------------------
+
+
+async def _interleaving_trace(alias_a: str, alias_b: str, redis: Any = None) -> list[str]:
+    import asyncio
+
+    from helix.rag.promotion.lock import promotion_lock
+
+    trace: list[str] = []
+
+    async def _job(name: str, alias: str) -> None:
+        async with promotion_lock(alias, redis):
+            trace.append(f"{name}:evaluate")
+            await asyncio.sleep(0.05)
+            trace.append(f"{name}:swap")
+
+    await asyncio.gather(_job("a", alias_a), _job("b", alias_b))
+    return trace
+
+
+async def test_promotion_lock_serializes_same_alias_without_redis() -> None:
+    trace = await _interleaving_trace("lock.same", "lock.same")
+    assert trace in (
+        ["a:evaluate", "a:swap", "b:evaluate", "b:swap"],
+        ["b:evaluate", "b:swap", "a:evaluate", "a:swap"],
+    )
+
+
+async def test_promotion_lock_does_not_block_other_aliases() -> None:
+    trace = await _interleaving_trace("lock.x", "lock.y")
+    assert trace[:2] == ["a:evaluate", "b:evaluate"]
+
+
+class _FakeRedisLock:
+    """In-memory stand-in for redis.asyncio.lock.Lock; one shared asyncio.Lock per key."""
+
+    def __init__(self, held: dict[str, Any], name: str, calls: list[str]) -> None:
+        import asyncio
+
+        self.name, self._calls = name, calls
+        self._lock: asyncio.Lock = held.setdefault(name, asyncio.Lock())
+
+    async def acquire(self) -> bool:
+        await self._lock.acquire()
+        self._calls.append("acquire")
+        return True
+
+    async def reacquire(self) -> bool:
+        self._calls.append("reacquire")
+        return True
+
+    async def release(self) -> None:
+        self._lock.release()
+        self._calls.append("release")
+
+
+class _FakeRedis:
+    def __init__(self) -> None:
+        self.held: dict[str, Any] = {}
+        self.calls: list[str] = []
+        self.lock_kwargs: dict[str, Any] = {}
+
+    def lock(self, name: str, **kwargs: Any) -> _FakeRedisLock:
+        self.lock_kwargs = {"name": name, **kwargs}
+        return _FakeRedisLock(self.held, name, self.calls)
+
+
+async def test_promotion_lock_redis_serializes_and_renews() -> None:
+    import asyncio
+
+    from helix.rag.promotion.lock import promotion_lock
+
+    redis = _FakeRedis()
+    trace = await _interleaving_trace("corpus.r", "corpus.r", redis)
+    assert trace in (
+        ["a:evaluate", "a:swap", "b:evaluate", "b:swap"],
+        ["b:evaluate", "b:swap", "a:evaluate", "a:swap"],
+    )
+    assert redis.lock_kwargs["name"] == "helix:promote:corpus.r"
+
+    redis.calls.clear()
+    async with promotion_lock("corpus.r", redis, ttl_s=0.03):  # type: ignore[arg-type]
+        await asyncio.sleep(0.05)  # > ttl/3: the renewer must have extended the lease
+    assert redis.calls[0] == "acquire" and redis.calls[-1] == "release"
+    assert "reacquire" in redis.calls

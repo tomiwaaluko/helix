@@ -6,7 +6,7 @@ each arm independently rather than the paired delta. That makes a single positiv
 run hard to trust: a +0.09 mean lift could be a handful of lucky questions.
 
 This script re-runs the **identical** hybrid retrieval the canary used (it mirrors
-`helix.cli._build_promotion_backends`) over the canary split, scores both arms
+`helix.rag.promotion.backends.build_promotion_backends`) over the canary split, scores both arms
 per question, and reports:
 
   * the flip table (Miss→Hit, Hit→Miss, partial moves, unchanged),

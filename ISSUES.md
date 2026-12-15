@@ -247,6 +247,11 @@
 - **Guard:** none direct (the stub train backend used in unit tests bypasses
   `_default_train_fn` and never loads the real model). Covered operationally: the run monitor
   tracks process `VmRSS`; the isolated memory repro is the reference if defaults change.
+- **Update (2026-12-15, Devin):** the production finetune worker still trained at
+  `TrainConfig()` = batch 16. `TrainConfig.batch_size` now defaults to 4 and both the CLI and
+  the worker use `DEFAULT_TRAIN_CONFIG`; guarded by
+  `test_cli_and_worker_share_promotion_backends_and_train_config` and
+  `test_run_finetune_job_trains_with_shared_config`.
 - **Watch for:** a training-phase death with no traceback near `Computing widget examples`, or
   `status` stuck at `training` with an empty checkpoint dir → check `dmesg` for an OOM kill
   before assuming a code bug. Raising `--batch-size` or `negatives_per_query` re-inflates peak
@@ -280,6 +285,12 @@
   `QdrantAdapter.for_collection()` and `_build_candidate_embedder`. Commit `de5e697`.
 - **Guard:** `test_promotion_hybrid_retrieve_fn_routes_and_dedupes` drives the real hybrid
   retrieve_fn over embedded Qdrant + BM25.
+- **Update (2026-12-15, Devin):** the fix lived only in `helix/cli.py`; the production worker
+  still called `promote_candidate` with the dense-only default and evaluated/swapped the wrong
+  alias. The builder is now `build_promotion_backends` in `helix/rag/promotion/backends.py`,
+  shared by the CLI and the worker, and the worker passes `active_alias=corpus_alias`. Guarded by
+  `test_cli_and_worker_share_promotion_backends_and_train_config` and
+  `test_run_finetune_job_swaps_the_requested_alias`.
 
 ### Smoke corpus saturates recall — no measurable lift
 
@@ -406,6 +417,11 @@
 - **Guard:** none yet. A real fix: make `promote_candidate`/`_finetune` resolve `models_dir` relative
   to the same root as `--qdrant-path` (or require both absolute), and have promotion assert the
   checkpoint dir exists before recording `artifact_uri`.
+- **Update (2026-12-15, Devin):** partial fix. `--models-dir` (CLI and worker) now reads
+  `HELIX_MODELS_DIR` and is resolved to an absolute path at startup, and `promote_candidate`
+  records the real checkpoint dir as `artifact_uri` (it was a hardcoded `data/models/<job>`).
+  A relative path still resolves against the launch CWD; set `HELIX_MODELS_DIR` absolute to pin
+  it. Guard: `test_main_resolves_models_dir_to_absolute`.
 - **Watch for:** a promoted/archived job whose `artifact_uri` path is missing under the root — check
   the launch CWD and `worker/data/models/` before assuming the checkpoint was deleted.
 
