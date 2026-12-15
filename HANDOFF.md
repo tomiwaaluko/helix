@@ -5,6 +5,44 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (CI gate rebased on PR 6, reds fixed)
+
+**Timestamp:** 2026-12-15 12:00 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+6bd9299 Log the dependency-drift reds in ISSUES
+```
+```
+On branch fm/helix-ci-gate
+Your branch and 'origin/fm/helix-ci-gate' have diverged,
+and have 11 and 5 different commits each, respectively.
+  (use "git pull" if you want to integrate the remote branch with yours)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** https://github.com/tomiwaaluko/helix/pull/5, rebased on master after
+https://github.com/tomiwaaluko/helix/pull/6 merged. Done; PR open for review.
+
+**What shipped (one commit each):**
+- Review finding 2: `TestRunMigrations_FreshDatabase` reads `HELIX_TEST_DATABASE_URL` (was
+  `DATABASE_URL`), `make test-store` runs `./cmd/orchestrator/ ./internal/store/...`, so the CI
+  `store` job runs the real `runMigrations` guard. The store harness's pre-rename filename shortcut
+  is gone (every migration is `*.up.sql`). ISSUES.md guard lines updated.
+- `go mod tidy` output committed (indirect markers + go.sum only; no version changes).
+- `train.py` caps an unset (`None`) `max_seq_length` too, which fixes `mypy --strict`.
+- The promotion test's candidate alias no longer equals its collection name (qdrant-client 1.20).
+
+This closes the "pending finding 2" and the list of master's reds in the two entries below; with
+these, every CI job is expected green. Making the jobs required in branch protection is a
+maintainer step.
+
+**Gotchas:** Python deps still float (`>=`), so the `python` job can go red from upstream releases
+alone (ISSUES.md "Floating `>=` pins").
+
+---
+
 ## 2026-12-15 — Devin → next session (CI gate review fixes)
 
 **Timestamp:** 2026-12-15 11:46 EST
