@@ -133,6 +133,92 @@ func TestHealthz_NoAuth_Returns200(t *testing.T) {
 	}
 }
 
+func TestBearerAuth_TokenVariants(t *testing.T) {
+	cases := []struct {
+		name   string
+		header string
+		want   int
+	}{
+		{"exact token", "Bearer " + testToken, http.StatusOK},
+		{"empty token", "Bearer ", http.StatusUnauthorized},
+		{"token prefix", "Bearer " + testToken[:4], http.StatusUnauthorized},
+		{"token with suffix", "Bearer " + testToken + "x", http.StatusUnauthorized},
+		{"wrong scheme", "Basic " + testToken, http.StatusUnauthorized},
+	}
+	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil)
+			r.Header.Set("Authorization", tc.header)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("want %d, got %d", tc.want, w.Code)
+			}
+		})
+	}
+}
+
+func TestReadyz(t *testing.T) {
+	cases := []struct {
+		name         string
+		pingErr      error
+		disconnected bool
+		want         int
+	}{
+		{"postgres and nats up", nil, false, http.StatusOK},
+		{"postgres down", fmt.Errorf("dial tcp 10.0.0.5:5432: connection refused"), false, http.StatusServiceUnavailable},
+		{"nats disconnected", nil, true, http.StatusServiceUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &testutil.MockStore{PingFn: func(context.Context) error { return tc.pingErr }}
+			h := newHandler(s, &testutil.MockPublisher{Disconnected: tc.disconnected})
+			r := httptest.NewRequest(http.MethodGet, "/readyz", nil) // no token: probes are unauthenticated
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("want %d, got %d", tc.want, w.Code)
+			}
+			if strings.Contains(w.Body.String(), "10.0.0.5") {
+				t.Fatalf("readyz leaked internal detail: %s", w.Body.String())
+			}
+		})
+	}
+}
+
+func TestRequestBody_Oversized_Returns413(t *testing.T) {
+	h := api.NewHandler(&testutil.MockStore{}, &testutil.MockPublisher{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
+		WithEvals(&mockEvalWriter{}, &mockEvalQuerier{}).
+		WithFinetuneJobs(&mockFinetuneJobStorer{}).
+		Router()
+	big := `{"pad":"` + strings.Repeat("a", 2<<20) + `"}`
+	cases := []struct {
+		name string
+		path string
+		body string
+		want int
+	}{
+		{"runs oversized", "/api/v1/runs", big, http.StatusRequestEntityTooLarge},
+		{"eval events oversized", "/api/v1/evals/e1/events", big, http.StatusRequestEntityTooLarge},
+		{"finetune jobs oversized", "/api/v1/finetune-jobs", big, http.StatusRequestEntityTooLarge},
+		{"runs malformed", "/api/v1/runs", `{`, http.StatusBadRequest},
+		{"runs small", "/api/v1/runs", `{"workflow_name":"deep_research","input":{}}`, http.StatusCreated},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := authed(httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("want %d, got %d: %s", tc.want, w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestBearerAuth_CorrectToken_Passes(t *testing.T) {
 	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
 	r := authed(httptest.NewRequest(http.MethodGet, "/api/v1/runs", nil))

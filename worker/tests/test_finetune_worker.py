@@ -6,6 +6,7 @@ SQLiteStore so the tests run without ClickHouse, Qdrant, or a GPU.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -178,6 +179,7 @@ def test_main_reads_orchestrator_and_nats_from_env() -> None:
             env={
                 "HELIX_ORCHESTRATOR_GRPC_URL": "grpc://helix-orchestrator:50051",
                 "NATS_URL": "nats://helix-nats:4222",
+                "HELIX_MODELS_DIR": "/models",
             },
         )
 
@@ -185,3 +187,16 @@ def test_main_reads_orchestrator_and_nats_from_env() -> None:
     kwargs = mock_run.call_args.kwargs
     assert kwargs["orchestrator"] == "grpc://helix-orchestrator:50051"
     assert kwargs["nats_url"] == "nats://helix-nats:4222"
+    assert kwargs["models_dir"] == "/models"
+
+
+def test_main_models_dir_default_is_absolute() -> None:
+    with patch("helix.worker.__main__._run", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(
+            main, ["--pool", "finetune_job"], env={"HELIX_MODELS_DIR": None}
+        )
+
+    assert result.exit_code == 0, result.output
+    models_dir = Path(mock_run.call_args.kwargs["models_dir"])
+    assert models_dir.is_absolute()
+    assert models_dir == Path(__file__).resolve().parents[2] / "data" / "models"

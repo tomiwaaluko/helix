@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **API hardening and chart wiring.** Unauthenticated `GET /readyz` (Postgres ping + NATS
+  connection; `503` with no internal detail when either is down), and the chart's orchestrator
+  readiness probe now targets it. Request bodies are capped at 1 MiB (`413`), and the bearer token
+  is compared with `subtle.ConstantTimeCompare`. Worker `--models-dir` reads `HELIX_MODELS_DIR` and
+  defaults to the absolute repo-root `data/models`. Chart sets `HELIX_ENV=production` on both
+  worker pools (disables the LLM response cache) and moves Qdrant to `v1.12.0` (compose's version;
+  the code needs the Query API from 1.10). `helm-lint.yml` asserts all three.
+
 - **Fix: orchestrator migrations never ran.** golang-migrate only loads `*.up.sql`, so
   `runMigrations` found nothing and the orchestrator exited at startup with
   `first .: file does not exist`. Postgres migrations are renamed to `*.up.sql` (contents

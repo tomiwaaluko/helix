@@ -22,6 +22,7 @@ type MockStore struct {
 	IsWorkerDrainingFn func(ctx context.Context, workerID string) (bool, error)
 	CompleteTaskFn     func(ctx context.Context, result store.TaskResult) (string, error)
 	UpsertCheckpointFn func(ctx context.Context, taskID string, attempt int, state []byte) error
+	PingFn             func(ctx context.Context) error
 }
 
 func (m *MockStore) EnsureWorkflow(ctx context.Context, name string) (string, error) {
@@ -104,13 +105,23 @@ func (m *MockStore) UpsertCheckpoint(ctx context.Context, taskID string, attempt
 	return nil
 }
 
+func (m *MockStore) Ping(ctx context.Context) error {
+	if m.PingFn != nil {
+		return m.PingFn(ctx)
+	}
+	return nil
+}
+
 func (m *MockStore) Close() {}
 
 // MockPublisher is a test double for dispatch.Publisher.
 type MockPublisher struct {
 	PublishTaskEnvelopeFn func(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error
 	Published             []*helixv1.TaskEnvelope
+	Disconnected          bool // zero value reports a connected NATS client
 }
+
+func (p *MockPublisher) IsConnected() bool { return !p.Disconnected }
 
 func (p *MockPublisher) PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error {
 	if p.PublishTaskEnvelopeFn != nil {

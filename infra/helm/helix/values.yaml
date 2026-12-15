@@ -124,7 +124,7 @@ minio:
 # Qdrant
 # ---------------------------------------------------------------------------
 qdrant:
-  image: "qdrant/qdrant:v1.9.0"
+  image: "qdrant/qdrant:v1.12.0"
   pullPolicy: IfNotPresent
   port: 6333
   grpcPort: 6334

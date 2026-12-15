@@ -29,6 +29,8 @@ spec:
           env:
             - name: HELIX_POOL
               value: {{ .Values.worker.pool | quote }}
+            - name: HELIX_ENV
+              value: "production"
             - name: HELIX_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -112,6 +114,8 @@ spec:
           env:
             - name: HELIX_POOL
               value: {{ .Values.worker.finetune.pool | quote }}
+            - name: HELIX_ENV
+              value: "production"
             - name: HELIX_API_TOKEN
               valueFrom:
                 secretKeyRef:

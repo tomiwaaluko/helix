@@ -3,7 +3,9 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -22,6 +24,12 @@ import (
 type spanQuerier interface {
 	GetTraceSpans(ctx context.Context, traceID string) ([]clickhouse.SpanRow, error)
 }
+
+// maxBodyBytes caps request bodies; larger bodies get 413.
+const maxBodyBytes = 1 << 20
+
+// readyTimeout bounds the dependency checks behind GET /readyz.
+const readyTimeout = 2 * time.Second
 
 // presignExpiry is how long presigned blob/artifact GET URLs remain valid.
 const presignExpiry = time.Hour
@@ -141,11 +149,13 @@ func (h *Handler) WithEmbeddingJobs(ej embeddingJobStorer) *Handler {
 func (h *Handler) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	r.Use(limitBody)
 
-	// Unauthenticated so kubelet liveness/readiness probes can reach it.
+	// Unauthenticated so kubelet liveness/readiness probes can reach them.
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	r.Get("/readyz", h.readyz)
 
 	r.Group(func(r chi.Router) {
 		r.Use(h.bearerAuth)
@@ -190,7 +200,7 @@ func (h *Handler) bearerAuth(next http.Handler) http.Handler {
 		}
 
 		token := strings.TrimPrefix(authHeader, prefix)
-		if token != h.apiToken {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(h.apiToken)) != 1 {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
 			return
 		}
@@ -206,11 +216,51 @@ type createRunBody struct {
 	SubmittedBy  string          `json:"submitted_by"`
 }
 
+// readyz reports 200 only when Postgres answers a ping and NATS is connected.
+// Failure detail is logged, not returned, because the route is unauthenticated.
+func (h *Handler) readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+	defer cancel()
+	err := h.store.Ping(ctx)
+	if err == nil && !h.nats.IsConnected() {
+		err = errors.New("nats: not connected")
+	}
+	if err != nil {
+		h.logger.WarnContext(ctx, "readiness check failed", "error", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// limitBody caps every request body at maxBodyBytes.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// decodeBody decodes the JSON request body into v. On failure it writes 413
+// for an oversized body or 400 otherwise, and returns false.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	err := json.NewDecoder(r.Body).Decode(v)
+	if err == nil {
+		return true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
+		return false
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body: " + err.Error()})
+	return false
+}
+
 // createRun handles POST /api/v1/runs.
 func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 	var body createRunBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body: " + err.Error()})
+	if !decodeBody(w, r, &body) {
 		return
 	}
 
@@ -500,8 +550,7 @@ func (h *Handler) recordEvalEvents(w http.ResponseWriter, r *http.Request) {
 	evalID := chi.URLParam(r, "eval_id")
 
 	var body recordEvalEventsRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body: " + err.Error()})
+	if !decodeBody(w, r, &body) {
 		return
 	}
 	if len(body.Events) == 0 {
@@ -762,8 +811,7 @@ func (h *Handler) createFinetuneJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body createFinetuneJobBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body: " + err.Error()})
+	if !decodeBody(w, r, &body) {
 		return
 	}
 	if body.TrainSplit == "" || body.EvalSplit == "" {

@@ -14,6 +14,8 @@ import (
 // Publisher is the minimal interface the API layer needs from the dispatcher.
 type Publisher interface {
 	PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error
+	// IsConnected reports whether the NATS connection is up (used by GET /readyz).
+	IsConnected() bool
 }
 
 const (
@@ -104,6 +106,11 @@ func (c *Client) SubscribeCompletions(ctx context.Context, handler func(result *
 	}()
 
 	return nil
+}
+
+// IsConnected reports whether the underlying NATS connection is up.
+func (c *Client) IsConnected() bool {
+	return c.conn.IsConnected()
 }
 
 // Close drains and closes the underlying NATS connection.

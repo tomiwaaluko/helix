@@ -377,7 +377,11 @@
 - **Fix / workaround:** Run `finetune` from the repo root, or pass an absolute `--models-dir`. The B3
   checkpoint is intact at `worker/data/models/fd2aeba7a8af4ff3a83f78430ed90ec3`; the flip-analysis
   script points `--checkpoint` there explicitly.
-- **Guard:** none yet. A real fix: make `promote_candidate`/`_finetune` resolve `models_dir` relative
+- **Update (2026-12-15, Devin):** the production worker (`helix.worker.__main__`) now takes
+  `--models-dir` / `HELIX_MODELS_DIR` with an absolute repo-root default, guarded by
+  `test_main_models_dir_default_is_absolute`. The slice CLI (`helix.cli finetune --models-dir`)
+  still defaults to CWD-relative `data/models`.
+- **Guard:** none yet for the slice CLI. A real fix: make `promote_candidate`/`_finetune` resolve `models_dir` relative
   to the same root as `--qdrant-path` (or require both absolute), and have promotion assert the
   checkpoint dir exists before recording `artifact_uri`.
 - **Watch for:** a promoted/archived job whose `artifact_uri` path is missing under the root — check
