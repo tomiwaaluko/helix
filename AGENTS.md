@@ -28,7 +28,7 @@ The full stack on disk:
   `/finetune-jobs`, `/embeddings`. BFF route handlers in `web/app/api/`; types from `web/openapi.yaml`.
 - **Postgres 15** for run/task/worker state + `finetune_jobs` + `embedding_jobs`
   (`migrations/202606150001_initial_schema.up.sql`, `202606160001_finetune_jobs.up.sql`,
-  `202606160002_embedding_jobs_finetune_link.up.sql`)
+  `202606160002_embedding_jobs_finetune_link.up.sql`, `202612150001_embedding_job_outcome_statuses.up.sql`)
 - **NATS JetStream** for task dispatch (`helix.tasks.dispatch.<pool>`)
 - **ClickHouse 24** for spans + `retrievals` + `llm_calls` + `eval_events` (all live)
 - **Redis 7** for the exactly-once sentinel and the LLM rate limiter (`worker/helix/runtime/idempotency.py`, `worker/helix/tools/rate_limit.py`)

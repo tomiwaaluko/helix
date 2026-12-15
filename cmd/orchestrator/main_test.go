@@ -14,7 +14,7 @@ func TestMigrationFilenames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read migrations: %v", err)
 	}
-	n := 0
+	seen := map[uint]string{}
 	for _, e := range entries {
 		if e.IsDir() {
 			continue // migrations/clickhouse is applied by the collector, not golang-migrate
@@ -27,9 +27,12 @@ func TestMigrationFilenames(t *testing.T) {
 		if m.Direction != source.Up {
 			t.Errorf("%s: migrations are up-only, got direction %q", e.Name(), m.Direction)
 		}
-		n++
+		if prev, dup := seen[m.Version]; dup {
+			t.Errorf("%s: version %d already used by %s (golang-migrate refuses duplicates at startup)", e.Name(), m.Version, prev)
+		}
+		seen[m.Version] = e.Name()
 	}
-	if n == 0 {
+	if len(seen) == 0 {
 		t.Fatal("no migrations found")
 	}
 }

@@ -357,6 +357,7 @@ Migrations on disk:
 migrations/202606150001_initial_schema.up.sql               -- core tables
 migrations/202606160001_finetune_jobs.up.sql                -- M9b finetune_jobs
 migrations/202606160002_embedding_jobs_finetune_link.up.sql -- M10 FK + index
+migrations/202612150001_embedding_job_outcome_statuses.up.sql -- outcome enum values
 migrations/clickhouse/202606150001_initial_schema.sql       -- ClickHouse tables
 ```
 
@@ -873,7 +874,7 @@ worker/
 
 web/                 Next.js 14 dashboard (App Router) + BFF routes + openapi.yaml
 proto/helix/v1/      types.proto, orchestrator.proto (source of truth for gRPC)
-migrations/          up-only SQL (3 Postgres + 1 ClickHouse)
+migrations/          up-only SQL (4 Postgres + 1 ClickHouse)
 evals/
   datasets/          hotpotqa_dev_100, holdout_500 (locked), bright_biology_*
   baselines/         scored eval outputs + bright_b{3,4,5}_canary_flips.json

@@ -160,6 +160,26 @@
 
 ## Pipeline / design traps
 
+### Orchestrator migration runner finds no migration files (fixed)
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** Running golang-migrate over `migrations/` (as `cmd/orchestrator/main.go`
+  `runMigrations` does) fails with `first .: file does not exist`, so the orchestrator would
+  exit with "migrations failed" at startup.
+- **Root cause:** golang-migrate's file source only matches `<version>_<title>.up.sql`
+  (`source.Regex`); every Postgres migration here is named `<version>_<title>.sql`, so the
+  source holds zero migrations and `m.Up()` returns `os.ErrNotExist`, not `ErrNoChange`.
+- **Fix:** the Postgres migrations are renamed to `*.up.sql` (contents unchanged). Databases
+  migrated by hand need a one-time `schema_migrations` baseline row; the SQL is in
+  `docs/data-model.md` "Migration policy".
+- **Guard:** `cmd/orchestrator/main_test.go` `TestMigrationFilenames` (every file parses as an up
+  migration, no duplicate versions; `make test`) and `cmd/orchestrator/migrate_integration_test.go`
+  `TestRunMigrations_FreshDatabase` (real `runMigrations` on a fresh schema; `make test-integration`).
+- **Watch for:** "migrations failed" / "file does not exist" in orchestrator startup logs (a
+  misnamed file). On a hand-migrated DB without the baseline: `type "run_status" already exists`
+  on first start, then `Dirty database version 202606150001. Fix and force version.` on every
+  restart; apply the baseline SQL.
+
 ### Store SQL referenced columns and enum values that do not exist
 
 - **Date / session:** 2026-12-15, Devin

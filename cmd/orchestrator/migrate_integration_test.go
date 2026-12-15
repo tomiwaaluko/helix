@@ -27,13 +27,18 @@ func TestRunMigrations_FreshDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pgx.Connect: %v", err)
 	}
-	defer conn.Close(ctx) //nolint:errcheck
+	// Cleanups run last-in-first-out, so the schema drop below runs before this close.
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	schema := fmt.Sprintf("itest_migrate_%d", time.Now().UnixNano())
 	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
-	t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE") })
+	t.Cleanup(func() {
+		if _, err := conn.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("drop schema %s: %v", schema, err)
+		}
+	})
 
 	files, err := filepath.Glob("../../migrations/*.sql")
 	if err != nil || len(files) == 0 {
