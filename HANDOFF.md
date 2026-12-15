@@ -5,6 +5,57 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (CI gate + store harness)
+
+**Timestamp:** 2026-12-15 11:29 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f15ebbd Run go mod tidy check last so it cannot skew earlier Go steps
+```
+```
+On branch fm/helix-ci-gate
+Your branch is ahead of 'origin/fm/helix-ci-gate' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Plan slices S0.1 (minimal CI gate) and S0.2 (Postgres store test harness) as one
+PR on `fm/helix-ci-gate`: https://github.com/tomiwaaluko/helix/pull/5. Done; PR open for review.
+
+**What shipped:**
+- `.github/workflows/ci.yml` on every PR and master push: `go`, `store`, `python`, `web` jobs, all
+  `continue-on-error: true`; check steps run after an earlier failure so one run lists every red.
+  `permissions: contents: read`; actions pinned by commit SHA; golangci-lint v2.15.0.
+- Store tests (`-tags integration`, `internal/store`) now need `HELIX_TEST_DATABASE_URL` and
+  migrate through golang-migrate, renaming pre-rename `*.sql` to `*.up.sql` in a temp dir (drop
+  that once the rename lands). New `TestCreateRun_GetRun` smoke test; `make test-store`;
+  `make test-integration` also passes `HELIX_TEST_DATABASE_URL`.
+
+**Master's reds (first CI run, 49588846326) — follow-up fixes, not fixed here:**
+- `go` / `go mod tidy is clean`: 11 direct requires (chi, pgx, grpc, nats, migrate, lib/pq,
+  clickhouse-go, minio, uuid, protobuf, otlp) are marked `// indirect`, and go.sum has stale or
+  missing entries (80 h1 lines change). Fix: commit `go mod tidy` output. Build, vet, test and
+  golangci-lint (default linters) are green.
+- `python` / `mypy --strict`: `helix/rag/trainer/train.py:138` —
+  `min(model.max_seq_length, …)` is `int | None` under current sentence-transformers stubs.
+- `python` / `pytest`: `tests/test_cli.py::test_promotion_hybrid_retrieve_fn_routes_and_dedupes`
+  fails with `ValueError: Collection corpus.candidate.jobX already exists` on qdrant-client
+  1.20.1 (raised by the local client while creating that alias; cause not investigated). 196 others
+  pass; ruff is green. Both Python reds likely come from the floating `>=` pins (M11).
+- `web` and `store`: green.
+
+**What's next:** fix the three reds above, then the maintainer makes the jobs required in branch
+protection and drops `continue-on-error`. After the `*.up.sql` rename lands, remove the rename
+shortcut in `migrationsDir` (`internal/store/store_integration_test.go`).
+
+**Gotchas:** the store harness tolerating old names hides that `runMigrations` in
+`cmd/orchestrator/main.go` finds zero migrations until the rename lands (ISSUES.md). The Python
+job installs CPU-only torch via `PIP_EXTRA_INDEX_URL`.
+
+---
+
 ## 2026-12-15 — Devin → next session (migration runner fix)
 
 **Timestamp:** 2026-12-15 11:25 EST
