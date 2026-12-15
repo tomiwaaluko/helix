@@ -6,6 +6,7 @@ Split names arrive from REST, so they are names, never paths: they resolve to
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,7 @@ from pathlib import Path
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[3] / "data"
 
 _SPLIT_NAME = re.compile(r"[a-z0-9_]+")
+_log = logging.getLogger("helix.worker")
 
 
 def split_name(name: str) -> str:
@@ -26,12 +28,14 @@ def split_name(name: str) -> str:
     return name
 
 
-def require_file(path: Path, what: str) -> Path:
-    """Fail with one readable line, naming the knob, when a required data file is missing."""
+def require_file(path: Path, what: str, where: str) -> Path:
+    """Fail readably when a data file is missing; ``where`` names the setting, not the path.
+
+    The message becomes the task error shown by the runs API, so the host path is only logged.
+    """
     if not path.is_file():
-        raise FileNotFoundError(
-            f"{what} not found at {path}; set HELIX_DATA_DIR or its own path variable"
-        )
+        _log.error("%s not found at %s", what, path)
+        raise FileNotFoundError(f"{what} not found (expected at {where})")
     return path
 
 
@@ -63,4 +67,8 @@ class DataPaths:
     def split(self, name: str) -> Path:
         """Validated, existing ``<root>/datasets/<name>.jsonl``."""
         path = self.root / "datasets" / f"{split_name(name)}.jsonl"
-        return require_file(path, f"dataset split {name!r}")
+        require_file(path, f"dataset split {name!r}", f"HELIX_DATA_DIR/datasets/{name}.jsonl")
+        # The name check cannot see a symlink, and load_dataset only checks the link's path.
+        if "holdout" in path.resolve().name:
+            raise ValueError(f"invalid split {name!r}: it links to a holdout file")
+        return path

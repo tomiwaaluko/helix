@@ -87,7 +87,6 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
         patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
         patch("helix.worker.__main__._warm_models"),
-        patch("helix.worker.__main__.load_dataset", return_value=[MagicMock()]),
         patch.dict("os.environ", {"QDRANT_URL": "http://localhost:6333"}),
     ):
         mock_mine.return_value = [_CASE]
@@ -116,6 +115,7 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
     assert "store" not in mock_promote.await_args.kwargs
     # The labelled train split and the corpus (id → text) reach the miner and the triplets.
     corpus = {"doc-wash": "Washington."}
+    assert [e.id for e in mock_mine.await_args.kwargs["train_dataset"]] == ["ex-001"]
     assert mock_mine.await_args.kwargs["corpus"] == corpus
     assert mock_triplets.call_args.args[1] == corpus
 
@@ -262,7 +262,8 @@ def test_main_missing_bm25_index_fails_readably(tmp_path: Path) -> None:
     result = CliRunner().invoke(main, [], env=env)
 
     assert result.exit_code == 1
-    assert f"BM25 index not found at {tmp_path / 'bright_bm25_index.pkl'}" in result.output
+    assert "BM25 index not found (expected at BM25_PATH or HELIX_DATA_DIR/" in result.output
+    assert str(tmp_path) not in result.output
     assert "Traceback" not in result.output
 
 
@@ -551,7 +552,8 @@ async def test_run_finetune_job_rejects_split_that_is_not_a_name(
 async def test_run_finetune_job_missing_split_fails_readably(
     tmp_path: Path, span_logger: SpanLogger
 ) -> None:
-    with pytest.raises(FileNotFoundError, match="dataset split 'nope' not found at .*nope.jsonl"):
+    """The error reaches the runs API: it names the setting, never the worker's host path."""
+    with pytest.raises(FileNotFoundError) as exc_info:
         await _run_finetune_job(
             job_id=_JOB_A,
             train_split="nope",
@@ -560,6 +562,22 @@ async def test_run_finetune_job_missing_split_fails_readably(
             data=_data(tmp_path),
             span_logger=span_logger,
         )
+    message = str(exc_info.value)
+    assert (
+        message == "dataset split 'nope' not found (expected at HELIX_DATA_DIR/datasets/nope.jsonl)"
+    )
+    assert str(tmp_path) not in message
+
+
+def test_split_symlinked_to_a_holdout_file_is_refused(tmp_path: Path) -> None:
+    """A link under datasets/ cannot smuggle a holdout file past the name rule (fake file)."""
+    data = _data(tmp_path)
+    fake = tmp_path / "fake_holdout_set.jsonl"
+    fake.write_text(json.dumps(_EXAMPLE))
+    (tmp_path / "datasets" / "innocent.jsonl").symlink_to(fake)
+    with pytest.raises(ValueError, match="links to a holdout file"):
+        data.split("innocent")
+    assert data.split("train") == tmp_path / "datasets" / "train.jsonl"
 
 
 @pytest.mark.asyncio

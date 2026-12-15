@@ -39,11 +39,16 @@
   (`helix/worker/data.py`), and resolved to `<HELIX_DATA_DIR>/datasets/<name>.jsonl`. The job
   loads the train split and the corpus once, in a thread, and passes both to the miner and
   `build_triplets`. `make eval-final` is untouched: it reads the holdout through the harness.
+  A split whose resolved file name contains `holdout` is refused too: `make worker` links all of
+  `evals/datasets` into the data root, and neither the name rule nor `load_dataset` sees a
+  symlink's target. Missing-file errors name the setting, not the host path, because they become
+  the task error shown by the runs API. The path is logged.
 - **Guard:** `TestCreateFinetuneJob_Returns400_WhenSplitIsNotAName`,
-  `test_run_finetune_job_rejects_split_that_is_not_a_name`, `test_split_name_rule`, and the
-  corpus assertions in `test_run_finetune_job_promoted`. The un-mocked miner → triplets test
+  `test_run_finetune_job_rejects_split_that_is_not_a_name`, `test_split_name_rule`,
+  `test_split_symlinked_to_a_holdout_file_is_refused`, and the train-split and corpus assertions
+  in `test_run_finetune_job_promoted` (that test fails if the miner gets `[]` again). The un-mocked miner → triplets test
   is still S2.3.
-- **Watch for:** a job failing with `dataset split '<name>' not found at …/datasets/<name>.jsonl`:
+- **Watch for:** a job failing with `dataset split '<name>' not found (expected at HELIX_DATA_DIR/datasets/<name>.jsonl)`:
   the worker's data root has no such file (run `make worker`, or link or copy the splits there).
 
 ### Mining evaluate() is all-or-nothing — 1 000-question run killed before commit

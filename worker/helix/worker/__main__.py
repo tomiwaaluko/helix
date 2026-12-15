@@ -235,7 +235,9 @@ async def _run_finetune_job(
     output_dir = str(data.models / job_id)
     # Splits are REST-supplied names: validate both (and find the files) before hours of work.
     train_path, eval_path = data.split(train_split), data.split(eval_split)
-    corpus_path = require_file(data.corpus, "corpus")
+    corpus_path = require_file(
+        data.corpus, "corpus", "HELIX_CORPUS_PATH or HELIX_DATA_DIR/corpus.jsonl"
+    )
 
     if not ch_http_url:
         raise RuntimeError("CLICKHOUSE_HTTP_URL must be set for production finetune jobs")
@@ -264,6 +266,7 @@ async def _run_finetune_job(
     # Phase 2: build triplets and train.
     await emit_task_checkpoint("training")
     triplets = build_triplets(cases, corpus)
+    del corpus, train_examples  # not needed past here; the canary re-reads the corpus file
     if not triplets:
         logger.info("finetune_job %s: no triplets — archived", job_id)
         return {
@@ -428,7 +431,9 @@ async def _run(
     deps = _build_deps(
         qdrant_url=qdrant_url,
         qdrant_path=qdrant_path,
-        bm25_path=require_file(data.bm25, "BM25 index"),
+        bm25_path=require_file(
+            data.bm25, "BM25 index", "BM25_PATH or HELIX_DATA_DIR/bright_bm25_index.pkl"
+        ),
         collection_alias=collection,
         top_k=top_k,
         model=model,
