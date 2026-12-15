@@ -3,9 +3,9 @@
 - **CI gate + Postgres store harness.** New `.github/workflows/ci.yml` runs Go (build, vet, test,
   `go mod tidy` check, golangci-lint), Python 3.12 (ruff, `mypy --strict`, pytest) and web (lint,
   test, build) on every PR, plus the store tests against a `postgres:15` service. The jobs are not
-  required yet; master's existing reds are listed in `HANDOFF.md`. Store tests
-  now need `HELIX_TEST_DATABASE_URL`, migrate each throwaway schema with golang-migrate, and run via
-  `make test-store`.
+  required yet; master's existing reds are listed in `HANDOFF.md`. The store tests and
+  `TestRunMigrations_FreshDatabase` now share `HELIX_TEST_DATABASE_URL` (the latter no longer reads
+  `DATABASE_URL`), migrate throwaway schemas with golang-migrate, and run via `make test-store`.
 
 - **Fix: orchestrator migrations never ran.** golang-migrate only loads `*.up.sql`, so
   `runMigrations` found nothing and the orchestrator exited at startup with

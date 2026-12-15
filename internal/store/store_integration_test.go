@@ -64,7 +64,11 @@ func databaseURL(t *testing.T) string {
 	}
 	schemaDSN := dsn + sep + "search_path=" + schema
 
-	m, err := migrate.New("file://"+migrationsDir(t), schemaDSN)
+	dir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("migrations dir: %v", err)
+	}
+	m, err := migrate.New("file://"+dir, schemaDSN)
 	if err != nil {
 		t.Fatalf("migrate init: %v", err)
 	}
@@ -73,31 +77,6 @@ func databaseURL(t *testing.T) string {
 		t.Fatalf("migrate up: %v", err)
 	}
 	return schemaDSN
-}
-
-// migrationsDir copies migrations/*.sql into a temp dir under golang-migrate names.
-// shortcut: pre-rename files lack the .up.sql suffix golang-migrate needs; drop the rename once every file is *.up.sql.
-func migrationsDir(t *testing.T) string {
-	t.Helper()
-	files, err := filepath.Glob("../../migrations/*.sql")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no migrations found: %v", err)
-	}
-	dir := t.TempDir()
-	for _, f := range files {
-		name := filepath.Base(f)
-		if !strings.HasSuffix(name, ".up.sql") && !strings.HasSuffix(name, ".down.sql") {
-			name = strings.TrimSuffix(name, ".sql") + ".up.sql"
-		}
-		b, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	return dir
 }
 
 func openStore(t *testing.T) (store.Store, string) {

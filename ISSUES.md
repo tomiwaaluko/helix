@@ -185,7 +185,8 @@
   `docs/data-model.md` "Migration policy".
 - **Guard:** `cmd/orchestrator/main_test.go` `TestMigrationFilenames` (every file parses as an up
   migration, no duplicate versions; `make test`) and `cmd/orchestrator/migrate_integration_test.go`
-  `TestRunMigrations_FreshDatabase` (real `runMigrations` on a fresh schema; `make test-integration`).
+  `TestRunMigrations_FreshDatabase` (real `runMigrations` on a fresh schema; `make test-store`, run
+  by the CI `store` job against `postgres:15`).
 - **Watch for:** "migrations failed" / "file does not exist" in orchestrator startup logs (a
   misnamed file). On a hand-migrated DB without the baseline: `type "run_status" already exists`
   on first start, then `Dirty database version 202606150001. Fix and force version.` on every
@@ -201,8 +202,8 @@
   imagined schema (`embedding_jobs.run_id`, `updated_at`) and an unpadded `%x%x` "UUID" shipped.
 - **Fix:** phase update joins `finetune_jobs.run_id` → `embedding_jobs.finetune_job_id`; migration
   `202612150001_embedding_job_outcome_statuses.up.sql`; worker IDs from `gen_random_uuid()`.
-- **Guard:** `internal/store/store_integration_test.go` (`-tags integration`, needs `DATABASE_URL`;
-  wired into `make test-integration`).
+- **Guard:** `internal/store/store_integration_test.go` (`-tags integration`, needs
+  `HELIX_TEST_DATABASE_URL`; `make test-store`, run by the CI `store` job).
 - **Watch for:** new store SQL without a matching integration test.
 
 ### Training OOM-killed — MultipleNegativesRankingLoss memory scales with batch_size
