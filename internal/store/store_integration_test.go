@@ -114,7 +114,7 @@ func openStore(t *testing.T) (store.Store, string) {
 func TestCreateRun_GetRun(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()
-	run, _, err := s.CreateRun(ctx, store.CreateRunInput{
+	run, task, err := s.CreateRun(ctx, store.CreateRunInput{
 		WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest",
 	})
 	if err != nil {
@@ -124,8 +124,9 @@ func TestCreateRun_GetRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetRun: %v", err)
 	}
-	if got.ID != run.ID || got.Status != run.Status || got.TraceID != run.TraceID {
-		t.Fatalf("GetRun = %+v, want %+v", got, run)
+	if got.ID != run.ID || got.Status != run.Status || got.TraceID != run.TraceID || got.SubmittedBy != "itest" ||
+		len(got.TaskIDs) != 1 || got.TaskIDs[0] != task.ID {
+		t.Fatalf("GetRun = %+v, want %+v with TaskIDs [%s]", got, run, task.ID)
 	}
 }
 
