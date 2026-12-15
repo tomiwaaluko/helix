@@ -146,6 +146,20 @@
 
 ## Third-party bugs / traps
 
+### Floating `>=` pins broke mypy and a promotion test on a fresh install
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** first CI run: `train.py:138: error: Value of type variable "SupportsRichComparisonT"
+  of "min" cannot be "int | None"`, and `test_promotion_hybrid_retrieve_fn_routes_and_dedupes`
+  failed with `ValueError: Collection corpus.candidate.jobX already exists`.
+- **Root cause:** a fresh install resolves sentence-transformers 6.3.0 (types `max_seq_length`
+  as `int | None`) and qdrant-client 1.20.1 (local mode rejects an alias named like an existing
+  collection; the test used `alias == collection`).
+- **Fix:** `min(model.max_seq_length or _MAX_TRAIN_SEQ_LEN, ...)`; the test's candidate alias is
+  `corpus.candidate`.
+- **Guard:** the CI `python` job (fresh install on every PR).
+- **Watch for:** new reds in the `python` job with no code change; the pins are still `>=` (M11).
+
 ### Nomic checkpoint save/reload silently drops fine-tuned weights
 
 - **Date / session:** 2026-06-12, Claude Code
