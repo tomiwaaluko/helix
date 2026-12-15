@@ -5,6 +5,50 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.5 promotion/training parity)
+
+**Timestamp:** 2026-12-15 12:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+94e6178 Make the finetune worker promote and train like the CLI
+```
+```
+On branch fm/helix-promotion-parity
+nothing to commit, working tree clean
+```
+
+**Current task:** Gap-audit slice S2.5 (H8, N4, H3 training part). Done; one PR on
+`fm/helix-promotion-parity`.
+
+**What shipped:**
+- `helix/rag/promotion/backends.py` `build_promotion_backends` (hybrid canary) is used by the
+  CLI and the worker. The worker passes `active_alias=corpus_alias`, so it evaluates the alias
+  it swaps.
+- `TrainConfig.batch_size` defaults to 4; `DEFAULT_TRAIN_CONFIG` is shared. `--models-dir`
+  (CLI and worker) reads `HELIX_MODELS_DIR` and resolves it to an absolute path.
+- `promote_candidate(store=None)` replaces the worker's throwaway SQLite store. Training and the
+  corpus embedding run in `asyncio.to_thread`.
+- `helix/rag/promotion/lock.py` `promotion_lock`: redis-py `Lock` on `helix:promote:<alias>`
+  renewed every ttl/3, or a per-process `asyncio.Lock` without Redis.
+- `prune_candidates` keeps the newest 3 stamped `corpus.candidate.*` collections and never deletes
+  an alias target. Candidate points now carry an `indexed_at` payload. Collections indexed before
+  this change have no stamp and are never pruned; drop them by hand if needed. The worker deletes
+  the local checkpoint once it is uploaded to MinIO.
+
+**What's next:** S2.1 (split names), S2.3 (miner inputs), then S2.4, all in the same
+`worker/__main__.py` lane; S3.1 significance gate builds on the shared promote code.
+
+**Open questions / gotchas:**
+- Pruning runs only in the worker, not in `helix finetune`, so research runs keep their
+  candidate collections for flip analysis.
+- A lost Redis lock (e.g. a Redis restart mid-promotion) is logged but not fenced before the swap
+  (`shortcut:` comment in `lock.py`).
+- The canary's per-query embed and rerank still run on the event loop: short calls, but a slow
+  reranker can delay heartbeats between queries.
+
+---
+
 ## 2026-12-15 — Devin → next session (CI gate rebased on PR 6, reds fixed)
 
 **Timestamp:** 2026-12-15 12:00 EST
