@@ -5,6 +5,38 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.1 review fixes)
+
+**Timestamp:** 2026-12-15 18:45 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+2954921 Address PR review: assert the train split reaches the miner, refuse holdout symlinks
+```
+```
+On branch fm/helix-safe-splits
+Your branch is ahead of 'origin/fm/helix-safe-splits' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix review findings 1-4 on https://github.com/tomiwaaluko/helix/pull/9. Done.
+Findings 5-6 needed no change.
+
+**What shipped:**
+- `test_run_finetune_job_promoted` no longer patches `load_dataset` and asserts the train split's
+  ids reach the miner. Reverting to `train_dataset=[]` fails it (checked).
+- `DataPaths.split` refuses a split whose resolved file name contains `holdout` (a symlink under
+  `datasets/`). Test uses a fake file; removing the check fails it (checked).
+- `del corpus, train_examples` after `build_triplets`, before training and the canary.
+- Missing-file errors name the setting (`HELIX_DATA_DIR/datasets/<name>.jsonl`, `BM25_PATH or …`),
+  not the host path, since they become the runs API task error. The path is logged.
+
+**What's next:** unchanged (S2.2, then S2.3).
+
+**Open questions / gotchas:** none new.
+
 ## 2026-12-15 — Devin → next session (S2.1: safe split names, one data root)
 
 **Timestamp:** 2026-12-15 18:16 EST
