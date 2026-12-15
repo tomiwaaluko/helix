@@ -5,6 +5,44 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.5: free canary models; merged master)
+
+**Timestamp:** 2026-12-15 13:32 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+4d2e51f Free canary models before the next training is admitted
+```
+```
+On branch fm/helix-promotion-parity
+Your branch is ahead of 'origin/fm/helix-promotion-parity' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix the external P2 on https://github.com/tomiwaaluko/helix/pull/8. Done.
+
+**What shipped:**
+- Merged `origin/master` (PR 7) into the branch with a merge commit, so no force-push was needed.
+  The worker `--models-dir` keeps master's default `~/.helix/models` and this branch's
+  `resolve_path`. `_run(models_dir)` is required, as on master.
+- The canary (embedders, reranker, retrieve closure, BM25) moved into `_promote_job`. Its frame
+  ends inside `_TRAINING_SLOTS`. On failure `traceback.clear_frames` drops the frames the
+  exception pins. `_release_models()` (gc, plus `torch.cuda.empty_cache()` when CUDA is present)
+  runs before the slot is released.
+- Test `test_canary_models_are_released_before_the_training_slot[success|failure]`: weakrefs to
+  the three models must be dead when the slot's `release()` runs. It fails (3 alive) on the
+  previous worker code, and the failure case also fails without `clear_frames`.
+
+**What's next:** unchanged.
+
+**Open questions / gotchas:**
+- Tests must not use `MagicMock` for anything that receives the models: mocks record their
+  call args, and those keep the models alive. The release test uses plain functions.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.5 review fixes)
 
 **Timestamp:** 2026-12-15 12:41 EST
