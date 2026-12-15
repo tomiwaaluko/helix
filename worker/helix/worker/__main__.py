@@ -56,6 +56,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("helix.worker")
 
+# Absolute and independent of both the CWD and the install layout; the chart overrides it.
+DEFAULT_MODELS_DIR = str(Path.home() / ".helix" / "models")
+
 # One fit (~7 GB peak) per pod: RemoteEngine starts every acked task at once, so training
 # and the candidate corpus embed are capped here (the finetune pool limit is 8Gi).
 _TRAINING_SLOTS = asyncio.Semaphore(1)
@@ -152,7 +155,7 @@ async def _run_finetune_job(
     eval_split: str,
     corpus_alias: str = "corpus.active",
     ch_http_url: str | None = None,
-    models_dir: str = "data/models",
+    models_dir: str = DEFAULT_MODELS_DIR,
     bm25_path: str = "data/bright_bm25_index.pkl",
     redis: Redis | None = None,
     span_logger: SpanLogger,
@@ -307,7 +310,7 @@ async def _run_finetune_job(
 @click.option("--model", default=None, envvar="HELIX_DEFAULT_MODEL")
 @click.option(
     "--models-dir",
-    default="data/models",
+    default=DEFAULT_MODELS_DIR,
     envvar="HELIX_MODELS_DIR",
     type=click.Path(file_okay=False, resolve_path=True),
 )
@@ -350,7 +353,7 @@ async def _run(
     collection: str,
     top_k: int,
     model: str | None,
-    models_dir: str = "data/models",
+    models_dir: str,
 ) -> None:
     span_logger = SpanLogger()
 

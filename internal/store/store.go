@@ -121,4 +121,7 @@ type Store interface {
 
 	// Close releases underlying resources (e.g. connection pool).
 	Close()
+
+	// Ping checks that the database is reachable (used by GET /readyz).
+	Ping(ctx context.Context) error
 }

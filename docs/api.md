@@ -72,7 +72,11 @@ service Embeddings {
 
 JSON over HTTPS. Authenticated via bearer token in `Authorization: Bearer <token>` for v1. SSE endpoints use the same auth header.
 
-`GET /healthz` (outside `/api/v1/`) is unauthenticated and returns `200 {"status":"ok"}`; it exists for liveness/readiness probes.
+`GET /healthz` (outside `/api/v1/`) is unauthenticated and is the liveness probe: `200 {"status":"ok"}`, or `503 {"status":"unavailable"}` only when the NATS connection is permanently closed (a restart fixes that; the client otherwise reconnects forever).
+
+`GET /readyz` (outside `/api/v1/`) is unauthenticated and is the readiness probe: `200 {"status":"ok"}` when Postgres answers a ping within 2s, otherwise `503 {"status":"unavailable"}`. NATS is not checked, because the same Service carries gRPC `CompleteTask`/`Checkpoint`, which need only Postgres; a NATS disconnect is logged. Failure reasons are logged, never returned.
+
+Request bodies are capped at 1 MiB; a larger body gets `413 {"error":"request body too large"}`. The bearer token is compared in constant time.
 
 ### Runs
 

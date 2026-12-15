@@ -124,7 +124,8 @@ minio:
 # Qdrant
 # ---------------------------------------------------------------------------
 qdrant:
-  image: "qdrant/qdrant:v1.9.0"
+  # Upgrading an existing PVC from v1.9: Qdrant migrates storage one minor at a time, so roll through v1.10.x and v1.11.x first.
+  image: "qdrant/qdrant:v1.12.0"
   pullPolicy: IfNotPresent
   port: 6333
   grpcPort: 6334

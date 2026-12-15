@@ -93,6 +93,79 @@ nothing to commit, working tree clean
 
 ---
 
+## 2026-12-15 — Devin → next session (PR 7 review fixes)
+
+**Timestamp:** 2026-12-15 12:31 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+af47c84 fix: address PR review on readiness, NATS reconnect, and models dir
+```
+```
+## fm/helix-api-hardening...origin/fm/helix-api-hardening [ahead 1]
+```
+
+**Current task:** Review findings on https://github.com/tomiwaaluko/helix/pull/7, same branch. All five fixed.
+This entry supersedes the models-dir gotcha in the entry below.
+
+**What shipped:**
+- NATS client reconnects forever (`nats.MaxReconnects(-1)`); `/healthz` 503 only if the
+  connection is permanently closed (`Publisher.IsClosed`). Logged in ISSUES.md.
+- `/readyz` checks Postgres only; NATS disconnect is logged. Probe comments + `docs/api.md` updated.
+- Worker models-dir default is `~/.helix/models`; chart finetune pool sets `HELIX_MODELS_DIR=/models`
+  on an emptyDir (asserted in `helm-lint.yml`).
+- Tests: `TestHealthz` table, `TestReadyz` hanging-Ping case (must answer < 3s probe timeout),
+  `TestConnectOptions_ReconnectForever`. Qdrant PVC upgrade note in `values.yaml`.
+
+**What's next:** unchanged from the entry below.
+
+**Open questions / gotchas:**
+- The finetune emptyDir is unbounded and lost on pod restart; fine because checkpoints are uploaded
+  to MinIO before completion, but a PVC is needed if promotion ever serves from local disk.
+
+---
+
+## 2026-12-15 — Devin → next session (API hardening: readyz, body limit, chart wiring)
+
+**Timestamp:** 2026-12-15 12:14 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+a3dbe61 feat: /readyz, body limit, constant-time token, worker/chart wiring
+```
+```
+On branch fm/helix-api-hardening
+nothing to commit, working tree clean
+```
+
+**Current task:** Plan slices S1.2 and the rest of S1.3 (audit H1/N1/M7 chart part). Done; one PR
+on `fm/helix-api-hardening`. Already shipped by PR #4 and skipped: `/healthz`, worker
+`--orchestrator`/`--nats` env bindings, `CLICKHOUSE_HTTP_URL` mount, NATS monitor port.
+
+**What shipped:**
+- `GET /readyz` (unauthenticated): `store.Ping` + `dispatch.Publisher.IsConnected`, 2s timeout,
+  `503 {"status":"unavailable"}` with the reason logged only. Both interfaces gained the method
+  (and `testutil` mocks: `PingFn`, `Disconnected`).
+- `limitBody` middleware (1 MiB `MaxBytesReader`) + `decodeBody` helper → 413 vs 400 on the three
+  JSON POSTs; bearer token via `subtle.ConstantTimeCompare`. Table-driven tests in `handler_test.go`.
+- Worker `--models-dir` / `HELIX_MODELS_DIR`, default absolute repo-root `data/models`.
+- Chart: orchestrator readiness → `/readyz`; `HELIX_ENV=production` on both pools; Qdrant
+  `v1.12.0`. `helm-lint.yml` asserts these (verified locally with helm v3.14.0; fails on master).
+
+**What's next:** remaining audit items (Dockerfiles S1.7, cancel S1.4, design-level C1–C4, H2,
+H3, H6, H8); a CI job that runs `go test` (still none).
+
+**Open questions / gotchas:**
+- The absolute models-dir default is `Path(__file__).parents[3]`, correct for this checkout and
+  editable installs; a non-editable container install must set `HELIX_MODELS_DIR` (the chart
+  does not yet; no Dockerfiles exist).
+- Merged master's CI gate (PR #5) into the branch; it fixes the `train.py:138` mypy error and the
+  `test_promotion_hybrid_retrieve_fn_routes_and_dedupes` failure that were red on the base commit.
+- No Go, helm, or python3.12 on PATH here; used `/tmp/helix-ci-go`, `/tmp/helix-ci-venv`, and a
+  helm binary in `/tmp`. `golangci-lint` not run; `go vet` (incl. `-tags integration`) + `gofmt` were.
+
+---
+
 ## 2026-12-15 — Devin → next session (CI gate rebased on PR 6, reds fixed)
 
 **Timestamp:** 2026-12-15 12:00 EST

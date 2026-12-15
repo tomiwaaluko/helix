@@ -13,6 +13,17 @@
   loads the canary models in a thread before taking the lock, and a Redis error after the swap
   is logged instead of failing the job.
 
+- **API hardening and chart wiring.** Unauthenticated `GET /readyz` (Postgres ping only; `503`
+  with no internal detail), and the chart's orchestrator readiness probe now targets it. The
+  orchestrator's NATS client reconnects forever (the default gave up after ~2 minutes), and
+  `/healthz` fails only if that connection is permanently closed. Request bodies are capped at
+  1 MiB (`413`), and the bearer token is compared with `subtle.ConstantTimeCompare`. Worker
+  `--models-dir` reads `HELIX_MODELS_DIR` and defaults to `~/.helix/models`; the chart's finetune
+  pool sets it to an emptyDir at `/models`. Chart sets `HELIX_ENV=production` on both worker pools
+  (disables the LLM response cache) and moves Qdrant to `v1.12.0` (compose's version; the code
+  needs the Query API from 1.10; existing PVCs must step through 1.10.x and 1.11.x).
+  `helm-lint.yml` asserts the probes, env, volume, and image.
+
 - **CI gate + Postgres store harness.** New `.github/workflows/ci.yml` runs Go (build, vet, test,
   `go mod tidy` check, golangci-lint), Python 3.12 (ruff, `mypy --strict`, pytest) and web (lint,
   test, build) on every PR, plus the store tests against a `postgres:15` service. The jobs are not
