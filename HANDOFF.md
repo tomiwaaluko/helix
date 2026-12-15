@@ -5,6 +5,43 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.1: safe split names, one data root)
+
+**Timestamp:** 2026-12-15 18:16 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+99473fb Make finetune splits names under one data root (S2.1)
+```
+```
+On branch fm/helix-safe-splits
+nothing to commit, working tree clean
+```
+
+**Current task:** S2.1 of the implementation plan (safe dataset and split resolution). Done; PR
+against master.
+
+**What shipped:**
+- `train_split`/`eval_split` are names (`^[a-z0-9_]+$`, never containing `holdout`, even when
+  unlocked). Checked in `internal/api/handler.go` (400) and `worker/helix/worker/data.py`.
+- `DataPaths`: BM25 index, corpus, `datasets/<name>.jsonl` and models dir from `HELIX_DATA_DIR`
+  (default: repo `data/` via `Path(__file__)`). `BM25_PATH`, `HELIX_CORPUS_PATH` (new `--corpus`
+  flag) and `HELIX_MODELS_DIR` still win. A missing file gives one readable line.
+- The job loads the train split and the corpus once (`asyncio.to_thread`) and passes them to
+  `mine_from_clickhouse` and `build_triplets`. `make worker` links `data/datasets` to `evals/datasets`.
+
+**What's next:** S2.2 (OTel wiring), then S2.3 (miner join/window/limit, un-mocked composition test).
+
+**Open questions / gotchas:**
+- The worker models dir default moved from `~/.helix/models` to `<data root>/models` (the brief
+  asks for one root). The chart sets `HELIX_MODELS_DIR=/models` explicitly, so it is unaffected.
+- The corpus is still a worker setting (`<root>/corpus.jsonl` or `HELIX_CORPUS_PATH`), not a
+  per-job name: a per-job corpus would need a REST and schema field.
+- `mypy --strict` reports an unused `type: ignore` at `rag/trainer/train.py:151` on master too
+  (depends on the installed sentence-transformers version). Not touched here.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.5: free canary models; merged master)
 
 **Timestamp:** 2026-12-15 13:32 EST
