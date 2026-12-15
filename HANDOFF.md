@@ -5,6 +5,47 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (API hardening: readyz, body limit, chart wiring)
+
+**Timestamp:** 2026-12-15 12:14 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+a3dbe61 feat: /readyz, body limit, constant-time token, worker/chart wiring
+```
+```
+On branch fm/helix-api-hardening
+nothing to commit, working tree clean
+```
+
+**Current task:** Plan slices S1.2 and the rest of S1.3 (audit H1/N1/M7 chart part). Done; one PR
+on `fm/helix-api-hardening`. Already shipped by PR #4 and skipped: `/healthz`, worker
+`--orchestrator`/`--nats` env bindings, `CLICKHOUSE_HTTP_URL` mount, NATS monitor port.
+
+**What shipped:**
+- `GET /readyz` (unauthenticated): `store.Ping` + `dispatch.Publisher.IsConnected`, 2s timeout,
+  `503 {"status":"unavailable"}` with the reason logged only. Both interfaces gained the method
+  (and `testutil` mocks: `PingFn`, `Disconnected`).
+- `limitBody` middleware (1 MiB `MaxBytesReader`) + `decodeBody` helper → 413 vs 400 on the three
+  JSON POSTs; bearer token via `subtle.ConstantTimeCompare`. Table-driven tests in `handler_test.go`.
+- Worker `--models-dir` / `HELIX_MODELS_DIR`, default absolute repo-root `data/models`.
+- Chart: orchestrator readiness → `/readyz`; `HELIX_ENV=production` on both pools; Qdrant
+  `v1.12.0`. `helm-lint.yml` asserts these (verified locally with helm v3.14.0; fails on master).
+
+**What's next:** remaining audit items (Dockerfiles S1.7, cancel S1.4, design-level C1–C4, H2,
+H3, H6, H8); a CI job that runs `go test` (still none).
+
+**Open questions / gotchas:**
+- The absolute models-dir default is `Path(__file__).parents[3]`, correct for this checkout and
+  editable installs; a non-editable container install must set `HELIX_MODELS_DIR` (the chart
+  does not yet; no Dockerfiles exist).
+- Still pre-existing and unrelated: `mypy --strict` on `helix/rag/trainer/train.py:138` and
+  `test_promotion_hybrid_retrieve_fn_routes_and_dedupes` fail on the base commit too.
+- No Go, helm, or python3.12 on PATH here; used `/tmp/helix-ci-go`, `/tmp/helix-ci-venv`, and a
+  helm binary in `/tmp`. `golangci-lint` not run; `go vet` (incl. `-tags integration`) + `gofmt` were.
+
+---
+
 ## 2026-12-15 — Devin → next session (migration runner fix)
 
 **Timestamp:** 2026-12-15 11:25 EST
