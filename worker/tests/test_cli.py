@@ -544,7 +544,7 @@ def test_promotion_hybrid_retrieve_fn_routes_and_dedupes(
             "corpus.candidate.jobX",
             embedder=embedder,
             adapter=adapter,
-            alias="corpus.candidate.jobX",
+            alias="corpus.candidate",
             vector_size=_DIM,
         )
         _, retrieve_fn = c._build_promotion_backends(

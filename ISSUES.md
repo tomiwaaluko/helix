@@ -49,6 +49,17 @@
 
 ## Environment & tooling
 
+### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** pinning `golangci/golangci-lint-action` to the SHA printed for `refs/tags/v9.3.0`
+  points at a tag object; raw `action.yml` fetches 404 at that SHA.
+- **Root cause:** annotated tags have their own object; the commit is the `refs/tags/<tag>^{}` line.
+- **Fix:** `.github/workflows/ci.yml` pins the `^{}` commit SHA.
+- **Guard:** none. Resolve pins with `git ls-remote <repo> 'refs/tags/<tag>^{}'` and use that line
+  when present.
+- **Watch for:** "Unable to resolve action" in a workflow run after re-pinning.
+
 ### `redis` dependency transitively imports OpenTelemetry → broke OTel unit tests
 
 - **Date / session:** 2026-06-14, Claude Code (M3)
@@ -135,6 +146,20 @@
 
 ## Third-party bugs / traps
 
+### Floating `>=` pins broke mypy and a promotion test on a fresh install
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** first CI run: `train.py:138: error: Value of type variable "SupportsRichComparisonT"
+  of "min" cannot be "int | None"`, and `test_promotion_hybrid_retrieve_fn_routes_and_dedupes`
+  failed with `ValueError: Collection corpus.candidate.jobX already exists`.
+- **Root cause:** a fresh install resolves sentence-transformers 6.3.0 (types `max_seq_length`
+  as `int | None`) and qdrant-client 1.20.1 (local mode rejects an alias named like an existing
+  collection; the test used `alias == collection`).
+- **Fix:** `min(model.max_seq_length or _MAX_TRAIN_SEQ_LEN, ...)`; the test's candidate alias is
+  `corpus.candidate`.
+- **Guard:** the CI `python` job (fresh install on every PR).
+- **Watch for:** new reds in the `python` job with no code change; the pins are still `>=` (M11).
+
 ### Nomic checkpoint save/reload silently drops fine-tuned weights
 
 - **Date / session:** 2026-06-12, Claude Code
@@ -174,7 +199,8 @@
   `docs/data-model.md` "Migration policy".
 - **Guard:** `cmd/orchestrator/main_test.go` `TestMigrationFilenames` (every file parses as an up
   migration, no duplicate versions; `make test`) and `cmd/orchestrator/migrate_integration_test.go`
-  `TestRunMigrations_FreshDatabase` (real `runMigrations` on a fresh schema; `make test-integration`).
+  `TestRunMigrations_FreshDatabase` (real `runMigrations` on a fresh schema; `make test-store`, run
+  by the CI `store` job against `postgres:15`).
 - **Watch for:** "migrations failed" / "file does not exist" in orchestrator startup logs (a
   misnamed file). On a hand-migrated DB without the baseline: `type "run_status" already exists`
   on first start, then `Dirty database version 202606150001. Fix and force version.` on every
@@ -190,8 +216,8 @@
   imagined schema (`embedding_jobs.run_id`, `updated_at`) and an unpadded `%x%x` "UUID" shipped.
 - **Fix:** phase update joins `finetune_jobs.run_id` → `embedding_jobs.finetune_job_id`; migration
   `202612150001_embedding_job_outcome_statuses.up.sql`; worker IDs from `gen_random_uuid()`.
-- **Guard:** `internal/store/store_integration_test.go` (`-tags integration`, needs `DATABASE_URL`;
-  wired into `make test-integration`).
+- **Guard:** `internal/store/store_integration_test.go` (`-tags integration`, needs
+  `HELIX_TEST_DATABASE_URL`; `make test-store`, run by the CI `store` job).
 - **Watch for:** new store SQL without a matching integration test.
 
 ### Training OOM-killed — MultipleNegativesRankingLoss memory scales with batch_size

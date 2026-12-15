@@ -2,11 +2,11 @@
 
 // Integration tests for the Postgres stores.
 //
-// Requires DATABASE_URL to be set and a running Postgres instance
-// (start with `make dev`). Each test applies migrations/*.sql into a fresh
-// schema that is dropped afterwards, so the target database is left untouched:
+// Requires HELIX_TEST_DATABASE_URL to be set and a running Postgres instance
+// (start with `make dev`, then `make test-store`). Each test applies migrations/*.sql
+// into a fresh schema that is dropped afterwards, so the target database is left untouched:
 //
-//	DATABASE_URL=postgres://helix:helix@localhost:5432/helix?sslmode=disable \
+//	HELIX_TEST_DATABASE_URL=postgres://helix:helix@localhost:5432/helix?sslmode=disable \
 //	  go test -tags integration ./internal/store/... -v
 package store_test
 
@@ -16,24 +16,27 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/golang-migrate/migrate/v4"
+	_ "github.com/golang-migrate/migrate/v4/database/postgres"
+	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/tomiwaaluko/helix/internal/store"
 )
 
-// databaseURL applies every migration into a fresh throwaway schema and returns a
-// DSN pinned to it, skipping when DATABASE_URL is unset.
+// databaseURL applies every migration into a fresh throwaway schema with golang-migrate (the
+// orchestrator's runner) and returns a DSN pinned to it, skipping when HELIX_TEST_DATABASE_URL
+// is unset.
 func databaseURL(t *testing.T) string {
 	t.Helper()
-	dsn := os.Getenv("DATABASE_URL")
+	dsn := os.Getenv("HELIX_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("DATABASE_URL not set; start the dev stack with `make dev`")
+		t.Skip("HELIX_TEST_DATABASE_URL not set; start the dev stack with `make dev` and run `make test-store`")
 	}
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, dsn)
@@ -43,7 +46,7 @@ func databaseURL(t *testing.T) string {
 	defer conn.Close(ctx) //nolint:errcheck
 
 	schema := fmt.Sprintf("itest_%d", time.Now().UnixNano())
-	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema+"; SET search_path TO "+schema); err != nil {
+	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
 	t.Cleanup(func() {
@@ -55,26 +58,25 @@ func databaseURL(t *testing.T) string {
 		_, _ = c.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
 	})
 
-	files, err := filepath.Glob("../../migrations/*.sql")
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no migrations found: %v", err)
-	}
-	sort.Strings(files)
-	for _, f := range files {
-		sqlText, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
-		}
-		if _, err := conn.Exec(ctx, string(sqlText)); err != nil {
-			t.Fatalf("apply %s: %v", f, err)
-		}
-	}
-
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	return dsn + sep + "search_path=" + schema
+	schemaDSN := dsn + sep + "search_path=" + schema
+
+	dir, err := filepath.Abs("../../migrations")
+	if err != nil {
+		t.Fatalf("migrations dir: %v", err)
+	}
+	m, err := migrate.New("file://"+dir, schemaDSN)
+	if err != nil {
+		t.Fatalf("migrate init: %v", err)
+	}
+	defer m.Close() //nolint:errcheck
+	if err := m.Up(); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	return schemaDSN
 }
 
 func openStore(t *testing.T) (store.Store, string) {
@@ -86,6 +88,25 @@ func openStore(t *testing.T) (store.Store, string) {
 	}
 	t.Cleanup(s.Close)
 	return s, dsn
+}
+
+func TestCreateRun_GetRun(t *testing.T) {
+	s, _ := openStore(t)
+	ctx := context.Background()
+	run, task, err := s.CreateRun(ctx, store.CreateRunInput{
+		WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	got, err := s.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if got.ID != run.ID || got.Status != run.Status || got.TraceID != run.TraceID || got.SubmittedBy != "itest" ||
+		len(got.TaskIDs) != 1 || got.TaskIDs[0] != task.ID {
+		t.Fatalf("GetRun = %+v, want %+v with TaskIDs [%s]", got, run, task.ID)
+	}
 }
 
 func TestRegisterWorker_IDsAreUUIDs(t *testing.T) {

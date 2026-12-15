@@ -1,6 +1,6 @@
 //go:build integration
 
-// Requires DATABASE_URL and a running Postgres (start with `make dev`). Runs the
+// Requires HELIX_TEST_DATABASE_URL and a running Postgres (start with `make dev`, run `make test-store`). Runs the
 // orchestrator's real runMigrations into a throwaway schema that is dropped afterwards.
 package main
 
@@ -18,9 +18,9 @@ import (
 )
 
 func TestRunMigrations_FreshDatabase(t *testing.T) {
-	dsn := os.Getenv("DATABASE_URL")
+	dsn := os.Getenv("HELIX_TEST_DATABASE_URL")
 	if dsn == "" {
-		t.Skip("DATABASE_URL not set; start the dev stack with `make dev`")
+		t.Skip("HELIX_TEST_DATABASE_URL not set; start the dev stack with `make dev` and run `make test-store`")
 	}
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, dsn)
