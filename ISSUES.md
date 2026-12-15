@@ -49,6 +49,17 @@
 
 ## Environment & tooling
 
+### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** pinning `golangci/golangci-lint-action` to the SHA printed for `refs/tags/v9.3.0`
+  points at a tag object; raw `action.yml` fetches 404 at that SHA.
+- **Root cause:** annotated tags have their own object; the commit is the `refs/tags/<tag>^{}` line.
+- **Fix:** `.github/workflows/ci.yml` pins the `^{}` commit SHA.
+- **Guard:** none. Resolve pins with `git ls-remote <repo> 'refs/tags/<tag>^{}'` and use that line
+  when present.
+- **Watch for:** "Unable to resolve action" in a workflow run after re-pinning.
+
 ### `redis` dependency transitively imports OpenTelemetry → broke OTel unit tests
 
 - **Date / session:** 2026-06-14, Claude Code (M3)

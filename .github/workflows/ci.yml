@@ -30,14 +30,15 @@ jobs:
       - name: go test
         if: ${{ !cancelled() }}
         run: go test ./cmd/... ./internal/... -count=1
-      - name: go mod tidy is clean
-        if: ${{ !cancelled() }}
-        run: go mod tidy && git diff --exit-code go.mod go.sum
       - name: golangci-lint
         if: ${{ !cancelled() }}
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
+      # Last: tidy rewrites go.mod/go.sum, which would skew the steps above.
+      - name: go mod tidy is clean
+        if: ${{ !cancelled() }}
+        run: go mod tidy && git diff --exit-code go.mod go.sum
 
   store:
     runs-on: ubuntu-latest
