@@ -109,12 +109,18 @@ func (s *PostgresFinetuneJobStore) CreateFinetuneJob(ctx context.Context, in Fin
 
 	// Counts every earlier job on the split except those that ended before the gate. In-flight
 	// jobs count, so jobs queued together see each other; one never finalized (cancelled,
-	// undispatched, dead worker) keeps counting. Two created at the same instant can share a
-	// count. Warn-only, so erring high is the safe side.
+	// undispatched, dead worker) keeps counting (high). A failed job counts when its embedding
+	// job had reached the evaluating phase, which a failed task leaves in place. It counts low
+	// when two jobs are created at the same instant (separate statements, no lock), when a
+	// redelivered task judges twice, and for a failed job with no linked embedding job.
 	var prior int
 	if err := s.pool.QueryRow(ctx,
-		`SELECT count(*) FROM finetune_jobs
-		 WHERE eval_split = $1 AND status NOT IN ('failed', 'no_failures', 'no_triplets')`,
+		`SELECT count(*) FROM finetune_jobs fj
+		 WHERE fj.eval_split = $1
+		   AND (fj.status NOT IN ('failed', 'no_failures', 'no_triplets')
+		        OR (fj.status = 'failed' AND EXISTS (
+		              SELECT 1 FROM embedding_jobs ej
+		              WHERE ej.finetune_job_id = fj.id AND ej.status = 'evaluating')))`,
 		in.EvalSplit,
 	).Scan(&prior); err != nil {
 		return FinetuneJob{}, fmt.Errorf("finetune store: count canary uses: %w", err)

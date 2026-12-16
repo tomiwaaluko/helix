@@ -45,8 +45,8 @@ from helix.rag.promotion.backends import build_promotion_backends
 from helix.rag.promotion.promote import (
     GateConfig,
     PromoteConfig,
-    canary_sha256,
     candidate_collection,
+    file_sha256,
     promote_candidate,
 )
 from helix.rag.retriever import HybridRetriever
@@ -448,7 +448,7 @@ async def _finetune(
             # --- Phase 3: promote — canary-eval on the dev split, swap on lift ---
             eval_dataset = load_dataset(eval_dataset_path)
             # Counted by content in this --db: the CLI takes a path, not a split name.
-            eval_sha256 = canary_sha256(eval_dataset_path)
+            eval_sha256 = file_sha256(eval_dataset_path)
             canary_uses = await store.count_canary_uses(eval_sha256) + 1
             index_fn, retrieve_fn = build_promotion_backends(
                 # TTL 0: the "before" arm reads the alias as it stands when the canary runs.

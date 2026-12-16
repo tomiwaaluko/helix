@@ -20,8 +20,8 @@ from helix.rag.promotion.promote import (
     PromoteConfig,
     PromoteResult,
     _bootstrap_ci,
-    canary_sha256,
     candidate_collection,
+    file_sha256,
     promote_candidate,
 )
 from helix.rag.trainer.train import DEFAULT_BASE_MODEL, TrainConfig
@@ -376,10 +376,10 @@ async def test_an_unknown_canary_use_count_records_no_verdict_on_reuse() -> None
     assert result.metrics["gate"]["canary_reuse_exceeded"] is None
 
 
-def test_canary_sha256_hashes_the_file_bytes(tmp_path: Path) -> None:
+def test_file_sha256_hashes_the_file_bytes(tmp_path: Path) -> None:
     path = tmp_path / "eval.jsonl"
     path.write_bytes(b'{"id": "q1"}\n')
-    assert canary_sha256(path) == hashlib.sha256(b'{"id": "q1"}\n').hexdigest()
+    assert file_sha256(path) == hashlib.sha256(b'{"id": "q1"}\n').hexdigest()
 
 
 async def test_store_counts_canary_uses_by_the_judged_file_sha256(tmp_path: Path) -> None:

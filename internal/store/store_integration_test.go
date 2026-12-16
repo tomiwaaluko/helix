@@ -250,6 +250,11 @@ func TestCreateFinetuneJob_CountsCanaryUsesPerEvalSplit(t *testing.T) {
 		t.Fatalf("NewPostgresFinetuneJobStore: %v", err)
 	}
 	t.Cleanup(fjs.Close)
+	ejs, err := store.NewPostgresEmbeddingJobStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("NewPostgresEmbeddingJobStore: %v", err)
+	}
+	t.Cleanup(ejs.Close)
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatalf("pgx.Connect: %v", err)
@@ -278,8 +283,22 @@ func TestCreateFinetuneJob_CountsCanaryUsesPerEvalSplit(t *testing.T) {
 			t.Fatalf("set status: %v", err)
 		}
 	}
-	if got := create("canary_a").CanaryUses; got != 4 {
-		t.Errorf("CanaryUses on canary_a = %d, want 4 (3 earlier uses + this job)", got)
+	// Failed jobs: counted only when the embedding job's last phase was evaluating.
+	for _, phase := range []string{"evaluating", "training"} {
+		j := create("canary_a")
+		ej, err := ejs.CreateEmbeddingJob(ctx, "base-model", j.ID)
+		if err != nil {
+			t.Fatalf("CreateEmbeddingJob: %v", err)
+		}
+		if _, err := conn.Exec(ctx, `UPDATE embedding_jobs SET status = $1 WHERE id = $2`, phase, ej.ID); err != nil {
+			t.Fatalf("set embedding job status: %v", err)
+		}
+		if _, err := conn.Exec(ctx, `UPDATE finetune_jobs SET status = 'failed' WHERE id = $1`, j.ID); err != nil {
+			t.Fatalf("set status: %v", err)
+		}
+	}
+	if got := create("canary_a").CanaryUses; got != 5 {
+		t.Errorf("CanaryUses on canary_a = %d, want 5 (4 earlier uses + this job)", got)
 	}
 	if got := create("canary_b").CanaryUses; got != 1 {
 		t.Errorf("CanaryUses on a fresh split = %d, want 1", got)

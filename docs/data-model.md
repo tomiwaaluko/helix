@@ -256,9 +256,10 @@ the promotion gate is S3.1, its regression budget S3.2, canary reuse accounting 
 the `classify()` failure signature of its after-arm miss (`lexical_only` or `semantic_mismatch`:
 no gold doc was retrieved, so the other two cannot occur); the regression budget counts them.
 `gate.canary_uses` counts the candidates this canary has judged, this job included: the
-orchestrator counts earlier `finetune_jobs` with the same `eval_split` that did not end `failed`,
-`no_failures` or `no_triplets` (in-flight jobs count; two jobs created at the same instant can
-share a count), and the CLI counts earlier jobs in its SQLite store whose `gate.canary_sha256`
+orchestrator counts earlier `finetune_jobs` with the same `eval_split` that did not end
+`no_failures`, `no_triplets` or `failed` before the gate (in-flight jobs count, and a failed job
+counts when its embedding job reached `evaluating`; two jobs created at the same instant can share
+a count), and the CLI counts earlier jobs in its SQLite store whose `gate.canary_sha256`
 matches. `canary_reuse_exceeded` is `canary_uses > max_canary_uses`, `null` when the worker got
 no count (an older orchestrator). It is a warning only and never changes `passed` or the outcome.
 `canary_sha256` is the canary file's sha256, so jobs on one split name that judged different

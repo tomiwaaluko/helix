@@ -49,6 +49,13 @@
   intended: the operator curates a new canary split. Jobs that never finalize (a cancelled run, a
   failed dispatch, a dead worker) stay `pending` and keep counting. The CLI counts only jobs that
   recorded a `canary_sha256`, so its count starts at 1 on an existing `--db`.
+- **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
+  phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
+  (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
+  creation is best-effort). A redelivered task that judges twice counts once. Two jobs created at
+  the same instant can share a count: the count and the INSERT are separate statements with no
+  lock. An exact count would take `pg_advisory_xact_lock(hashtext(eval_split))` in one
+  transaction; not done, since the count only warns.
 
 ### The promotion gate promoted on any positive mean
 

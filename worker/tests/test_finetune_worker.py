@@ -513,11 +513,23 @@ async def test_run_finetune_job_judges_with_the_canary_use_count_and_file_hash(
     assert kwargs["canary_sha256"] == hashlib.sha256(eval_bytes).hexdigest()
 
 
-@pytest.mark.parametrize(("task_input", "uses"), [({"canary_uses": 6}, 6), ({}, None)])
+@pytest.mark.parametrize(
+    ("task_input", "uses"),
+    [
+        ({"canary_uses": 6}, 6),
+        ({}, None),  # an older orchestrator
+        # Malformed: unknown rather than a failed job, and never a count that reads as within.
+        ({"canary_uses": 6.0}, None),
+        ({"canary_uses": True}, None),
+        ({"canary_uses": "6"}, None),
+        ({"canary_uses": 0}, None),
+        ({"canary_uses": -1}, None),
+    ],
+)
 async def test_worker_reads_canary_uses_from_the_task_input(
     tmp_path: Path, task_input: dict[str, Any], uses: int | None
 ) -> None:
-    """The orchestrator's count reaches the job; an older orchestrator's input has none."""
+    """The orchestrator's count reaches the job; anything but an int >= 1 is unknown."""
     handlers: dict[str, Any] = {}
     engine = MagicMock()
     engine.register_workflow.side_effect = lambda name, fn: handlers.__setitem__(name, fn)

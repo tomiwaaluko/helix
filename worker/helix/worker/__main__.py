@@ -42,8 +42,8 @@ from helix.rag.promotion.promote import (
     GateConfig,
     PromoteConfig,
     PromoteResult,
-    canary_sha256,
     candidate_collection,
+    file_sha256,
     promote_candidate,
     prune_candidates,
 )
@@ -186,7 +186,7 @@ async def _promote_job(
 
     qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
     eval_examples, eval_sha256 = await asyncio.to_thread(
-        lambda: (load_dataset(eval_path), canary_sha256(eval_path))
+        lambda: (load_dataset(eval_path), file_sha256(eval_path))
     )
     adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
     async with adapter:
@@ -230,6 +230,15 @@ async def _promote_job(
             except Exception:  # cleanup must not fail a job whose promotion already landed
                 logger.exception("finetune_job %s: pruning candidate collections failed", job_id)
     return result
+
+
+def _canary_uses(raw: object) -> int | None:
+    """The orchestrator's count; anything but an int >= 1 is unknown, never "within budget"."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    if raw is not None:
+        logger.warning("finetune_job: ignoring malformed canary_uses %r (recorded as unknown)", raw)
+    return None
 
 
 def _release_models() -> None:
@@ -508,7 +517,6 @@ async def _run(
 
     async def handle_finetune_job(**kwargs: object) -> object:
         kw = dict(kwargs)
-        canary_uses = kw.get("canary_uses")
         return await _run_finetune_job(
             job_id=str(kw.get("job_id", "")),
             train_split=str(kw.get("train_split", "")),
@@ -520,7 +528,7 @@ async def _run(
             redis=redis,
             span_logger=span_logger,
             gate=gate,
-            canary_uses=None if canary_uses is None else int(str(canary_uses)),
+            canary_uses=_canary_uses(kw.get("canary_uses")),
         )
 
     async with RemoteEngine(

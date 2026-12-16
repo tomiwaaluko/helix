@@ -6,8 +6,8 @@
   (`HELIX_GATE_MAX_CANARY_USES`, default 5), `canary_reuse_exceeded` and the canary file's
   `canary_sha256`. Past the limit the gate logs a warning; it never refuses, archives or changes
   the decision. The orchestrator counts earlier `finetune_jobs` on the same `eval_split` (except
-  `failed`, `no_failures` and `no_triplets`; in-flight jobs count) and sends `canary_uses` in the
-  task input; the fields reach `embedding_jobs.metrics` through the existing gate passthrough.
+  `no_failures`, `no_triplets` and jobs that failed before the `evaluating` phase; in-flight jobs
+  count) and sends `canary_uses` in the task input; a malformed count is recorded as unknown; the fields reach `embedding_jobs.metrics` through the existing gate passthrough.
   The CLI counts earlier jobs in its `--db` that judged a file with the same sha256. No schema or
   proto change.
 

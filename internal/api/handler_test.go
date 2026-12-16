@@ -1240,8 +1240,14 @@ func TestCreateFinetuneJob_SendsTheCanaryUseCountToTheWorker(t *testing.T) {
 	if input["canary_uses"] != float64(6) {
 		t.Errorf("task input canary_uses = %v, want 6", input["canary_uses"])
 	}
-	if strings.Contains(w.Body.String(), "canary_uses") {
-		t.Errorf("the REST response shape must not change: %s", w.Body.String())
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	for _, key := range []string{"canary_uses", "CanaryUses"} {
+		if _, ok := resp[key]; ok {
+			t.Errorf("the REST response shape must not change, got %q: %s", key, w.Body.String())
+		}
 	}
 }
 

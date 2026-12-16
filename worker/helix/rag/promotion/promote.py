@@ -197,7 +197,7 @@ class PromoteResult:
     metrics: dict[str, Any]  # before/after CIs, delta_mean, gate, paired, deltas[, reason]
 
 
-def canary_sha256(path: str | PathLike[str]) -> str:
+def file_sha256(path: str | PathLike[str]) -> str:
     """The canary file's sha256: tells whether two jobs on one split name judged the same file."""
     with Path(path).open("rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()
