@@ -5,6 +5,46 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S2.4: strict canaries)
+
+**Timestamp:** 2026-12-16 00:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+a42af1e Keep the failed-load fallback for serving only; canaries stay strict
+```
+```
+On branch fm/helix-serving-embedder
+Your branch is ahead of 'origin/fm/helix-serving-embedder' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** the Codex bot's second P2 on https://github.com/tomiwaaluko/helix/pull/16.
+Done.
+
+**What shipped:** confirmed the bug. A canary resolver warmed before the promotion lock kept its
+pair when the alias target, moved by another promotion meanwhile, failed to load. The "before"
+arm measured the displaced model, and the candidate could swap over the real incumbent.
+`EmbedderResolver(keep_serving=False)` is now the default: a failed load raises. Only the
+research worker's serving resolver (`_build_deps`) passes `keep_serving=True`. The worker and
+CLI canaries and CLI `eval`/`run`/mining are strict. No other non-serving caller exists; the
+diagnostic scripts do not use the resolver.
+
+**Evidence:** `test_a_canary_never_measures_a_superseded_pair` runs the real promotion with a
+TTL-0 canary resolver warmed on base. The alias then moves to an incumbent whose S3 checkpoint
+fails to load. The test expects the error and asserts the alias stays put. With the fallback on
+by default it promotes and swaps. Wiring assertions catch either canary passing
+`keep_serving=True`, and catch the worker's serving resolver losing it. Worker suite 276 passed;
+ruff, `mypy --strict` and the holdout check are clean.
+
+**What's next:** S3.1.
+
+**Open questions / gotchas:** none new.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.4: CLI --models-dir reaches the resolvers)
 
 **Timestamp:** 2026-12-15 23:55 EST
