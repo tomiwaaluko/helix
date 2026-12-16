@@ -5,6 +5,37 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (ClickHouse miner reads object-shaped results)
+
+**Timestamp:** 2026-12-15 20:32 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+dc63a44 Read ClickHouse named-tuple retrieval results as objects in the miner
+```
+```
+On branch fm/helix-miner-rows
+nothing to commit, working tree clean
+```
+
+**Current task:** fix finding 2 of the review of https://github.com/tomiwaaluko/helix/pull/12: the
+ClickHouse miner dropped every saved retrieval result. Done; PR against master.
+
+**What shipped:**
+- `mine_from_clickhouse` reads `retrievals.results` entries as JSONEachRow objects
+  (`{"passage_id", "score", "rank"}`, the ClickHouse 22.6+ default for named tuples). It kept
+  only lists, so every example looked like a failure with no hard negatives.
+- `test_miner_clickhouse.py` mocks the object shape. The gold-retrieved test now calls without
+  eval results (as the finetune worker does) with gold at rank 2; it and the tuple-parsing test
+  fail without the fix.
+
+**What's next:** unchanged (S2.2; the wider miner work stays in S2.3).
+
+**Open questions / gotchas:** not run against a live ClickHouse here (no Docker in this WSL);
+the object shape is the reviewer's verified 24.3 output. See ISSUES.md.
+
+---
+
 ## 2026-12-15 — Devin → next session (S4.5a review fixes)
 
 **Timestamp:** 2026-12-15 19:20 EST
