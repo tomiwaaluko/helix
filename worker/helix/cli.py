@@ -89,6 +89,7 @@ def _build_resolver(
     models_dir: str | Path | None = None,
     blob_store: BlobStore | None = None,
     ttl_s: float = 60.0,
+    keep_serving: bool = False,
 ) -> EmbedderResolver:
     """The query embedder for ``adapter``'s alias: base model, or the promoted checkpoint."""
     root = models_dir or os.environ.get("HELIX_MODELS_DIR") or DEFAULT_MODELS_DIR
@@ -102,6 +103,7 @@ def _build_resolver(
         models_dir=Path(root).resolve(),
         blob_store=blob_store,
         ttl_s=ttl_s,
+        keep_serving=keep_serving,
     )
 
 

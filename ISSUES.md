@@ -54,8 +54,11 @@
   while other workers still search it from cache for up to the TTL, so every retrieval failed
   with "collection not found". A failed dense search now re-reads the alias once and retries if
   it moved. (2) A failed load of the new target (S3 down, bad manifest) raised on every query,
-  re-downloading under the lock each time. The current pair now keeps serving, the load is
-  retried after 5 s, and the error is raised only when there is no current pair.
+  re-downloading under the lock each time. The research worker's serving resolver now keeps
+  the current pair, retries the load after 5 s, and raises only when there is no current pair.
+  That fallback is serving-only (`keep_serving=True`). A canary that fell back would measure
+  "before" on a superseded model and could swap a worse candidate over the real incumbent, so
+  canaries and the CLI raise instead (`test_a_canary_never_measures_a_superseded_pair`).
 - **Rollout on existing installs:** a candidate promoted before this fix has no manifest, and the
   resolver refuses it loudly (`ManifestError`: no query embedder matches its vectors). There is
   no manifest backfill. Point the alias back at the base collection, then rerun the fine-tune

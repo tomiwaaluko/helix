@@ -102,7 +102,10 @@ def _build_deps(
         collection_alias=collection_alias,
     )
     # Queries follow the alias: within the resolver TTL of a promotion, the candidate embedder.
-    resolver = _build_resolver(adapter, span_logger, models_dir=models_dir, blob_store=blob_store)
+    # Serving only: a failed load of a new target keeps answering with the current pair.
+    resolver = _build_resolver(
+        adapter, span_logger, models_dir=models_dir, blob_store=blob_store, keep_serving=True
+    )
     retriever = HybridRetriever(resolver, adapter, bm25, _build_reranker(), span_logger=span_logger)
     completion_fn, cost_fn = _build_completion_fns()
     return ResearchDeps(
@@ -180,7 +183,9 @@ async def _promote_job(
     adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
     async with adapter:
         # The "before" arm is what serving gets: the alias target's own embedder. TTL 0, so
-        # under the lock it reads the alias as it stands, not as it was before the wait.
+        # under the lock it reads the alias as it stands, not as it was before the wait; strict
+        # (no keep_serving), so a target that fails to load fails the job instead of measuring a
+        # superseded model.
         base_embedder = _build_resolver(adapter, span_logger, models_dir=models_dir, ttl_s=0)
         candidate_embedder = _build_candidate_embedder(output_dir, span_logger)
         reranker = _build_reranker()

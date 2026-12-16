@@ -15,9 +15,12 @@ the alias target, then that manifest, and embeds queries with the matching model
 
 The (embedder, collection) pair is resolved together and the caller searches the
 concrete collection, so an alias swap between the embed and search steps cannot
-pair a query vector with the wrong vector space. When loading a new target fails,
-the current pair keeps serving and the load is retried after ``retry_s``; with no
-current pair the error is raised (fail closed).
+pair a query vector with the wrong vector space.
+
+A failed load of a new target raises by default: a measurement (a promotion canary,
+an eval) must evaluate the current alias target or nothing. Only long-lived serving
+passes ``keep_serving=True``: the current pair keeps answering and the load is retried
+after ``retry_s``; with no current pair the error is still raised (fail closed).
 """
 
 from __future__ import annotations
@@ -59,6 +62,7 @@ class EmbedderResolver:
         blob_store: BlobStore | None = None,
         ttl_s: float = 60.0,
         retry_s: float = 5.0,
+        keep_serving: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._adapter = adapter
@@ -67,6 +71,7 @@ class EmbedderResolver:
         self._blobs = blob_store
         self._ttl = ttl_s
         self._retry = min(retry_s, ttl_s)
+        self._keep_serving = keep_serving
         self._clock = clock
         self._lock = asyncio.Lock()
         self._current: tuple[Embedder, str] | None = None
@@ -90,7 +95,7 @@ class EmbedderResolver:
                     try:
                         loaded = await self._load(collection)
                     except Exception:
-                        if self._current is None:
+                        if not self._keep_serving or self._current is None:
                             raise
                         logger.exception(
                             "query embedder for %s failed to load; still serving %s",

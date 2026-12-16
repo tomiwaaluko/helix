@@ -355,6 +355,7 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         assert captured["indexed"], "promotion index_fn was not called"
         # The canary's "before" arm is what serving gets, not a fresh base embedder.
         assert isinstance(captured["base_embedder"], EmbedderResolver)
+        assert not captured["base_embedder"]._keep_serving  # strict: never a superseded pair
 
 
 def _alias_local_candidate(checkpoint: Path) -> None:

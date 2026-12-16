@@ -320,14 +320,20 @@ async def test_serving_follows_promotion_and_rollback(
 # --- Availability: a swap must not take retrieval down ---------------------------------
 
 
-async def test_a_failed_load_keeps_serving_the_current_pair_and_retries(tmp_path: Path) -> None:
+async def test_serving_keeps_the_current_pair_when_a_load_fails_and_retries(
+    tmp_path: Path,
+) -> None:
     s3 = _FakeS3({("helix-blobs", f"artifacts/{_JOB}.tar.gz"): _checkpoint_tarball(_JOB)}, fail=1)
     clock = _Clock()
     async with _adapter() as adapter:
         await _collection(adapter, "corpus.base")
         await adapter.set_alias("corpus.active", "corpus.base")
         resolver = _resolver(
-            adapter, tmp_path, blob_store=BlobStore(s3, bucket="helix-blobs"), clock=clock
+            adapter,
+            tmp_path,
+            blob_store=BlobStore(s3, bucket="helix-blobs"),
+            clock=clock,
+            keep_serving=True,
         )
         assert (await resolver.resolve())[1] == "corpus.base"
 
@@ -342,6 +348,74 @@ async def test_a_failed_load_keeps_serving_the_current_pair_and_retries(tmp_path
     assert collection == candidate_collection(_JOB)
     assert embedder.model_name == str(tmp_path / "models" / "serving" / _JOB)
     assert s3.downloads == 2
+
+
+async def test_a_canary_never_measures_a_superseded_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another promotion landed while this job waited; its checkpoint fails to load. The
+    canary must fail, not measure "before" on the displaced model and swap over the
+    real incumbent."""
+    import helix.rag.chunker as chunker
+    import helix.tools.embedder as embedder_mod
+
+    ckpt = tmp_path / "models" / "ckpt"
+    ckpt.mkdir(parents=True)
+    monkeypatch.setattr(
+        embedder_mod,
+        "Embedder",
+        lambda model_name, **_: Embedder(model_name, encode_fn=_space(_CAND)),
+    )
+    monkeypatch.setattr(
+        chunker, "chunk_document", lambda d, text, s: [Chunk(f"{d}#0", d, text, s, 1)]
+    )
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text("\n".join(json.dumps(d) for d in _DOCS), encoding="utf-8")
+    bm25 = tmp_path / "bm25.pkl"
+    BM25Index.build([]).save(bm25)
+    s3 = _FakeS3({}, fail=99)
+    incumbent = candidate_collection("00000000-0000-4000-8000-0000000000d4")
+
+    async with _adapter() as adapter:
+        await adapter.create_collection("corpus.base", vector_size=3)
+        await adapter.upsert_to(
+            "corpus.base",
+            [
+                Point(id=i, vector=_BASE[d["id"]], payload={"doc_id": d["id"], "chunk_id": d["id"]})
+                for i, d in enumerate(_DOCS)
+            ],
+        )
+        await adapter.set_alias("corpus.active", "corpus.base")
+        canary_base = _resolver(
+            adapter, tmp_path, blob_store=BlobStore(s3, bucket="helix-blobs"), ttl_s=0
+        )
+        await canary_base.resolve()  # warmed before the promotion lock, as the worker does
+
+        uri = "s3://helix-blobs/artifacts/00000000-0000-4000-8000-0000000000d4.tar.gz"
+        await _collection(adapter, incumbent, {"checkpoint_uri": uri})
+        await adapter.set_alias("corpus.active", incumbent)
+
+        _, retrieve_fn = build_promotion_backends(
+            base_embedder=canary_base,
+            candidate_embedder=Embedder(str(ckpt), encode_fn=_space(_CAND)),
+            reranker=Reranker(predict_fn=lambda pairs: [-float(i) for i in range(len(pairs))]),
+            adapter=adapter,
+            candidate_collection=candidate_collection(_JOB),
+            bm25_path=str(bm25),
+            span_logger=SpanLogger(tmp_path / "spans.jsonl"),
+        )
+        with pytest.raises(ConnectionError):
+            await promote_candidate(
+                ckpt,
+                corpus,
+                _EXAMPLES,
+                _JOB,
+                checkpoint_uri=str(ckpt),
+                adapter=adapter,
+                config=PromoteConfig(vector_size=3, top_k=1),
+                retrieve_fn=retrieve_fn,
+            )
+        assert await adapter.alias_target("corpus.active") == incumbent  # no swap
 
 
 async def test_a_search_survives_its_cached_collection_being_pruned(tmp_path: Path) -> None:
@@ -430,8 +504,10 @@ async def test_worker_and_cli_serving_use_the_resolver(tmp_path: Path) -> None:
         span_logger=SpanLogger(tmp_path / "s.jsonl"),
     )
     async with deps.retriever._adapter, adapter:
-        assert isinstance(deps.retriever._embedder, EmbedderResolver)
-        assert isinstance(retriever._embedder, EmbedderResolver)
+        worker, cli = deps.retriever._embedder, retriever._embedder
+        assert isinstance(worker, EmbedderResolver) and isinstance(cli, EmbedderResolver)
+        # Only the long-lived worker falls back to its current pair; CLI runs are measurements.
+        assert worker._keep_serving and not cli._keep_serving
 
 
 async def test_the_cli_reads_s3_settings_only_for_an_s3_manifest(

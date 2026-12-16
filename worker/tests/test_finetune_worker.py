@@ -595,7 +595,7 @@ async def test_run_finetune_job_wires_canary_lock_and_warmup(
     assert events == ["warm", "lock:corpus.x:True", "promote", "prune:corpus.x", "unlock"]
     # The "before" arm is the serving resolver, re-reading the alias under the lock.
     base = mock_backends.call_args.kwargs["base_embedder"]
-    assert isinstance(base, EmbedderResolver) and base._ttl == 0
+    assert isinstance(base, EmbedderResolver) and base._ttl == 0 and not base._keep_serving
 
 
 @pytest.mark.asyncio

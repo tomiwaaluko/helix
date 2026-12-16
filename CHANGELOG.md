@@ -6,8 +6,9 @@
   embedder. Each candidate collection records its checkpoint's `checkpoint_uri`. The worker uploads
   the checkpoint before the canary and does not promote without an artifact store (`archived`,
   `reason: no_artifact_store`). The canary's "before" arm uses the same resolver. A search whose
-  cached collection was pruned after a swap re-reads the alias and retries; a failed load keeps
-  serving the current pair and retries after 5 s. Local checkpoints must sit under the models
+  cached collection was pruned after a swap re-reads the alias and retries. In the research
+  worker, a failed load keeps serving the current pair and retries after 5 s; canaries and the
+  CLI fail instead of measuring a superseded model. Local checkpoints must sit under the models
   dir: `helix eval` and `helix run` take `--models-dir` (default `HELIX_MODELS_DIR`) like
   `helix finetune`, whose mining and canary retrieval use its own `--models-dir`. Existing
   installs whose alias points at a candidate promoted before this fix must reset the alias to the
