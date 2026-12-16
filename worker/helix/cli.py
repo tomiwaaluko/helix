@@ -100,7 +100,7 @@ def _build_resolver(
             else _build_candidate_embedder(ckpt, span_logger)
         ),
         models_dir=Path(root).resolve(),
-        blob_store=blob_store or BlobStore.from_env(),
+        blob_store=blob_store,
         ttl_s=ttl_s,
     )
 

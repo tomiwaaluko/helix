@@ -5,7 +5,10 @@
   a 60 s cache TTL, and search that concrete collection. Rolling the alias back restores the base
   embedder. Each candidate collection records its checkpoint's `checkpoint_uri`. The worker uploads
   the checkpoint before the canary and does not promote without an artifact store (`archived`,
-  `reason: no_artifact_store`). The canary's "before" arm uses the same resolver. Existing
+  `reason: no_artifact_store`). The canary's "before" arm uses the same resolver. A search whose
+  cached collection was pruned after a swap re-reads the alias and retries; a failed load keeps
+  serving the current pair and retries after 5 s. Local checkpoints must sit under
+  `HELIX_MODELS_DIR`. Existing
   installs whose alias points at a candidate promoted before this fix must reset the alias to the
   base collection (see ISSUES.md); the resolver refuses such a candidate.
 

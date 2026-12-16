@@ -7,9 +7,11 @@ downloaded. The end-to-end test promotes a candidate through the real promotion 
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import tarfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -111,24 +113,39 @@ async def test_a_candidate_without_a_manifest_fails_closed(tmp_path: Path) -> No
 
 
 class _FakeS3:
-    def __init__(self, objects: dict[tuple[str, str], bytes]) -> None:
+    def __init__(
+        self, objects: dict[tuple[str, str], bytes], *, fail: int = 0, delay_s: float = 0.0
+    ) -> None:
         self.objects = objects
         self.downloads = 0
+        self.fail = fail  # the first `fail` downloads raise
+        self.delay_s = delay_s
 
     def download_file(self, bucket: str, key: str, path: str) -> None:
         self.downloads += 1
+        time.sleep(self.delay_s)
+        if self.downloads <= self.fail:
+            raise ConnectionError("minio unreachable")
         Path(path).write_bytes(self.objects[(bucket, key)])
 
 
-def _checkpoint_tarball(job_id: str) -> bytes:
+def _checkpoint_tarball(job_id: str, *, extra: str | None = None) -> bytes:
     """The shape ``_tar_dir`` uploads: one top-level dir named after the job."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         data = b"weights"
-        info = tarfile.TarInfo(f"{job_id}/model.safetensors")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
+        for name in [extra, f"{job_id}/model.safetensors"]:
+            if name is not None:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+async def _alias_s3_candidate(adapter: QdrantAdapter) -> None:
+    uri = f"s3://helix-blobs/artifacts/{_JOB}.tar.gz"
+    await _collection(adapter, candidate_collection(_JOB), {"checkpoint_uri": uri})
+    await adapter.set_alias("corpus.active", candidate_collection(_JOB))
 
 
 async def test_an_s3_checkpoint_is_downloaded_once_and_served(tmp_path: Path) -> None:
@@ -157,9 +174,13 @@ async def test_an_s3_checkpoint_is_downloaded_once_and_served(tmp_path: Path) ->
         "s3://helix-blobs/artifacts/../x.tar.gz",
         "relative/ckpt",  # would be read as a Hugging Face hub id
         "/no/such/checkpoint",
+        "{tmp}",  # an existing directory, but outside models_dir
+        "{tmp}/models/../elsewhere",
     ],
 )
 async def test_an_untrusted_checkpoint_uri_is_refused(uri: str, tmp_path: Path) -> None:
+    uri = uri.format(tmp=tmp_path)
+    (tmp_path / "elsewhere").mkdir()
     blobs = BlobStore(_FakeS3({}), bucket="helix-blobs")
     async with _adapter() as adapter:
         await _collection(adapter, candidate_collection(_JOB), {"checkpoint_uri": uri})
@@ -206,8 +227,8 @@ async def test_serving_follows_promotion_and_rollback(
     import helix.rag.chunker as chunker
     import helix.tools.embedder as embedder_mod
 
-    ckpt = tmp_path / "ckpt"
-    ckpt.mkdir()
+    ckpt = tmp_path / "models" / "ckpt"
+    ckpt.mkdir(parents=True)
     # The promotion's default indexer builds Embedder(model_name=<ckpt>) and chunks the corpus.
     monkeypatch.setattr(
         embedder_mod,
@@ -294,3 +315,137 @@ async def test_serving_follows_promotion_and_rollback(
         clock.now += 61
         assert await serve() == ["neg1"]
         assert serving.model_name == "base"
+
+
+# --- Availability: a swap must not take retrieval down ---------------------------------
+
+
+async def test_a_failed_load_keeps_serving_the_current_pair_and_retries(tmp_path: Path) -> None:
+    s3 = _FakeS3({("helix-blobs", f"artifacts/{_JOB}.tar.gz"): _checkpoint_tarball(_JOB)}, fail=1)
+    clock = _Clock()
+    async with _adapter() as adapter:
+        await _collection(adapter, "corpus.base")
+        await adapter.set_alias("corpus.active", "corpus.base")
+        resolver = _resolver(
+            adapter, tmp_path, blob_store=BlobStore(s3, bucket="helix-blobs"), clock=clock
+        )
+        assert (await resolver.resolve())[1] == "corpus.base"
+
+        await _alias_s3_candidate(adapter)
+        clock.now += 61
+        assert (await resolver.resolve())[1] == "corpus.base"  # download failed: keep serving
+        assert (await resolver.resolve())[1] == "corpus.base"  # no retry storm
+        assert s3.downloads == 1
+        clock.now += 5  # the short retry deadline passed
+        embedder, collection = await resolver.resolve()
+
+    assert collection == candidate_collection(_JOB)
+    assert embedder.model_name == str(tmp_path / "models" / "serving" / _JOB)
+    assert s3.downloads == 2
+
+
+async def test_a_search_survives_its_cached_collection_being_pruned(tmp_path: Path) -> None:
+    """A promotion prunes the displaced collection while other workers still cache it."""
+    async with _adapter() as adapter:
+        for name, doc in (("corpus.a", "old"), ("corpus.b", "new")):
+            await adapter.create_collection(name, vector_size=3)
+            await adapter.upsert_to(
+                name, [Point(id=1, vector=_E2, payload={"doc_id": doc, "chunk_id": f"{doc}#0"})]
+            )
+        await adapter.set_alias("corpus.active", "corpus.a")
+        retriever = HybridRetriever(
+            _resolver(adapter, tmp_path, clock=_Clock()),
+            adapter,
+            BM25Index.build([]),
+            Reranker(predict_fn=lambda pairs: [0.0] * len(pairs)),
+        )
+        assert [d.id for d in await retriever.retrieve("zeta?")] == ["old"]
+
+        await adapter.set_alias("corpus.active", "corpus.b")
+        await adapter.delete_collection("corpus.a")  # pruned, well within the TTL
+        assert [d.id for d in await retriever.retrieve("zeta?")] == ["new"]
+
+
+async def test_concurrent_first_resolves_download_once(tmp_path: Path) -> None:
+    s3 = _FakeS3(
+        {("helix-blobs", f"artifacts/{_JOB}.tar.gz"): _checkpoint_tarball(_JOB)}, delay_s=0.05
+    )
+    async with _adapter() as adapter:
+        await _alias_s3_candidate(adapter)
+        resolver = _resolver(adapter, tmp_path, blob_store=BlobStore(s3, bucket="helix-blobs"))
+        pairs = await asyncio.gather(*(resolver.resolve() for _ in range(8)))
+
+    assert s3.downloads == 1
+    assert len({id(embedder) for embedder, _ in pairs}) == 1
+
+
+async def test_a_hostile_checkpoint_archive_cannot_write_outside_its_staging_dir(
+    tmp_path: Path,
+) -> None:
+    # Staging is models/serving/.<job>.*/, so this member would land at models/escaped.txt.
+    tarball = _checkpoint_tarball(_JOB, extra="../../escaped.txt")
+    s3 = _FakeS3({("helix-blobs", f"artifacts/{_JOB}.tar.gz"): tarball})
+    async with _adapter() as adapter:
+        await _alias_s3_candidate(adapter)
+        with pytest.raises(tarfile.TarError):
+            await _resolver(
+                adapter, tmp_path, blob_store=BlobStore(s3, bucket="helix-blobs")
+            ).resolve()
+
+    assert not (tmp_path / "models" / "escaped.txt").exists()
+    assert not (tmp_path / "models" / "serving" / _JOB).exists()
+
+
+# --- Wiring: every production query path and canary arm uses the resolver ------------
+
+
+def _stub_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    import helix.cli as cli_mod
+
+    monkeypatch.setattr(
+        cli_mod, "_build_embedder", lambda span_logger: Embedder("base", encode_fn=_space(_BASE))
+    )
+
+
+async def test_worker_and_cli_serving_use_the_resolver(tmp_path: Path) -> None:
+    import helix.cli as cli_mod
+    from helix.worker.__main__ import _build_deps
+
+    bm25 = tmp_path / "bm25.pkl"
+    BM25Index.build([]).save(bm25)
+    deps = _build_deps(
+        qdrant_url="http://unused",
+        qdrant_path=str(tmp_path / "q1"),
+        bm25_path=bm25,
+        collection_alias="corpus.active",
+        top_k=10,
+        model=None,
+        span_logger=SpanLogger(tmp_path / "s.jsonl"),
+        models_dir=tmp_path / "models",
+    )
+    adapter, retriever = await cli_mod._open_retriever(
+        qdrant_url="http://unused",
+        qdrant_path=str(tmp_path / "q2"),
+        bm25_path=str(bm25),
+        span_logger=SpanLogger(tmp_path / "s.jsonl"),
+    )
+    async with deps.retriever._adapter, adapter:
+        assert isinstance(deps.retriever._embedder, EmbedderResolver)
+        assert isinstance(retriever._embedder, EmbedderResolver)
+
+
+async def test_the_cli_reads_s3_settings_only_for_an_s3_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import helix.cli as cli_mod
+
+    _stub_base(monkeypatch)
+    monkeypatch.setenv("S3_ENDPOINT", "http://minio.invalid")
+    monkeypatch.delenv("S3_ACCESS_KEY", raising=False)
+    async with _adapter() as adapter:
+        await _collection(adapter, "corpus.base")
+        await adapter.set_alias("corpus.active", "corpus.base")
+        resolver = cli_mod._build_resolver(
+            adapter, SpanLogger(tmp_path / "s.jsonl"), models_dir=tmp_path / "models"
+        )
+        assert (await resolver.resolve())[1] == "corpus.base"

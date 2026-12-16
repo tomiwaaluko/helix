@@ -20,6 +20,7 @@ import pytest
 from click.testing import CliRunner
 
 from helix.logging import SpanLogger
+from helix.rag.embedder_resolver import EmbedderResolver
 from helix.rag.miner.miner import FailureCase
 from helix.rag.promotion.promote import PromoteResult
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainConfig, TrainResult
@@ -571,7 +572,7 @@ async def test_run_finetune_job_wires_canary_lock_and_warmup(
         patch(
             "helix.worker.__main__.build_promotion_backends",
             return_value=(index_sentinel, retrieve_sentinel),
-        ),
+        ) as mock_backends,
         patch("helix.worker.__main__.promotion_lock", _recording_lock),
         patch("helix.worker.__main__.prune_candidates", side_effect=_prune),
         patch("helix.worker.__main__._warm_models", side_effect=lambda *a: events.append("warm")),
@@ -592,6 +593,9 @@ async def test_run_finetune_job_wires_canary_lock_and_warmup(
     assert kwargs["index_fn"] is index_sentinel
     assert kwargs["retrieve_fn"] is retrieve_sentinel
     assert events == ["warm", "lock:corpus.x:True", "promote", "prune:corpus.x", "unlock"]
+    # The "before" arm is the serving resolver, re-reading the alias under the lock.
+    base = mock_backends.call_args.kwargs["base_embedder"]
+    assert isinstance(base, EmbedderResolver) and base._ttl == 0
 
 
 @pytest.mark.asyncio

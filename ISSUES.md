@@ -45,8 +45,16 @@
   worker uploads the checkpoint before the canary. With no artifact store (S3 unset in the
   worker) a lifting candidate is archived with `metrics.reason = "no_artifact_store"` instead of
   swapped in. The CLI records its absolute local checkpoint dir instead. The resolver accepts
-  only `s3://<bucket>/artifacts/<uuid>.tar.gz` or an existing absolute directory, and extracts
-  with the `data` tar filter.
+  only `s3://<bucket>/artifacts/<uuid>.tar.gz` or an existing directory under
+  `HELIX_MODELS_DIR` (so `helix finetune --models-dir` and `helix eval` must agree), extracts with
+  the `data` tar filter, and reads the `S3_*` settings only when it meets an `s3://` manifest.
+- **Traps found in review (PR 16):** caching the concrete collection opened two outages the
+  alias never had. (1) `prune_candidates` deletes the displaced collection right after a swap,
+  while other workers still search it from cache for up to the TTL, so every retrieval failed
+  with "collection not found". A failed dense search now re-reads the alias once and retries if
+  it moved. (2) A failed load of the new target (S3 down, bad manifest) raised on every query,
+  re-downloading under the lock each time. The current pair now keeps serving, the load is
+  retried after 5 s, and the error is raised only when there is no current pair.
 - **Rollout on existing installs:** a candidate promoted before this fix has no manifest, and the
   resolver refuses it loudly (`ManifestError`: no query embedder matches its vectors). There is
   no manifest backfill. Point the alias back at the base collection, then rerun the fine-tune
@@ -59,7 +67,10 @@
   hybrid canary, then serves `deep_research` from the alias. It asserts the cached pair holds
   within the TTL, the candidate embedder serves with the canary's recall after the TTL, and
   rolling back restores the base embedder. Other tests cover a candidate without a manifest, a
-  one-time S3 download, and refused checkpoint URIs. `test_promotion.py` covers the
+  one-time S3 download, refused checkpoint URIs, a search after its cached collection is pruned,
+  a failed load that keeps the current pair, concurrent first resolves, a hostile archive, lazy
+  S3 settings, and `isinstance` wiring checks for the worker and CLI serving paths and both
+  canary arms. `test_promotion.py` covers the
   `no_artifact_store` refusal and the manifest stamp.
 - **Watch for:** a new query path that builds `Embedder()` or `HybridRetriever(Embedder(...))`
   directly over an alias, or a promotion path that swaps before its checkpoint is uploaded.

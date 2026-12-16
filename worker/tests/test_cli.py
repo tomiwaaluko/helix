@@ -20,6 +20,7 @@ from click.testing import CliRunner  # noqa: E402
 
 import helix.cli as cli_mod  # noqa: E402
 from helix.cli import cli  # noqa: E402
+from helix.rag.embedder_resolver import EmbedderResolver  # noqa: E402
 from helix.tools.embedder import Embedder  # noqa: E402
 from helix.tools.reranker import Reranker  # noqa: E402
 
@@ -264,7 +265,9 @@ def _patch_finetune_backends(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(cli_mod, "_train_backend", lambda: _stub_train_fn)
 
-    def _build_backends(*, adapter: Any, **_: Any) -> tuple[Any, Any]:
+    def _build_backends(*, adapter: Any, base_embedder: Any, **_: Any) -> tuple[Any, Any]:
+        captured["base_embedder"] = base_embedder
+
         async def _index(corpus_path: str, collection: str) -> None:
             captured["indexed"].append((corpus_path, collection))
             # Create the (empty) collection so the real alias swap on promotion resolves.
@@ -348,6 +351,8 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         assert "failures mined: 1" in result.output
         # The candidate collection was indexed during promotion.
         assert captured["indexed"], "promotion index_fn was not called"
+        # The canary's "before" arm is what serving gets, not a fresh base embedder.
+        assert isinstance(captured["base_embedder"], EmbedderResolver)
 
 
 def test_cli_finetune_archives_when_no_failures(monkeypatch: pytest.MonkeyPatch) -> None:

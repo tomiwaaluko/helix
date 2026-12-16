@@ -7,19 +7,23 @@ the alias target, then that manifest, and embeds queries with the matching model
 
 * manifest ``checkpoint_uri`` ``s3://<bucket>/artifacts/<job_id>.tar.gz`` → downloaded and
   extracted once into ``<models_dir>/serving/<job_id>``;
-* manifest ``checkpoint_uri`` that is an absolute directory → loaded in place (local CLI);
+* manifest ``checkpoint_uri`` that is a directory under ``models_dir`` → loaded in place
+  (local CLI promotions; nothing outside ``models_dir`` is loaded with remote code);
 * no manifest on a base collection → the base embedder;
 * no manifest on a candidate collection → :class:`ManifestError`. Never guess: a base
   query vector against candidate vectors degrades recall silently.
 
 The (embedder, collection) pair is resolved together and the caller searches the
 concrete collection, so an alias swap between the embed and search steps cannot
-pair a query vector with the wrong vector space.
+pair a query vector with the wrong vector space. When loading a new target fails,
+the current pair keeps serving and the load is retried after ``retry_s``; with no
+current pair the error is raised (fail closed).
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 import tarfile
@@ -35,6 +39,8 @@ from helix.tools.qdrant_adapter import QdrantAdapter
 
 # checkpoint dir, or None for the base model -> an Embedder (model loaded lazily)
 BuildEmbedder = Callable[[str | None], Embedder]
+
+logger = logging.getLogger(__name__)
 
 
 class ManifestError(RuntimeError):
@@ -52,6 +58,7 @@ class EmbedderResolver:
         models_dir: Path,
         blob_store: BlobStore | None = None,
         ttl_s: float = 60.0,
+        retry_s: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._adapter = adapter
@@ -59,6 +66,7 @@ class EmbedderResolver:
         self._models_dir = models_dir
         self._blobs = blob_store
         self._ttl = ttl_s
+        self._retry = min(retry_s, ttl_s)
         self._clock = clock
         self._lock = asyncio.Lock()
         self._current: tuple[Embedder, str] | None = None
@@ -69,16 +77,31 @@ class EmbedderResolver:
         """The model behind the last resolution (named in eval reports)."""
         return self._current[0].model_name if self._current else "unresolved"
 
-    async def resolve(self) -> tuple[Embedder, str]:
-        """Return the query embedder and the concrete collection it must search."""
+    async def resolve(self, *, refresh: bool = False) -> tuple[Embedder, str]:
+        """Return the query embedder and the concrete collection it must search.
+
+        ``refresh`` re-reads the alias now, ignoring the TTL (after a failed search).
+        """
         async with self._lock:
-            if self._current is None or self._clock() >= self._expires:
+            if refresh or self._current is None or self._clock() >= self._expires:
                 alias = self._adapter.alias
                 collection = await self._adapter.alias_target(alias) or alias
                 if self._current is None or self._current[1] != collection:
+                    try:
+                        loaded = await self._load(collection)
+                    except Exception:
+                        if self._current is None:
+                            raise
+                        logger.exception(
+                            "query embedder for %s failed to load; still serving %s",
+                            collection,
+                            self._current[1],
+                        )
+                        self._expires = self._clock() + self._retry
+                        return self._current
                     # Keep only the live pair: a superseded model is freed once in-flight
                     # queries holding it finish.
-                    self._current = (await self._load(collection), collection)
+                    self._current = (loaded, collection)
                 self._expires = self._clock() + self._ttl
             return self._current
 
@@ -101,14 +124,19 @@ class EmbedderResolver:
 
     async def _checkpoint_dir(self, uri: str) -> str:
         if not uri.startswith("s3://"):
-            # A relative or missing path would be read as a Hugging Face hub id.
-            if not (os.path.isabs(uri) and await asyncio.to_thread(os.path.isdir, uri)):
-                raise ManifestError(f"checkpoint {uri!r} is not an existing absolute directory")
+            # A relative or missing path would be read as a Hugging Face hub id, and a
+            # directory elsewhere is not ours to load with remote code.
+            if not await asyncio.to_thread(_is_local_checkpoint, Path(uri), self._models_dir):
+                raise ManifestError(
+                    f"checkpoint {uri!r} is not an existing directory under {self._models_dir}"
+                )
             return uri
-        if self._blobs is None:
+        # Read the S3 settings only when a manifest needs them.
+        blobs = self._blobs or BlobStore.from_env()
+        if blobs is None:
             raise ManifestError(f"checkpoint {uri!r} is in S3 but S3_ENDPOINT is unset")
         try:
-            job_id = self._blobs.artifact_job_id(uri)
+            job_id = blobs.artifact_job_id(uri)
         except ValueError as exc:
             raise ManifestError(str(exc)) from exc
         # shortcut: extracted checkpoints are never deleted; prune them if promotions get frequent.
@@ -118,7 +146,7 @@ class EmbedderResolver:
             staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{job_id}."))
             try:
                 tarball = staging / "artifact.tar.gz"
-                await self._blobs.download_artifact(uri, tarball)
+                await blobs.download_artifact(uri, tarball)
                 await asyncio.to_thread(_extract, tarball, staging)
                 # The tarball's single top-level dir is the job id (_tar_dir's arcname).
                 if not target.is_dir():
@@ -126,6 +154,12 @@ class EmbedderResolver:
             finally:
                 await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
         return str(target)
+
+
+def _is_local_checkpoint(path: Path, models_dir: Path) -> bool:
+    return (
+        path.is_absolute() and path.resolve().is_relative_to(models_dir.resolve()) and path.is_dir()
+    )
 
 
 def _extract(tarball: Path, dest: Path) -> None:

@@ -26,7 +26,7 @@ from helix.rag.embedder_resolver import EmbedderResolver
 from helix.runtime.context import current_task_meta
 from helix.tools.bm25 import BM25Index
 from helix.tools.embedder import Embedder
-from helix.tools.qdrant_adapter import QdrantAdapter
+from helix.tools.qdrant_adapter import QdrantAdapter, ScoredPoint
 from helix.tools.reranker import Reranker
 from helix.types import Doc
 
@@ -96,6 +96,26 @@ class HybridRetriever:
         self._reranker = reranker
         self._spans = span_logger or _DEFAULT_LOGGER
 
+    async def _dense_search(self, query: str, k: int) -> list[ScoredPoint]:
+        if not isinstance(self._embedder, EmbedderResolver):
+            return await self._adapter.search(self._embedder.embed_queries([query])[0], top_k=k)
+        # The resolver pins the query embedder to the concrete collection it built, so an
+        # alias swap mid-query cannot pair the two wrongly.
+        embedder, collection = await self._embedder.resolve()
+        try:
+            return await self._adapter.search(
+                embedder.embed_queries([query])[0], top_k=k, collection=collection
+            )
+        except Exception:
+            # A swap may have pruned the cached collection: re-read the alias once and
+            # retry only if it moved.
+            embedder, current = await self._embedder.resolve(refresh=True)
+            if current == collection:
+                raise
+            return await self._adapter.search(
+                embedder.embed_queries([query])[0], top_k=k, collection=current
+            )
+
     async def retrieve(
         self,
         query: str,
@@ -106,18 +126,8 @@ class HybridRetriever:
         fuse_k: int = 50,
         rrf_k: int = 60,
     ) -> list[Doc]:
-        # A resolver pins the query embedder to the concrete collection it built, so an
-        # alias swap mid-query cannot pair the two wrongly; a plain Embedder uses the alias.
-        embedder, collection = (
-            await self._embedder.resolve()
-            if isinstance(self._embedder, EmbedderResolver)
-            else (self._embedder, None)
-        )
         with self._spans.span("retrieve", kind="retrieval") as attrs:
-            query_vector = embedder.embed_queries([query])[0]
-            dense_hits = await self._adapter.search(
-                query_vector, top_k=dense_k, collection=collection
-            )
+            dense_hits = await self._dense_search(query, dense_k)
             sparse_hits = self._bm25.search(query, top_k=sparse_k)
 
             dense = [

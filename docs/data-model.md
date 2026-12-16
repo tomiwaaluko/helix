@@ -388,7 +388,7 @@ Two collection roles, with an alias indirection for atomic swap on promotion.
 
 **`corpus.candidate.<job_id>`** — vectors from a candidate (fine-tuned) embedding model. Created during a fine-tune job; promoted to `corpus.base` via alias swap if the held-out lift is significant.
 
-- Extra payload on every point: `alias` and `indexed_at` (scope and age for pruning), and the collection manifest `checkpoint_uri`: where serving loads the query embedder that matches these vectors (`s3://helix-blobs/artifacts/<job_id>.tar.gz`, or an absolute checkpoint directory for a local CLI promotion). A candidate without a loadable checkpoint is never swapped in.
+- Extra payload on every point: `alias` and `indexed_at` (scope and age for pruning), and the collection manifest `checkpoint_uri`: where serving loads the query embedder that matches these vectors (`s3://helix-blobs/artifacts/<job_id>.tar.gz`, or a checkpoint directory under `HELIX_MODELS_DIR` for a local CLI promotion). A candidate without a loadable checkpoint is never swapped in.
 
 ### Alias
 
