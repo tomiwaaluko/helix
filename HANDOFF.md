@@ -5,6 +5,42 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (collector writers: review fixes)
+
+**Timestamp:** 2026-12-15 20:36 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+dd2557d Round cost_usd to the column scale; let retrievals defaults apply
+```
+```
+On branch fm/helix-collector-writers
+Your branch is ahead of 'origin/fm/helix-collector-writers' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Review findings 1, 3 and 4 on https://github.com/tomiwaaluko/helix/pull/12. Done.
+
+**What shipped:**
+- The collector rounds `cost_usd` to 6 decimals (clickhouse-go truncated: `2.9999999e-06` →
+  `0.000002`, `4e-07` → `0`); table-driven unit test plus a 6-decimal integration round trip.
+- The retrievals insert names its columns, so `gold_passage_id`/`recall_at_k` take their DEFAULTs.
+
+**What's next:** unchanged.
+
+**Open questions / gotchas:**
+- `/retrievals` still shows a red `0` recall on every row: the column DEFAULT is itself 0 and
+  nothing computes recall. Showing "not computed" needs a schema change (Nullable or a sentinel)
+  or an API/web change (nullable `recall_at_k`, or hide it when `gold_passage_id` is empty).
+  Not done; needs a decision.
+- Review finding 2 (the ClickHouse miner ignores ClickHouse's named-tuple `results` objects, so
+  every mined case has empty `retrieved_top_k`) is handled as a separate change; miner untouched.
+- Server-side async-insert rejections are still invisible to the tests (`wait_for_async_insert=0`).
+
+---
+
 ## 2026-12-15 — Devin → next session (collector ClickHouse writers)
 
 **Timestamp:** 2026-12-15 20:18 EST
