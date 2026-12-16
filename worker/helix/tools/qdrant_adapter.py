@@ -64,6 +64,10 @@ class QdrantAdapter:
             client = AsyncQdrantClient(url=url)
         self._client = client
 
+    @property
+    def alias(self) -> str:
+        return self._alias
+
     def for_collection(self, collection_alias: str) -> QdrantAdapter:
         """A sibling adapter over the same client, scoped to a different collection/alias.
 
@@ -118,12 +122,15 @@ class QdrantAdapter:
         query_vector: list[float],
         top_k: int = 10,
         filters: Filter | None = None,
+        *,
+        collection: str | None = None,
     ) -> list[ScoredPoint]:
+        """Search the alias, or ``collection`` (a concrete name resolved by the caller)."""
         with self._spans.span("qdrant_search", kind="retrieval") as attrs:
-            attrs["alias"] = self._alias
+            attrs["alias"] = collection or self._alias
             attrs["top_k"] = top_k
             response = await self._client.query_points(
-                collection_name=self._alias,
+                collection_name=collection or self._alias,
                 query=query_vector,
                 limit=top_k,
                 query_filter=filters,
@@ -183,6 +190,11 @@ class QdrantAdapter:
         """Collections that any alias currently points at."""
         response = await self._client.get_aliases()
         return {a.collection_name for a in response.aliases}
+
+    async def alias_target(self, alias: str) -> str | None:
+        """The collection ``alias`` points at, or ``None`` when no such alias exists."""
+        response = await self._client.get_aliases()
+        return next((a.collection_name for a in response.aliases if a.alias_name == alias), None)
 
     async def first_payload(self, collection_name: str) -> dict[str, Any] | None:
         points, _ = await self._client.scroll(collection_name=collection_name, limit=1)

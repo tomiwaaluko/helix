@@ -5,6 +5,174 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S2.4: strict canaries)
+
+**Timestamp:** 2026-12-16 00:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+a42af1e Keep the failed-load fallback for serving only; canaries stay strict
+```
+```
+On branch fm/helix-serving-embedder
+Your branch is ahead of 'origin/fm/helix-serving-embedder' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** the Codex bot's second P2 on https://github.com/tomiwaaluko/helix/pull/16.
+Done.
+
+**What shipped:** confirmed the bug. A canary resolver warmed before the promotion lock kept its
+pair when the alias target, moved by another promotion meanwhile, failed to load. The "before"
+arm measured the displaced model, and the candidate could swap over the real incumbent.
+`EmbedderResolver(keep_serving=False)` is now the default: a failed load raises. Only the
+research worker's serving resolver (`_build_deps`) passes `keep_serving=True`. The worker and
+CLI canaries and CLI `eval`/`run`/mining are strict. No other non-serving caller exists; the
+diagnostic scripts do not use the resolver.
+
+**Evidence:** `test_a_canary_never_measures_a_superseded_pair` runs the real promotion with a
+TTL-0 canary resolver warmed on base. The alias then moves to an incumbent whose S3 checkpoint
+fails to load. The test expects the error and asserts the alias stays put. With the fallback on
+by default it promotes and swaps. Wiring assertions catch either canary passing
+`keep_serving=True`, and catch the worker's serving resolver losing it. Worker suite 276 passed;
+ruff, `mypy --strict` and the holdout check are clean.
+
+**What's next:** S3.1.
+
+**Open questions / gotchas:** none new.
+
+---
+
+## 2026-12-15 — Devin → next session (S2.4: CLI --models-dir reaches the resolvers)
+
+**Timestamp:** 2026-12-15 23:55 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+654f7f6 Let the CLI load a promoted checkpoint from the --models-dir it wrote to
+```
+```
+On branch fm/helix-serving-embedder
+Your branch is ahead of 'origin/fm/helix-serving-embedder' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** the Codex bot's P2 on https://github.com/tomiwaaluko/helix/pull/16. Done.
+
+**What shipped:** confirmed the bug. `helix finetune --models-dir X` (without `HELIX_MODELS_DIR`)
+stamped manifests under X, but every CLI resolver trusted only `HELIX_MODELS_DIR` or
+`data/models`. The next finetune's mining (refusals counted as skipped examples, so the job ended
+`no_failures`) and `eval`/`run` refused the checkpoint. `_finetune` now passes its `--models-dir`
+to the mining retriever and the canary resolver, and `eval`/`run` take the same shared
+`--models-dir` option (default `HELIX_MODELS_DIR`, then `data/models`). Workers are unchanged:
+they trust only `data.models`.
+
+**Evidence:** `test_cli_loads_a_promoted_checkpoint_from_its_models_dir` fails on the previous
+commit (no option on `run`). It also fails when only the mining resolver ignores the option
+(`no_failures`, one skipped example) or only the canary resolver does (wrong root). Worker suite
+275 passed; ruff, `mypy --strict` and the holdout check are clean.
+
+**What's next:** S3.1.
+
+**Open questions / gotchas:** the mining eval counts a `ManifestError` as a "provider error"
+skip (`tolerate_failures=True`), so a refused checkpoint shows up as skipped examples, not as a
+crash.
+
+---
+
+## 2026-12-15 — Devin → next session (S2.4: review fixes on PR 16)
+
+**Timestamp:** 2026-12-15 23:44 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+11366d7 Keep retrieval up across a swap: retry pruned collections, serve on failed loads
+```
+```
+On branch fm/helix-serving-embedder
+Your branch is ahead of 'origin/fm/helix-serving-embedder' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 1 to 6 on https://github.com/tomiwaaluko/helix/pull/16. Done.
+
+**What shipped:**
+- **(1)** `HybridRetriever._dense_search` re-reads the alias once (`resolve(refresh=True)`) after a failed search and retries if the collection moved. A pruned cached collection no longer fails retrieval.
+- **(2)** A failed load keeps the current pair, retries after `retry_s` (5 s, capped at the TTL), and raises only when there is no current pair.
+- **(3)** `isinstance` wiring checks: worker `_build_deps`, CLI `_open_retriever`, the CLI canary arm, and the worker canary arm (TTL 0).
+- **(4)** Local checkpoint dirs must sit under `models_dir`.
+- **(5)** The resolver reads `BlobStore.from_env()` only for an `s3://` manifest.
+- **(6)** Tests for the hostile archive and for concurrent first resolves.
+
+**Evidence:** worker suite 274 passed; ruff, `mypy --strict` and the holdout check are clean.
+Each fix was mutated back and the suite fails on it:
+- retry removed → the prune test fails
+- failed load re-raises → the keep-serving test fails
+- lock removed → the download-once test fails
+- `fully_trusted` tar filter → the hostile-archive test fails
+- the worker or CLI serving path built on a base `Embedder` → the wiring test fails
+- the CLI canary arm on a base `Embedder` → the full-loop test fails
+- the worker canary TTL changed → the wiring assertion fails
+- the `models_dir` check removed → the untrusted-URI test fails
+- eager S3 → the lazy-S3 test fails
+
+**What's next:** S3.1.
+
+**Open questions / gotchas:**
+- The load still runs under the resolver lock, so queries wait during a successful download and model load after a promotion. Finding 2 called that a related stall; it is not fixed here.
+- Review nits not done: raw errors are not wrapped in `ManifestError`, the artifact sha256 is not checked on download, staging dirs leak on a kill, and the BRIGHT diagnostic scripts still pair a base `Embedder`.
+
+---
+
+## 2026-12-15 — Devin → next session (S2.4: serving follows the promoted embedder)
+
+**Timestamp:** 2026-12-15 23:23 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+b278c62 Serve queries with the embedder the promoted collection was built with (S2.4)
+```
+```
+On branch fm/helix-serving-embedder
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S2.4 (audit C3). Done; PR against master for review.
+
+**What shipped:** candidate points carry `checkpoint_uri` (the collection manifest), written at
+index time before any swap. `helix.rag.embedder_resolver.EmbedderResolver` resolves alias →
+concrete collection (60 s TTL) → manifest → embedder, downloading an `s3://` checkpoint once into
+`HELIX_MODELS_DIR/serving/<job_id>`. `HybridRetriever` takes a resolver and searches the concrete
+collection. The worker, the CLI `eval`/`run`/`finetune` mining and both canary "before" arms use
+it. The worker uploads before the canary. Without S3 it archives a lifting candidate with
+`reason: no_artifact_store`.
+
+**Deviation from the plan text:** the manifest is a Qdrant point payload field, not
+`s3://helix-blobs/manifests/<collection>.json`. It is written by the same indexer, works in
+local CLI mode without S3, and is deleted with the collection. There are no base-collection
+manifests: a non-candidate collection without one is served with the base model, and a candidate
+without one raises `ManifestError`. Rollout is an alias reset to the base collection
+(ISSUES.md), not a backfill.
+
+**Evidence:** `tests/test_embedder_resolver.py` (10 tests, including promote → serve → TTL →
+rollback through the real indexer and hybrid canary). Mutation checks: searching the alias
+instead of the concrete collection, or ignoring the manifest, both fail it. Worker suite 266
+passed; ruff, `mypy --strict` and the holdout check are clean. No real model was loaded.
+
+**What's next:** S3.1 (significance gate) per the plan.
+
+**Open questions / gotchas:** extracted serving checkpoints are never deleted (`shortcut:`
+comment in the resolver). The next fine-tune still trains from the base model, not from the
+promoted checkpoint, while the canary now compares against the promoted serving pair.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.3: retrievals for the chosen traces)
 
 **Timestamp:** 2026-12-15 22:57 EST

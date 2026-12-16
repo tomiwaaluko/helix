@@ -9,6 +9,7 @@ dense-only recall").
 from __future__ import annotations
 
 from helix.logging import SpanLogger
+from helix.rag.embedder_resolver import EmbedderResolver
 from helix.rag.promotion.promote import IndexFn, RetrieveFn
 from helix.rag.retriever import HybridRetriever
 from helix.tools.bm25 import BM25Index
@@ -19,7 +20,7 @@ from helix.tools.reranker import Reranker
 
 def build_promotion_backends(
     *,
-    base_embedder: Embedder,
+    base_embedder: Embedder | EmbedderResolver,
     candidate_embedder: Embedder,
     reranker: Reranker,
     adapter: QdrantAdapter,
@@ -35,8 +36,9 @@ def build_promotion_backends(
     reranker should not be promoted. Both arms share the BM25 index and reranker
     (model-independent); only the dense embedder and its target collection differ:
 
-    * any non-candidate collection → base embedder over ``adapter``'s alias (the
-      live alias being evaluated; matches ``make eval``).
+    * any non-candidate collection → ``base_embedder`` over ``adapter``'s alias (the
+      live alias being evaluated). Pass the serving ``EmbedderResolver`` so the "before"
+      arm is what serving gets, including after an earlier promotion.
     * candidate collection → the fine-tuned checkpoint over its fresh collection.
 
     Returns ``None`` for ``index_fn`` so promotion re-embeds the corpus with the

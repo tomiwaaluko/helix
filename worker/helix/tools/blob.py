@@ -20,8 +20,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
+import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -30,6 +33,7 @@ MAX_INLINE_BYTES = 32 * 1024
 
 _DEFAULT_BUCKET = "helix-blobs"
 _BOOTSTRAP_BUCKETS = ("helix-blobs", "helix-datasets", "helix-evals")
+_ARTIFACT_KEY = re.compile(r"artifacts/([0-9a-f-]{36})\.tar\.gz")
 
 
 class BlobStoreConfigError(ValueError):
@@ -134,6 +138,20 @@ class BlobStore:
             )
         )
         return f"s3://{self._bucket}/{key}"
+
+    def artifact_job_id(self, uri: str) -> str:
+        """The job id of a :meth:`put_artifact` URI in this store's bucket; else ``ValueError``."""
+        bucket, key = _parse_s3_uri(uri)
+        match = _ARTIFACT_KEY.fullmatch(key)
+        if bucket != self._bucket or match is None:
+            raise ValueError(f"not a checkpoint artifact of bucket {self._bucket!r}: {uri!r}")
+        return str(uuid.UUID(match.group(1)))
+
+    async def download_artifact(self, uri: str, dest: Path) -> None:
+        """Stream a :meth:`put_artifact` tarball to the file ``dest``."""
+        self.artifact_job_id(uri)
+        bucket, key = _parse_s3_uri(uri)
+        await asyncio.to_thread(self._client.download_file, bucket, key, str(dest))
 
 
 def _parse_s3_uri(uri: str) -> tuple[str, str]:

@@ -82,6 +82,7 @@ def _build_deps(
     top_k: int,
     model: str | None,
     span_logger: SpanLogger,
+    models_dir: Path,
     rate_limiter: RedisRateLimiter | None = None,
     blob_store: BlobStore | None = None,
 ) -> ResearchDeps:
@@ -89,11 +90,10 @@ def _build_deps(
     from helix.cli import (
         _build_adapter,
         _build_completion_fns,
-        _build_embedder,
         _build_reranker,
+        _build_resolver,
     )
 
-    embedder = _build_embedder(span_logger)
     bm25 = BM25Index.load(bm25_path)
     adapter = _build_adapter(
         span_logger,
@@ -101,7 +101,12 @@ def _build_deps(
         path=qdrant_path,
         collection_alias=collection_alias,
     )
-    retriever = HybridRetriever(embedder, adapter, bm25, _build_reranker(), span_logger=span_logger)
+    # Queries follow the alias: within the resolver TTL of a promotion, the candidate embedder.
+    # Serving only: a failed load of a new target keeps answering with the current pair.
+    resolver = _build_resolver(
+        adapter, span_logger, models_dir=models_dir, blob_store=blob_store, keep_serving=True
+    )
+    retriever = HybridRetriever(resolver, adapter, bm25, _build_reranker(), span_logger=span_logger)
     completion_fn, cost_fn = _build_completion_fns()
     return ResearchDeps(
         retriever=retriever,
@@ -133,8 +138,8 @@ async def _upload_artifact(output_dir: str, job_id: str) -> str | None:
     """Tar a trained checkpoint directory and upload it to MinIO.
 
     Returns the ``s3://`` artifact URI, or ``None`` when MinIO is unconfigured
-    (``S3_ENDPOINT`` unset) or the checkpoint directory does not exist — so the
-    promote path degrades gracefully without blob storage. The filesystem-bound
+    (``S3_ENDPOINT`` unset) or the checkpoint directory does not exist; promotion
+    then archives instead of swapping, since serving could not load the model. The filesystem-bound
     tarring runs in a worker thread to avoid blocking the event loop.
     """
     blob_store = BlobStore.from_env()
@@ -165,22 +170,29 @@ async def _promote_job(
     corpus_path: Path,
     corpus_alias: str,
     bm25_path: Path,
+    models_dir: Path,
+    checkpoint_uri: str | None,
     redis: Redis | None,
     span_logger: SpanLogger,
 ) -> PromoteResult:
     """Canary-evaluate and maybe promote. The canary models live only in this frame."""
-    from helix.cli import _build_candidate_embedder, _build_embedder, _build_reranker
+    from helix.cli import _build_candidate_embedder, _build_reranker, _build_resolver
 
     qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
     eval_examples = await asyncio.to_thread(load_dataset, eval_path)
     adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
     async with adapter:
-        base_embedder = _build_embedder(span_logger)
+        # The "before" arm is what serving gets: the alias target's own embedder. TTL 0, so
+        # under the lock it reads the alias as it stands, not as it was before the wait; strict
+        # (no keep_serving), so a target that fails to load fails the job instead of measuring a
+        # superseded model.
+        base_embedder = _build_resolver(adapter, span_logger, models_dir=models_dir, ttl_s=0)
         candidate_embedder = _build_candidate_embedder(output_dir, span_logger)
         reranker = _build_reranker()
         # Cold model loads take tens of seconds: do them off the loop and before the lock,
         # so neither heartbeats nor the Redis lease stall while the lock is held.
-        await asyncio.to_thread(_warm_models, (base_embedder, candidate_embedder), reranker)
+        await base_embedder.resolve()
+        await asyncio.to_thread(_warm_models, (candidate_embedder,), reranker)
         index_fn, retrieve_fn = build_promotion_backends(
             base_embedder=base_embedder,
             candidate_embedder=candidate_embedder,
@@ -196,6 +208,7 @@ async def _promote_job(
                 corpus_path=str(corpus_path),
                 examples=eval_examples,
                 job_id=job_id,
+                checkpoint_uri=checkpoint_uri,
                 adapter=adapter,
                 index_fn=index_fn,
                 retrieve_fn=retrieve_fn,
@@ -299,6 +312,10 @@ async def _run_finetune_job(
             output_dir,
         )
 
+        # Upload before the canary: a promoted candidate must be loadable by every research
+        # worker, so without an artifact store (S3 unset) promote_candidate refuses the swap.
+        artifact_uri = await _upload_artifact(output_dir, job_id)
+
         # Phase 3: promote with the same hybrid canary as `helix finetune`.
         # The promotion outcome is returned; Postgres finetune_jobs is updated by
         # the orchestrator's CompleteTask hook, not from here.
@@ -311,6 +328,8 @@ async def _run_finetune_job(
                 corpus_path=corpus_path,
                 corpus_alias=corpus_alias,
                 bm25_path=data.bm25,
+                models_dir=data.models,
+                checkpoint_uri=artifact_uri,
                 redis=redis,
                 span_logger=span_logger,
             )
@@ -331,8 +350,6 @@ async def _run_finetune_job(
         after,
     )
 
-    # Upload the trained checkpoint to MinIO (no-op when S3 is unconfigured).
-    artifact_uri = await _upload_artifact(output_dir, job_id)
     if artifact_uri is not None:
         await asyncio.to_thread(shutil.rmtree, output_dir, ignore_errors=True)
 
@@ -347,6 +364,8 @@ async def _run_finetune_job(
     }
     if artifact_uri is not None:
         result["artifact_uri"] = artifact_uri
+    if "reason" in promote_result.metrics:
+        result["reason"] = promote_result.metrics["reason"]
     return result
 
 
@@ -451,6 +470,7 @@ async def _run(
         top_k=top_k,
         model=model,
         span_logger=span_logger,
+        models_dir=data.models,
         rate_limiter=rate_limiter,
         blob_store=blob_store,
     )

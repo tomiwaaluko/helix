@@ -7,6 +7,7 @@ mode so the collection written by ``index`` survives into the separate ``eval``
 invocation, exactly as a Qdrant server would across two processes.
 """
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,9 @@ from click.testing import CliRunner  # noqa: E402
 
 import helix.cli as cli_mod  # noqa: E402
 from helix.cli import cli  # noqa: E402
+from helix.rag.embedder_resolver import EmbedderResolver, ManifestError  # noqa: E402
 from helix.tools.embedder import Embedder  # noqa: E402
+from helix.tools.qdrant_adapter import Point, QdrantAdapter  # noqa: E402
 from helix.tools.reranker import Reranker  # noqa: E402
 
 _DIM = 8
@@ -264,7 +267,9 @@ def _patch_finetune_backends(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(cli_mod, "_train_backend", lambda: _stub_train_fn)
 
-    def _build_backends(*, adapter: Any, **_: Any) -> tuple[Any, Any]:
+    def _build_backends(*, adapter: Any, base_embedder: Any, **_: Any) -> tuple[Any, Any]:
+        captured["base_embedder"] = base_embedder
+
         async def _index(corpus_path: str, collection: str) -> None:
             captured["indexed"].append((corpus_path, collection))
             # Create the (empty) collection so the real alias swap on promotion resolves.
@@ -348,6 +353,73 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         assert "failures mined: 1" in result.output
         # The candidate collection was indexed during promotion.
         assert captured["indexed"], "promotion index_fn was not called"
+        # The canary's "before" arm is what serving gets, not a fresh base embedder.
+        assert isinstance(captured["base_embedder"], EmbedderResolver)
+        assert not captured["base_embedder"]._keep_serving  # strict: never a superseded pair
+
+
+def _alias_local_candidate(checkpoint: Path) -> None:
+    """Point corpus.active at a CLI-promoted candidate whose manifest names ``checkpoint``."""
+
+    async def _alias() -> None:
+        from qdrant_client import AsyncQdrantClient
+
+        async with QdrantAdapter(client=AsyncQdrantClient(path=_QDRANT_PATH)) as adapter:
+            name = "corpus.candidate.local"
+            await adapter.create_collection(name, vector_size=_DIM)
+            payload = {"doc_id": "d1", "chunk_id": "d1#0", "text": _DOCS[1]["text"], "source": "s"}
+            payload["checkpoint_uri"] = str(checkpoint)
+            await adapter.upsert_to(name, [Point(id=1, vector=[1.0] * _DIM, payload=payload)])
+            await adapter.set_alias("corpus.active", name)
+
+    asyncio.run(_alias())
+
+
+def test_cli_loads_a_promoted_checkpoint_from_its_models_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """finetune --models-dir X writes checkpoints under X; run and finetune resolve them there."""
+    runner = CliRunner()
+    with runner.isolated_filesystem():
+        Path("corpus.jsonl").write_text("\n".join(json.dumps(d) for d in _DOCS), encoding="utf-8")
+        Path("train.jsonl").write_text(
+            "\n".join(json.dumps(e) for e in _TRAIN_DATASET), encoding="utf-8"
+        )
+        Path("eval.jsonl").write_text("\n".join(json.dumps(e) for e in _DATASET), encoding="utf-8")
+        _patch_factories(monkeypatch)
+        captured = _patch_finetune_backends(monkeypatch)
+        monkeypatch.setattr(
+            cli_mod,
+            "_build_candidate_embedder",
+            lambda ckpt, span_logger: Embedder(ckpt, span_logger=span_logger, encode_fn=_encode),
+        )
+        monkeypatch.delenv("HELIX_MODELS_DIR", raising=False)
+        index = ["index", "--corpus", "corpus.jsonl", "--qdrant-path", _QDRANT_PATH]
+        index += ["--vector-size", str(_DIM), "--bm25", "bm25.pkl", "--spans", "spans.jsonl"]
+        assert runner.invoke(cli, index).exit_code == 0
+
+        checkpoint = Path("custom_models", "job-local").resolve()
+        checkpoint.mkdir(parents=True)
+        _alias_local_candidate(checkpoint)
+        common = ["--qdrant-path", _QDRANT_PATH, "--bm25", "bm25.pkl", "--no-cache"]
+        common += ["--spans", "spans.jsonl"]
+        run = ["run", "--input", json.dumps({"question": "Tell me about apples"}), *common]
+
+        # Only the chosen root is trusted: the default data/models refuses this checkpoint.
+        assert isinstance(runner.invoke(cli, run).exception, ManifestError)
+        served = runner.invoke(cli, [*run, "--models-dir", "custom_models"])
+        assert served.exit_code == 0, served.output
+
+        finetune = ["finetune", "--train", "train.jsonl", "--eval", "eval.jsonl"]
+        finetune += ["--corpus", "corpus.jsonl", "--concurrency", "1", "--top-k", "2"]
+        finetune += ["--db", "helix.db", "--models-dir", "custom_models", *common]
+        result = runner.invoke(cli, finetune)
+        assert result.exit_code == 0, result.output
+        # Mining retrieved through the promoted checkpoint (a refusal would be a skipped
+        # example and no failures), and the canary arm resolves against the same root.
+        assert "failures mined: 1" in result.output
+        assert "skipped" not in result.output
+        assert captured["base_embedder"]._models_dir == checkpoint.parent
 
 
 def test_cli_finetune_archives_when_no_failures(monkeypatch: pytest.MonkeyPatch) -> None:

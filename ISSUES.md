@@ -25,6 +25,60 @@
 
 ## Fine-tune loop
 
+### A promotion swapped the alias to vectors that serving queried with the base model
+
+- **Date / session:** 2026-12-15, Devin (S2.4)
+- **Symptom:** after a `promoted` outcome, live `deep_research`, `helix eval` and `helix run`
+  searched `corpus.candidate.<job_id>` (fine-tuned vectors) with base-model query vectors. Dense
+  recall dropped silently while the dashboard showed a promotion. The next job's canary had the
+  same defect in its "before" arm, so it compared against a broken baseline.
+- **Root cause:** nothing linked a collection to the model that built it. Every query path built
+  `Embedder()` (the base model) and searched the alias, whatever the alias pointed at. The worker
+  also uploaded the checkpoint only after the swap, so a promoted model could exist only on the
+  finetune worker's disk.
+- **Fix:** every candidate point carries `checkpoint_uri` (the collection manifest), written at
+  index time, before any swap. `helix.rag.embedder_resolver.EmbedderResolver` resolves the alias
+  to its concrete collection (60 s TTL), reads the manifest, downloads and extracts an `s3://`
+  checkpoint once into `HELIX_MODELS_DIR/serving/<job_id>`, and returns the (embedder,
+  collection) pair. `HybridRetriever` searches that concrete collection, not the alias. The
+  worker, the CLI (`eval`, `run`, `finetune` mining) and both canary "before" arms use it. The
+  worker uploads the checkpoint before the canary. With no artifact store (S3 unset in the
+  worker) a lifting candidate is archived with `metrics.reason = "no_artifact_store"` instead of
+  swapped in. The CLI records its absolute local checkpoint dir instead. The resolver accepts
+  only `s3://<bucket>/artifacts/<uuid>.tar.gz` or an existing directory under
+  the models dir (`HELIX_MODELS_DIR` on workers; on the CLI, `--models-dir` on `finetune`, `eval`
+  and `run`, which defaults to `HELIX_MODELS_DIR`, so pass the same root to all three), extracts with
+  the `data` tar filter, and reads the `S3_*` settings only when it meets an `s3://` manifest.
+- **Traps found in review (PR 16):** caching the concrete collection opened two outages the
+  alias never had. (1) `prune_candidates` deletes the displaced collection right after a swap,
+  while other workers still search it from cache for up to the TTL, so every retrieval failed
+  with "collection not found". A failed dense search now re-reads the alias once and retries if
+  it moved. (2) A failed load of the new target (S3 down, bad manifest) raised on every query,
+  re-downloading under the lock each time. The research worker's serving resolver now keeps
+  the current pair, retries the load after 5 s, and raises only when there is no current pair.
+  That fallback is serving-only (`keep_serving=True`). A canary that fell back would measure
+  "before" on a superseded model and could swap a worse candidate over the real incumbent, so
+  canaries and the CLI raise instead (`test_a_canary_never_measures_a_superseded_pair`).
+- **Rollout on existing installs:** a candidate promoted before this fix has no manifest, and the
+  resolver refuses it loudly (`ManifestError`: no query embedder matches its vectors). There is
+  no manifest backfill. Point the alias back at the base collection, then rerun the fine-tune
+  job if you want the candidate back:
+  `curl -X POST http://localhost:6333/collections/aliases -H 'Content-Type: application/json'
+  -d '{"actions":[{"create_alias":{"collection_name":"corpus.base","alias_name":"corpus.active"}}]}'`
+  (for BRIGHT: `corpus.bright` → `corpus.bright.active`). A base collection needs no manifest:
+  without one, a non-candidate collection is served with the base model.
+- **Guard:** `tests/test_embedder_resolver.py`. One test promotes through the real indexer and
+  hybrid canary, then serves `deep_research` from the alias. It asserts the cached pair holds
+  within the TTL, the candidate embedder serves with the canary's recall after the TTL, and
+  rolling back restores the base embedder. Other tests cover a candidate without a manifest, a
+  one-time S3 download, refused checkpoint URIs, a search after its cached collection is pruned,
+  a failed load that keeps the current pair, concurrent first resolves, a hostile archive, lazy
+  S3 settings, and `isinstance` wiring checks for the worker and CLI serving paths and both
+  canary arms. `test_promotion.py` covers the
+  `no_artifact_store` refusal and the manifest stamp.
+- **Watch for:** a new query path that builds `Embedder()` or `HybridRetriever(Embedder(...))`
+  directly over an alias, or a promotion path that swaps before its checkpoint is uploaded.
+
 ### A failed or partial run could decide a miss, and the miner limit counted runs
 
 - **Date / session:** 2026-12-15, Devin (S2.3 review)

@@ -388,6 +388,8 @@ Two collection roles, with an alias indirection for atomic swap on promotion.
 
 **`corpus.candidate.<job_id>`** — vectors from a candidate (fine-tuned) embedding model. Created during a fine-tune job; promoted to `corpus.base` via alias swap if the held-out lift is significant.
 
+- Extra payload on every point: `alias` and `indexed_at` (scope and age for pruning), and the collection manifest `checkpoint_uri`: where serving loads the query embedder that matches these vectors (`s3://helix-blobs/artifacts/<job_id>.tar.gz`, or a checkpoint directory under the models dir (`HELIX_MODELS_DIR`, or the CLI's `--models-dir`) for a local CLI promotion). A candidate without a loadable checkpoint is never swapped in.
+
 ### Alias
 
 ```
@@ -395,7 +397,7 @@ corpus.active → corpus.base       (initial state)
 corpus.active → corpus.candidate.<job_id>   (after promotion)
 ```
 
-The retriever always reads from `corpus.active`. Promotion is a single Qdrant API call.
+Promotion is a single Qdrant API call. The retriever resolves `corpus.active` to its concrete collection (cached for 60 s), picks the query embedder from that collection's manifest (base model when a non-candidate collection has none; a candidate without one is an error), and searches the concrete collection, so the query vector always matches the vector space it searches.
 
 ### Filter shape
 

@@ -12,6 +12,12 @@ After the trainer produces a checkpoint, this module runs the promotion loop:
 4. **Decision** — bootstraps 95% CIs for both.  If ``after.mean > before.mean``
    the alias ``corpus.active`` is atomically swapped to the candidate collection
    (promoted); otherwise the collection is left in place and the job is archived.
+   A candidate with no ``checkpoint_uri`` serving can load is never swapped in
+   (archived, ``metrics["reason"] = "no_artifact_store"``).
+
+Every candidate point carries ``checkpoint_uri`` (the collection manifest), written
+at index time, before any swap; serving resolves the query embedder from it
+(``helix.rag.embedder_resolver``).
 
 Both heavy operations (indexing and retrieval) are injectable so tests run
 without a model, a Qdrant instance, or gradient descent.  The default backends
@@ -45,7 +51,7 @@ RetrieveFn = Callable[[str, str, int], Awaitable[list[str]]]
 
 _POINT_NAMESPACE = uuid.UUID("a4f0c8d2-6b1e-4e3a-9c7d-0e1f2a3b4c5d")
 ACTIVE_ALIAS = "corpus.active"
-_CANDIDATE_PREFIX = "corpus.candidate."
+CANDIDATE_PREFIX = "corpus.candidate."
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +89,7 @@ class PromoteResult:
 
 def candidate_collection(job_id: str) -> str:
     """Canonical name for the candidate Qdrant collection."""
-    return f"{_CANDIDATE_PREFIX}{job_id}"
+    return f"{CANDIDATE_PREFIX}{job_id}"
 
 
 async def prune_candidates(adapter: QdrantAdapter, *, alias: str, keep: int = 3) -> list[str]:
@@ -98,7 +104,7 @@ async def prune_candidates(adapter: QdrantAdapter, *, alias: str, keep: int = 3)
     targets = await adapter.alias_targets()
     stamped: list[tuple[float, str]] = []
     for name in await adapter.collection_names():
-        if not name.startswith(_CANDIDATE_PREFIX) or name in targets:
+        if not name.startswith(CANDIDATE_PREFIX) or name in targets:
             continue
         payload = await adapter.first_payload(name)
         if (
@@ -152,8 +158,10 @@ def _make_default_index_fn(
     adapter: QdrantAdapter,
     config: PromoteConfig,
     alias: str,
+    checkpoint_uri: str | None,
 ) -> IndexFn:
     """Real backend: embed corpus with candidate model and upsert into collection."""
+    manifest = {} if checkpoint_uri is None else {"checkpoint_uri": checkpoint_uri}
 
     async def _index(corpus_path: str, collection: str) -> None:
         from helix.rag.chunker import chunk_document
@@ -189,6 +197,7 @@ def _make_default_index_fn(
                     # alias + indexed_at scope and order candidates for prune_candidates
                     "alias": alias,
                     "indexed_at": indexed_at,
+                    **manifest,
                 },
             )
             for c, v in zip(chunks, vectors, strict=True)
@@ -227,6 +236,7 @@ async def promote_candidate(
     examples: list[Example],
     job_id: str,
     *,
+    checkpoint_uri: str | None,
     adapter: QdrantAdapter,
     store: SqliteStore | None = None,
     config: PromoteConfig | None = None,
@@ -239,9 +249,13 @@ async def promote_candidate(
     Raises ``ValueError`` when ``examples`` is empty — there is nothing to measure.
 
     The ``active_alias`` (default ``corpus.active``) is swapped to the candidate collection
-    only when ``after.mean > before.mean``.  When a ``store`` is given (the CLI), its job
-    record is updated to ``promoted`` or ``archived`` with full CI metrics regardless of
-    outcome; the worker passes none and reports the result through ``CompleteTask``.
+    only when ``after.mean > before.mean`` and ``checkpoint_uri`` is set: it is where serving
+    loads the candidate's query embedder (an ``s3://`` artifact, or a local checkpoint dir
+    in CLI mode). ``None`` (no artifact store) archives with ``reason="no_artifact_store"``,
+    since no worker could embed queries for the candidate's vectors.  When a ``store`` is
+    given (the CLI), its job record is updated to ``promoted`` or ``archived`` with full CI
+    metrics regardless of outcome; the worker passes none and reports the result through
+    ``CompleteTask``.
     """
     if not examples:
         raise ValueError("promote_candidate requires at least one example")
@@ -251,7 +265,7 @@ async def promote_candidate(
     corpus = str(corpus_path)
     coll = candidate_collection(job_id)
 
-    _index = index_fn or _make_default_index_fn(ckpt, adapter, cfg, active_alias)
+    _index = index_fn or _make_default_index_fn(ckpt, adapter, cfg, active_alias, checkpoint_uri)
     _retrieve = retrieve_fn or _make_default_retrieve_fn(ckpt, adapter, coll)
 
     if store is not None:
@@ -278,7 +292,8 @@ async def promote_candidate(
     after_ci = _bootstrap_ci(after_scores, samples=cfg.bootstrap_samples, seed=cfg.seed)
     delta = after_ci["mean"] - before_ci["mean"]
 
-    promoted = after_ci["mean"] > before_ci["mean"]
+    lifted = after_ci["mean"] > before_ci["mean"]
+    promoted = lifted and checkpoint_uri is not None
     status = "promoted" if promoted else "archived"
 
     if promoted:
@@ -289,12 +304,15 @@ async def promote_candidate(
         "after": after_ci,
         "delta_mean": round(delta, 6),
     }
+    if lifted and not promoted:
+        metrics["reason"] = "no_artifact_store"
+        logger.warning("job %s lifted recall but has no loadable checkpoint: archived", job_id)
     if store is not None:
         await store.update_embedding_job(
             job_id,
             status=status,
             metrics=metrics,
-            artifact_uri=ckpt if promoted else None,
+            artifact_uri=checkpoint_uri if promoted else None,
         )
 
     return PromoteResult(job_id=job_id, status=status, collection=coll, metrics=metrics)
