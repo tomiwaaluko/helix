@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **CSRF guard on the dashboard BFF (S4.6b).** New `web/middleware.ts` covers every
+  mutating `/api/*` method: a present `Origin` must equal the request's own origin and
+  `Sec-Fetch-Site: cross-site` is rejected (403 JSON); a present `Content-Type` must be
+  `application/json` (415 JSON), which a cross-site form or simple request can never
+  send. Requests with no `Origin` pass, preserving non-browser clients; safe methods are
+  unguarded. Web only; no backend, proto or schema change.
+
 - **Fix: the dashboard only links http(s) URLs (S4.6a).** A new `safeHref` helper
   (`web/lib/utils.ts`) passes a value through only when it parses as an absolute `http:` or
   `https:` URL. The embedding-jobs `artifact_uri` cell links only through it, so a
