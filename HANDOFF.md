@@ -5,6 +5,43 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.2 review fixes)
+
+**Timestamp:** 2026-12-15 20:40 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+46460f9 Bound the exit span flush, flush on SIGTERM, and guard the OTel wiring
+```
+```
+On branch fm/helix-otel-linkage
+Your branch is ahead of 'origin/fm/helix-otel-linkage' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 2-5 and nits 6-7 on https://github.com/tomiwaaluko/helix/pull/11.
+Done. Finding 1 (collector writers) is https://github.com/tomiwaaluko/helix/pull/12; untouched here.
+
+**What shipped:**
+- Exit flush is bounded at 3 s (`_shutdown_bounded`, daemon thread); the SDK exit hook is off.
+  SIGTERM → `default_int_handler`, so a pod stop drains the engine and flushes. Measured with an
+  unreachable collector: SIGTERM and SIGINT exit in 3.0 s (SIGINT took 7.3 s before here; the
+  reviewer saw 30 s).
+- Tests: worker start calls `configure_otel` with the env value and sets the SIGTERM handler;
+  a failing task marks its span ERROR and restores the span and `current_task_meta`; the bounded
+  flush returns when shutdown hangs; `CompleteTask` gets the workflow span id. Each fails under
+  its mutation (call removed, detach removed, signal line removed).
+- `task_attempts.span_id` = workflow span id; non-hex trace_id logs a warning (each time, not
+  once); `make test-integration` sets `CLICKHOUSE_HTTP_URL` with `helix:helix`.
+
+**What's next:** unchanged (collector writers in PR 12, then S2.3).
+
+**Open questions / gotchas:** SIGTERM exits through click's `Aborted!` path (exit 1).
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.2: OTel configuration and ID linkage)
 
 **Timestamp:** 2026-12-15 20:05 EST
@@ -43,7 +80,8 @@ nothing to commit, working tree clean
 - The default nomic embedder breaks on transformers 5 (ISSUES.md); the live run swapped in
   `BAAI/bge-small-en-v1.5` through a scratch wrapper, not a repo change.
 - The finetune job's canary retrievals now also export spans tagged with the finetune run's
-  `run_id`; S2.3's miner query should not count them as production traffic.
+  `run_id`. The miner already ignores them: it reads only retrievals under a trace with a
+  `deep_research` span (corrected after review).
 
 ---
 
