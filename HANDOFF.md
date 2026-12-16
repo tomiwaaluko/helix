@@ -5,6 +5,48 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.2: review fixes on PR 18)
+
+**Timestamp:** 2026-12-16 01:16 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+6c0bc93 Fail fast on regression budgets the gate can never apply
+```
+```
+On branch fm/helix-regression-budget
+Your branch is ahead of 'origin/fm/helix-regression-budget' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 1 to 4 on https://github.com/tomiwaaluko/helix/pull/18. Done.
+
+**What shipped:**
+- **(1)** Any `HELIX_GATE_MAX_HIT_TO_MISS_*` name other than `_LEXICAL_ONLY` or
+  `_SEMANTIC_MISMATCH` raises at startup and names the variable, so a typo can no longer leave
+  the gate without a budget.
+- **(2)** Budgets exist only for `BUDGET_SIGNATURES = (lexical_only, semantic_mismatch)`. A
+  Hit->Miss question has no gold doc retrieved, so `classify()` (unchanged) cannot label it
+  `multi_hop_miss` or `ambiguous`. `GateConfig` rejects the other two with that reason. README,
+  CHANGELOG, `docs/PROJECT.md`, `docs/data-model.md` and ISSUES now say so. `after_retrieved`
+  is still passed to `classify()`, with a comment explaining that it cannot change the label.
+- **(3)** `load_corpus(path, ids)` keeps only the flipped questions' gold passages.
+- **(4)** New tests: the per-signature cap boundary, a negative per-signature cap, and the
+  default run's recorded `hit_to_miss`.
+
+**Evidence:** worker suite 308 passed; ruff, `mypy --strict`, the holdout check and
+`go test ./internal/grpc/` are clean. Each of these mutations fails at least one test: `<=`
+changed to `<`, the negative cap check removed, no labels without a budget, the env typo
+check removed, and all four signatures allowed.
+
+**What's next:** S3.3 (canary reuse accounting).
+
+**Open questions / gotchas:** none new.
+
+---
+
 ## 2026-12-16 — Devin → next session (S3.2: regression budget)
 
 **Timestamp:** 2026-12-16 01:04 EST
