@@ -5,6 +5,29 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (PR 12: merge master)
+
+**Timestamp:** 2026-12-15 21:30 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+4980e17 Merge remote-tracking branch 'origin/master' into fm/helix-collector-writers
+```
+```
+On branch fm/helix-collector-writers
+Your branch is ahead of 'origin/fm/helix-collector-writers' by 2 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+Merged master (S2.2) into https://github.com/tomiwaaluko/helix/pull/12. Only notes files
+conflicted (`CHANGELOG.md`, `HANDOFF.md`, `ISSUES.md`); both sides kept. The S2.2 "Collector drops
+every retrieval and LLM-call row (found, not fixed)" ISSUES entry was a duplicate of this PR's
+entry and is replaced by it. Next and open questions: unchanged from the entries below.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.2 review fixes)
 
 **Timestamp:** 2026-12-15 20:40 EST
@@ -39,6 +62,77 @@ Done. Finding 1 (collector writers) is https://github.com/tomiwaaluko/helix/pull
 **What's next:** unchanged (collector writers in PR 12, then S2.3).
 
 **Open questions / gotchas:** SIGTERM exits through click's `Aborted!` path (exit 1).
+
+---
+
+## 2026-12-15 — Devin → next session (collector writers: review fixes)
+
+**Timestamp:** 2026-12-15 20:36 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+dd2557d Round cost_usd to the column scale; let retrievals defaults apply
+```
+```
+On branch fm/helix-collector-writers
+Your branch is ahead of 'origin/fm/helix-collector-writers' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Review findings 1, 3 and 4 on https://github.com/tomiwaaluko/helix/pull/12. Done.
+
+**What shipped:**
+- The collector rounds `cost_usd` to 6 decimals (clickhouse-go truncated: `2.9999999e-06` →
+  `0.000002`, `4e-07` → `0`); table-driven unit test plus a 6-decimal integration round trip.
+- The retrievals insert names its columns, so `gold_passage_id`/`recall_at_k` take their DEFAULTs.
+
+**What's next:** unchanged.
+
+**Open questions / gotchas:**
+- `/retrievals` still shows a red `0` recall on every row: the column DEFAULT is itself 0 and
+  nothing computes recall. Showing "not computed" needs a schema change (Nullable or a sentinel)
+  or an API/web change (nullable `recall_at_k`, or hide it when `gold_passage_id` is empty).
+  Not done; needs a decision.
+- Review finding 2 (the ClickHouse miner ignores ClickHouse's named-tuple `results` objects, so
+  every mined case has empty `retrieved_top_k`) is handled as a separate change; miner untouched.
+- Server-side async-insert rejections are still invisible to the tests (`wait_for_async_insert=0`).
+
+---
+
+## 2026-12-15 — Devin → next session (collector ClickHouse writers)
+
+**Timestamp:** 2026-12-15 20:18 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+b038c25 Fix collector writers dropping every retrieval and LLM-call row
+```
+```
+On branch fm/helix-collector-writers
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix the two collector writer failures found in the S2.2 live run
+(https://github.com/tomiwaaluko/helix/pull/11 body). Done; PR against master.
+
+**What shipped:**
+- `RetrievalRow` has `gold_passage_id`/`recall_at_k`; `LlmCallRow.CostUSD` is `decimal.Decimal`;
+  `ListLlmCalls` selects `toFloat64(cost_usd)` (the read path failed too). No schema change.
+- ClickHouse integration tests fail on any writer error log and poll for async inserts
+  (`TestBatchWriter_RoundTrip` was flaky for that reason); new `clickhouse` CI job runs them.
+- Checked: spans and eval writers/readers already matched the schema (round trips pass).
+
+**What's next:** unchanged (S2.2 / PR 11 can now show `/retrievals` and `/llm-calls` rows).
+
+**Open questions / gotchas:**
+- Reproduced on a throwaway `clickhouse-server:24.3` container with its own user (compose's
+  default user still refuses host clients until PR 11 lands): integration tests plus the real
+  collector binary fed by an OTel SDK client. Not run: orchestrator REST/dashboard against it
+  (needs Postgres), and the Python miner's read of `retrievals`.
+- `make` and Go were not on PATH here; Go 1.25.0 and golangci-lint v2.15.0 were fetched to a
+  temp dir and the Go steps of `make test`/`make lint` run by hand.
 
 ---
 

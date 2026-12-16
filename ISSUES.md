@@ -262,18 +262,34 @@
 - **Watch for:** the symptom above; `curl localhost:8222/jsz?consumers=true` shows which
   subjects have consumers.
 
-### Collector drops every retrieval and LLM-call row
+### Collector dropped every retrieval and LLM-call row; the integration tests hid it
 
-- **Date / session:** 2026-12-15, Devin (found, not fixed)
-- **Symptom:** `spans` fills, but `retrievals` and `llm_calls` stay empty. Collector log:
-  `retrieval flush error ... missing destination name "gold_passage_id" in *clickhouse.RetrievalRow`
-  and `llm call flush error ... converting float64 to Decimal(10, 6) is unsupported`.
-- **Root cause:** `internal/clickhouse` writers do not match the table schema (the
-  `retrievals` table has a column the row struct lacks; `cost_usd` is appended as `float64` to a
-  `Decimal(10, 6)` column). Never seen before because no worker exported spans.
-- **Fix:** none yet (collector slice). Until then the retrievals and LLM-calls views and the
-  ClickHouse miner get no rows, even though the spans carry the right run and task IDs.
-- **Watch for:** the two log lines above after any run.
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** spans reached ClickHouse but `retrievals` and `llm_calls` stayed empty, so
+  `/retrievals`, `/llm-calls` and the ClickHouse miner had no input. The collector logged
+  `missing destination name "gold_passage_id" in *clickhouse.RetrievalRow` and
+  `converting float64 to Decimal(10, 6) is unsupported`.
+- **Root cause:** `INSERT INTO <table>` with no column list makes clickhouse-go expect every
+  non-materialized column, and `RetrievalRow` had no `gold_passage_id`/`recall_at_k` fields.
+  clickhouse-go appends and scans `Decimal` only as `decimal.Decimal` (or string), not
+  `float64`, so `cost_usd` failed on write and, once written, on read
+  (`converting Decimal to *float64 is unsupported`). The ClickHouse integration tests already
+  failed against a real server, but nothing ran them, and they discarded writer logs, so a
+  rejected row looked like "0 rows" (and async inserts made even the spans test flaky).
+- **Fix:** the retrievals insert names its columns, so `gold_passage_id`/`recall_at_k` take their
+  table DEFAULTs; `LlmCallRow.CostUSD` is a `decimal.Decimal` parsed from the span's `cost_usd`
+  string and rounded to 6 decimals (clickhouse-go truncates extra digits, so `2.9999999e-06`
+  stored as `0.000002`); `ListLlmCalls` selects `toFloat64(cost_usd)`. No schema change.
+- **Guard:** the `clickhouse` CI job runs `go test -tags integration ./internal/clickhouse/...`
+  against ClickHouse 24.3. The round-trip tests fail on any writer error log and poll for
+  async-inserted rows; `TestLlmCallWriter_RoundTrip` checks a 6-decimal `cost_usd` survives the
+  round trip; `TestExport_LlmCallSpan_RoundsCostToSixDecimals` covers the rounding. The tests
+  catch client-side append/send errors only: with `wait_for_async_insert=0` a row the server
+  rejects later is never logged.
+- **Watch for:** a Go type that does not match the column type in a writer row struct, or a new
+  column without a DEFAULT that the writer does not send: the error shows only in the collector
+  log, never to the span sender. Open: `recall_at_k` is never computed (DEFAULT 0), so
+  `/retrievals` colors every row red; fixing that needs a schema or API/web change.
 
 ### Compose ClickHouse rejected every host client
 

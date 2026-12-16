@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Fix: the collector writes retrieval and LLM-call rows again.** Every row was rejected before
+  it reached ClickHouse (`retrievals` lacked `gold_passage_id`/`recall_at_k` in the Go row;
+  `cost_usd` was a `float64` for a `Decimal(10, 6)` column), so `/retrievals`, `/llm-calls` and
+  the miner saw nothing. `GET /llm-calls` also could not scan `cost_usd`; it now reads it as a
+  float. The collector rounds `cost_usd` to the column's 6 decimals (the driver would truncate),
+  and the retrievals insert names its columns so `gold_passage_id`/`recall_at_k` take their table
+  DEFAULTs. No schema change. `recall_at_k` is never computed yet, so `/retrievals` shows it as a
+  red `0` on every row; telling "not computed" apart needs a schema or API/web change. A new `clickhouse` CI job runs the ClickHouse integration tests, which
+  now fail on any writer error. `github.com/shopspring/decimal` (already in the module graph via
+  clickhouse-go) is now a direct dependency.
+
 - **Fix: worker spans reach the collector as one trace per run.** The worker configures OTel
   from `OTEL_EXPORTER_OTLP_ENDPOINT` (it never did), and `make worker` points it at
   `make collector` (`localhost:4317`; set it empty to disable). Each task runs inside a

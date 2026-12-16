@@ -64,6 +64,29 @@ jobs:
         env:
           HELIX_TEST_DATABASE_URL: postgres://helix:helix@localhost:5432/helix?sslmode=disable
 
+  clickhouse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.3
+        env:
+          CLICKHOUSE_USER: helix
+          CLICKHOUSE_PASSWORD: helix
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "wget -qO- http://localhost:8123/ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: ClickHouse writer/reader round trips
+        run: go test -tags integration ./internal/clickhouse/... -count=1 -v
+        env:
+          CLICKHOUSE_URL: clickhouse://helix:helix@localhost:9000/default
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30

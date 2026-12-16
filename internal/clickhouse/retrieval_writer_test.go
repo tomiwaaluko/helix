@@ -72,8 +72,8 @@ func TestRetrievalWriter_Write_SendsRows(t *testing.T) {
 	if conn.calls != 1 {
 		t.Errorf("PrepareBatch calls = %d, want 1", conn.calls)
 	}
-	if conn.query != "INSERT INTO retrievals" {
-		t.Errorf("query = %q, want %q", conn.query, "INSERT INTO retrievals")
+	if conn.query != insertRetrievals {
+		t.Errorf("query = %q, want %q", conn.query, insertRetrievals)
 	}
 	if batch.appended != len(rows) {
 		t.Errorf("appended = %d, want %d", batch.appended, len(rows))
