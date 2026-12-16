@@ -25,6 +25,24 @@
 
 ## Fine-tune loop
 
+### ClickHouse URL credentials leaked into errors; the miner integration test could never pass
+
+- **Date / session:** 2026-12-15, Devin (S2.3)
+- **Symptom:** (1) with `CLICKHOUSE_HTTP_URL=http://user:pass@host:8123`, any failed miner query
+  raised `HTTPStatusError ... for url 'http://user:pass@host:8123'`, and that text becomes the
+  task's error in Postgres and the dashboard. (2) `tests/integration/test_clickhouse.py` seeded a
+  workflow span without a `question` attribute and wrote retrievals only to `spans`, while the
+  miner reads `attributes['question']` and the `retrievals` table, so it found nothing.
+- **Root cause:** (1) httpx turns URL userinfo into basic auth, but it also keeps the userinfo in
+  the request URL that its error messages print. (2) The test predates the collector's
+  `retrievals` fan-out and the `question` attribute (S2.2), and no CI job runs it.
+- **Fix:** `_ch_query` strips the userinfo and passes it as `httpx.BasicAuth`. The test now
+  seeds the rows the collector writes, with object-shaped `results`: on input, ClickHouse 24.3
+  expects named tuples as objects.
+- **Guard:** `test_mine_from_clickhouse_queries_are_bounded_and_auth_leaves_the_url`. The
+  integration test passes against a local ClickHouse 24.3 but is still not in CI.
+- **Watch for:** a password in a task error, or a miner integration test that seeds `spans` only.
+
 ### ClickHouse miner dropped every retrieval result (named tuples are JSON objects)
 
 - **Date / session:** 2026-12-15, Devin
@@ -204,6 +222,9 @@
   (`trust_remote_code=True`) still calls a method transformers 5 removed.
 - **Fix:** none in the repo yet (needs pinning, which audit M11 covers). A fresh `worker/.venv`
   cannot embed with the default model.
+- **Also blocks training (2026-12-15, Devin, S2.3):** a finetune job that mines real triplets
+  fails the same way inside `train_embedding` (`sentence-transformers` 6.3.0,
+  `transformers` 5.27.1), so on a fresh install no job gets past `training`.
 - **Watch for:** the error above on a fresh install.
 
 ### Floating `>=` pins broke mypy and a promotion test on a fresh install

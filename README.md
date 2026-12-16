@@ -57,7 +57,7 @@ Query ──▶ Retriever (dense+sparse+RRF) ──▶ Reranker ──▶ Agent
                                     Qdrant alias swap   archive
 ```
 
-1. **Mine:** The failure miner queries ClickHouse for recent retrieval spans, joins against eval outcomes, and extracts (query, gold passage, hard negative) triplets from cases where the gold passage was not in the top-10.
+1. **Mine:** The failure miner reads the last 14 days of `deep_research` runs from ClickHouse, joins each run's question to its retrievals on `trace_id`, and matches the questions to the job's labelled train split. Each train question whose gold passage was not retrieved becomes a (query, gold passage, hard negatives) triplet. Until label-free mining lands, only labelled train questions that ran through the runtime (e.g. submitted via `POST /api/v1/runs`) can be mined, not arbitrary production traffic.
 2. **Train:** Fine-tune [Nomic Embed v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5) with InfoNCE loss using sentence-transformers. Checkpoint saved to MinIO.
 3. **Promote:** Index the corpus into a new Qdrant collection with the candidate model, run a canary eval against the held-out hard set, and atomically swap the `corpus.active` alias if recall@10 improves with statistical significance.
 

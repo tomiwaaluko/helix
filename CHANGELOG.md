@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **Fix: production finetune jobs mine real traces into training (S2.3).** Seeded with
+  `deep_research` runs of train questions whose gold was missed, a job now gets past
+  `no_failures` and reaches `training`. Both miner queries read only the last 14 days
+  (`mine_window_days` in the task input) and the newest 10k runs. Retrievals are fetched only
+  for those runs' traces, capped per trace, so a finetune job's own canary retrievals are never
+  mined. Queries run with `max_execution_time`. ClickHouse credentials in `CLICKHOUSE_HTTP_URL`
+  are sent as basic auth and no longer appear in error messages. With several runs of one
+  question, the newest run decides. Triplets use the train config's `negatives_per_query`. The
+  `training` checkpoint now fires only once there are triplets. New tests: an un-mocked miner →
+  triplets test, a worker test that patches only training and promotion, and ClickHouse
+  integration tests that seed the rows the collector writes. The finetune integration test
+  fails on `no_failures` once it has seeded traces.
+
 - **Fix: the ClickHouse miner reads saved retrieval results.** `mine_from_clickhouse` kept a
   `retrievals.results` entry only when it was a list, but ClickHouse (22.6+, including the 24.3
   we run) returns named tuples in JSONEachRow as objects (`{"passage_id", "score", "rank"}`). It

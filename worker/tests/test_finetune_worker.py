@@ -170,6 +170,52 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
 
 
 @pytest.mark.asyncio
+async def test_run_finetune_job_mines_real_traces_into_training(
+    tmp_path: Path, span_logger: SpanLogger
+) -> None:
+    """Real miner and triplet builder over faked ClickHouse rows; only training and promotion
+    are patched. A seeded production miss of a train question reaches train_embedding."""
+    data = _data(tmp_path)
+    corpus = [{"id": "doc-wash", "text": "Washington."}, {"id": "doc-lincoln", "text": "Lincoln."}]
+    data.corpus.write_text("\n".join(json.dumps(d) for d in corpus) + "\n")
+    question = _EXAMPLE["input"]["question"]  # type: ignore[index]
+
+    async def _fake_ch(url: str, sql: str) -> list[dict[str, Any]]:
+        assert "INTERVAL 3 DAY" in sql  # the job's mining window reaches both queries
+        if "FROM retrievals" not in sql:
+            return [{"trace_id": "t-prod", "question": question}]
+        miss = [{"passage_id": "doc-lincoln", "score": 0.9, "rank": 1}]
+        return [{"trace_id": "t-prod", "span_id": "s-prod", "query": question, "results": miss}]
+
+    with (
+        patch("helix.rag.miner.miner._ch_query", _fake_ch),
+        patch("helix.worker.__main__.train_embedding", return_value=_TRAIN_RESULT) as mock_train,
+        patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock) as mock_promote,
+        patch("helix.worker.__main__.QdrantAdapter"),
+        patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
+        patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
+        patch("helix.worker.__main__._warm_models"),
+        patch.dict("os.environ", {"QDRANT_URL": "http://localhost:6333"}),
+    ):
+        mock_promote.return_value = _PROMOTE_RESULT
+        result = await _run_finetune_job(
+            job_id="00000000-0000-4000-8000-000000000009",
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            mine_window_days=3,
+            data=data,
+            span_logger=span_logger,
+        )
+
+    triplets = mock_train.call_args.args[0]
+    assert len(triplets) == 1
+    assert "Washington." in triplets[0].positive and "Lincoln." in triplets[0].negatives[0]
+    assert result["failures"] == 1
+    assert result["outcome"] == "promoted"
+
+
+@pytest.mark.asyncio
 async def test_run_finetune_job_no_failures(tmp_path: Path, span_logger: SpanLogger) -> None:
     """Returns no_failures when mine_from_clickhouse returns empty list."""
     with patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine:
