@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Fix: the ClickHouse miner reads saved retrieval results.** `mine_from_clickhouse` kept a
+  `retrievals.results` entry only when it was a list, but ClickHouse (22.6+, including the 24.3
+  we run) returns named tuples in JSONEachRow as objects (`{"passage_id", "score", "rank"}`). It
+  dropped every result, so each mined example looked like a failure with no hard negatives, even
+  when the gold doc was retrieved. It now reads the object shape; the unit tests mock that shape.
+
 - **Security: presigning is scoped, and S3 credentials have no fallback.** The trace endpoint
   presigns a span attribute only when its key ends in `_uri` and the value is
   `s3://<S3_BUCKET_BLOBS>/` with a key under `YYYY/MM/DD/` or `artifacts/` (what the worker

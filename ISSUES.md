@@ -25,6 +25,25 @@
 
 ## Fine-tune loop
 
+### ClickHouse miner dropped every retrieval result (named tuples are JSON objects)
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** against a live ClickHouse 24.3, `mine_from_clickhouse` on a trace whose gold doc
+  was retrieved at rank 2 returned a `FailureCase` with `retrieved_top_k=[]`,
+  `hard_negatives=[]` and `sig=lexical_only`: a false failure with nothing to train on.
+- **Root cause:** `retrievals.results` is `Array(Tuple(passage_id String, score Float32, rank
+  UInt32))`. Since 22.6, `output_format_json_named_tuples_as_objects` defaults to 1, so
+  JSONEachRow writes each tuple as `{"passage_id": ..., "score": ..., "rank": ...}`. The miner
+  kept only list/tuple entries, and the unit test mocked the list shape, so it passed.
+- **Fix:** `worker/helix/rag/miner/miner.py` reads `passage_id`/`score` from object entries.
+- **Guard:** `worker/tests/test_miner_clickhouse.py` mocks the object shape;
+  `test_mine_from_clickhouse_parses_tuple_results` (hard negatives) and
+  `test_mine_from_clickhouse_no_failure_when_gold_retrieved` (no eval results, gold at rank 2,
+  as the finetune worker calls it) both fail without the fix.
+- **Watch for:** a mock of a ClickHouse HTTP response must use what the server actually returns
+  (`curl '<CLICKHOUSE_HTTP_URL>/?query=SELECT+results+FROM+retrievals+LIMIT+1+FORMAT+JSONEachRow'`).
+  The same applies to any other named `Tuple` read over JSONEachRow.
+
 ### Production finetune job could never mine a failure; its splits were arbitrary paths
 
 - **Date / session:** 2026-12-15, Devin

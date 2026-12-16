@@ -303,12 +303,13 @@ async def mine_from_clickhouse(
     )
     retrieval_by_trace: dict[str, list[dict[str, Any]]] = {}
     for row in ret_rows:
-        # ClickHouse Array(Tuple(passage_id, score, rank)) → JSONEachRow: [[id, score, rank], ...]
+        # Named Array(Tuple(passage_id, score, rank)) → JSONEachRow objects (ClickHouse >= 22.6):
+        # [{"passage_id": id, "score": s, "rank": r}, ...]
         raw: list[Any] = row.get("results", [])
         results = [
-            {"doc_id": str(r[0]), "score": float(r[1])}
+            {"doc_id": str(r["passage_id"]), "score": float(r["score"])}
             for r in raw
-            if isinstance(r, (list, tuple)) and len(r) >= 2
+            if isinstance(r, dict) and "passage_id" in r
         ]
         trace = row.get("trace_id", "")
         if trace:
