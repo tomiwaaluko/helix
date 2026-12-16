@@ -5,6 +5,47 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.1: paired significance gate)
+
+**Timestamp:** 2026-12-16 00:25 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8cac141 Promote only on a paired lift significant at one test level (S3.1)
+```
+```
+On branch fm/helix-paired-gate
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S3.1. Done; PR against master for review.
+
+**What shipped:** `paired_gate` in `rag/promotion/promote.py`. It promotes only when
+`n >= min_n` (30), the paired `1 - alpha` bootstrap CI low is above `min_effect` (0.0), and
+`improved > regressed` with a two-sided sign-test `p < alpha` (0.10). Set with `HELIX_GATE_*`
+(worker and CLI). The statistics moved to `rag/promotion/stats.py`, and the analysis script
+imports them. `metrics` gains `gate`, `paired` and `deltas`, and the worker task output carries
+them. The S2.4 rollout checklist is at the top of ISSUES.md "Fine-tune loop".
+
+**Deviation from the plan text:** alpha defaults to 0.10, not 0.05, and the CI is taken at
+`1 - alpha`, not 95% (owner decision: a borderline result promotes). So B4 (p=0.052) promotes
+instead of archiving. The sign-test condition is directional.
+
+**Evidence:** `tests/test_promotion_gate.py` covers the B3/B4/B5 canaries, each case where the
+conditions disagree, and exact reproduction of the recorded analysis JSON. Worker suite 292
+passed; ruff, `mypy --strict` and the holdout check are clean. There is no Go toolchain on this
+host, but no Go code changed.
+
+**What's next:** S3.2 (regression budget), S3.3 (canary reuse).
+
+**Open questions / gotchas:**
+- The orchestrator's CompleteTask hook still writes only the before/after means into
+  `embedding_jobs.metrics` (`internal/grpc/server.go`). The gate fields reach the task's
+  output JSON only. Copying them through is a small Go change, left for a session with Go.
+- Canaries under 30 questions now always archive, and the old 1-example tests now use 30.
+
+---
+
 ## 2026-12-16 — Devin → next session (S2.4: strict canaries)
 
 **Timestamp:** 2026-12-16 00:05 EST
