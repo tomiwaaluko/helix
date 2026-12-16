@@ -25,7 +25,7 @@ from typing import Any
 
 from helix.eval.reporter import EvalReporter
 from helix.logging import new_id
-from helix.runtime.context import current_eval_run_id
+from helix.runtime.context import TaskMeta, current_task_meta
 from helix.runtime.sqlite_store import SqliteStore
 
 HOLDOUT_DATASET_PATH = "evals/datasets/hotpotqa_dev_holdout_500.jsonl"
@@ -197,7 +197,7 @@ async def evaluate(
         raise AssertionError("unreachable")  # pragma: no cover
 
     async def run_one(example: Example) -> dict[str, Any] | None:
-        token = current_eval_run_id.set(run_id)
+        token = current_task_meta.set(TaskMeta(run_id=run_id))
         try:
             try:
                 output = await _run_workflow_with_retries(example)
@@ -228,7 +228,7 @@ async def evaluate(
                 await reporter.record(run_id, events)
             return {"example_id": example.id, "scores": scores}
         finally:
-            current_eval_run_id.reset(token)
+            current_task_meta.reset(token)
 
     raw: list[dict[str, Any] | None] = list(
         await asyncio.gather(*(run_one(example) for example in dataset))

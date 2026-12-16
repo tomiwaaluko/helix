@@ -75,6 +75,7 @@ orchestrator: build
 	DATABASE_URL=postgres://helix:helix@localhost:5432/helix?sslmode=disable \
 	NATS_URL=nats://localhost:4222 \
 	HELIX_API_TOKEN=dev-token \
+	CLICKHOUSE_URL=clickhouse://helix:helix@localhost:9000/default \
 	./bin/orchestrator
 
 # Run OTel collector against local dev stack
@@ -88,8 +89,10 @@ collector: build
 data/datasets:
 	mkdir -p data && ln -s ../evals/datasets data/datasets
 
+# Spans go to `make collector` on :4317; set OTEL_EXPORTER_OTLP_ENDPOINT= (empty) to disable.
 worker: data/datasets
-	cd worker && python3.12 -m helix.worker \
+	cd worker && OTEL_EXPORTER_OTLP_ENDPOINT=$${OTEL_EXPORTER_OTLP_ENDPOINT-localhost:4317} \
+	  python3.12 -m helix.worker \
 	  --orchestrator grpc://localhost:50051 \
 	  --nats nats://localhost:4222 \
 	  --pool research
@@ -106,7 +109,7 @@ test-integration:
 	cd worker && HELIX_INTEGRATION=1 \
 	  S3_ACCESS_KEY=$${S3_ACCESS_KEY:-helix} S3_SECRET_KEY=$${S3_SECRET_KEY:-helixhelix} \
 	  python3.12 -m pytest tests/integration/ -x -q -v
-	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://localhost:9000?database=default} \
+	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://helix:helix@localhost:9000/default} \
 	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
 	  go test -tags integration ./cmd/... ./internal/... -count=1 -timeout 300s -v
 

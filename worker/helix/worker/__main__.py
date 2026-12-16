@@ -32,6 +32,7 @@ from helix import configure_redis
 from helix.eval.corpus import load_corpus
 from helix.eval.harness import load_dataset
 from helix.logging import SpanLogger
+from helix.otel import configure_otel
 from helix.rag.miner.miner import FailureCase, mine_from_clickhouse
 from helix.rag.promotion.backends import build_promotion_backends
 from helix.rag.promotion.lock import promotion_lock
@@ -413,6 +414,8 @@ async def _run(
     data: DataPaths,
 ) -> None:
     span_logger = SpanLogger()
+    # No-op when unset; export failures (collector down) are dropped off the event loop.
+    configure_otel(os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
 
     # M3 infra: Redis (exactly-once + rate limit) and MinIO (blob offload).
     # All three are no-ops when their env vars are unset.
