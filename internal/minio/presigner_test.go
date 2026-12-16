@@ -176,3 +176,13 @@ func TestFromEnv_EndpointWithoutCredentials_Errors(t *testing.T) {
 		})
 	}
 }
+
+func TestFromEnv_BadPublicEndpoint_ErrorNamesVariable(t *testing.T) {
+	t.Setenv("S3_ENDPOINT", "http://minio:9000")
+	t.Setenv("S3_ACCESS_KEY", "a")
+	t.Setenv("S3_SECRET_KEY", "b")
+	t.Setenv("S3_PUBLIC_ENDPOINT", "https://files.example.com/minio")
+	if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "S3_PUBLIC_ENDPOINT") {
+		t.Errorf("want an error naming S3_PUBLIC_ENDPOINT, got %v", err)
+	}
+}

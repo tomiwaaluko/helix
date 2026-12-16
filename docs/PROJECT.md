@@ -822,8 +822,13 @@ Go services: `make build`, `make orchestrator`, `make collector`, `make worker`.
 > (there are no built-in credentials; compose's MinIO uses `helix` / `helixhelix`, which
 > `make test-integration` supplies by default). `S3_BUCKET_BLOBS` (default `helix-blobs`)
 > must match on both. `S3_PUBLIC_ENDPOINT` (orchestrator, optional) is the host presigned
-> URLs are signed for, when browsers cannot reach `S3_ENDPOINT`; `S3_REGION` defaults to
-> `us-east-1`.
+> URLs are signed for, when browsers cannot reach `S3_ENDPOINT`. Give it as
+> `scheme://host[:port]` with no path (startup fails otherwise), use `https://` when the
+> dashboard is served over https, and a proxy in front of MinIO must keep the `Host` header
+> and the path, since the signature covers both. `S3_REGION` (default `us-east-1`) is now
+> also read by the orchestrator, which signs URLs for that region without asking MinIO: set
+> it on the orchestrator too when the bucket is in any other region, or links fail the
+> signature check.
 
 ### 13.2 Production (Kubernetes + Helm)
 

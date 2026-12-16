@@ -34,7 +34,8 @@ type Presigner struct {
 // is not set (presigning is disabled). Returns an error when S3_ENDPOINT is set but
 // S3_ACCESS_KEY or S3_SECRET_KEY is empty: there are no built-in credentials.
 // URLs are signed for S3_PUBLIC_ENDPOINT (the host browsers reach) when set, else
-// S3_ENDPOINT; the bucket is S3_BUCKET_BLOBS (default helix-blobs, as in the worker).
+// S3_ENDPOINT, and for region S3_REGION (default us-east-1); the bucket is
+// S3_BUCKET_BLOBS (default helix-blobs, as in the worker).
 func FromEnv() (*Presigner, error) {
 	endpoint := os.Getenv("S3_ENDPOINT")
 	if endpoint == "" {
@@ -44,8 +45,9 @@ func FromEnv() (*Presigner, error) {
 	if accessKey == "" || secretKey == "" {
 		return nil, errors.New("S3_ENDPOINT is set but S3_ACCESS_KEY or S3_SECRET_KEY is empty")
 	}
+	endpointVar := "S3_ENDPOINT"
 	if public := os.Getenv("S3_PUBLIC_ENDPOINT"); public != "" {
-		endpoint = public
+		endpoint, endpointVar = public, "S3_PUBLIC_ENDPOINT"
 	}
 
 	useSSL := strings.HasPrefix(endpoint, "https://")
@@ -62,7 +64,7 @@ func FromEnv() (*Presigner, error) {
 		Region: region,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("minio client init: %w", err)
+		return nil, fmt.Errorf("minio client init from %s: %w", endpointVar, err)
 	}
 	return &Presigner{client: client, bucket: cmp.Or(os.Getenv("S3_BUCKET_BLOBS"), "helix-blobs")}, nil
 }

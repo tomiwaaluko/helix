@@ -230,11 +230,16 @@
 - **Guard:** `TestPresignAttrs_Scope` (incl. `query=` vs `prompt_uri=`, other bucket, `..`),
   `TestFromEnv_EndpointWithoutCredentials_Errors`,
   `TestGetEmbeddingJob_ArtifactURIOutsideArtifacts_NotPresigned`,
-  `test_from_env_requires_credentials_with_endpoint`.
+  `TestFromEnv_BadPublicEndpoint_ErrorNamesVariable`,
+  `test_from_env_requires_credentials_with_endpoint`,
+  `test_from_env_treats_empty_values_as_unset`,
+  `test_main_s3_endpoint_without_credentials_fails_readably`.
 - **Watch for:** a new blob writer with a different key layout or attribute name: its URIs
   show as raw `s3://` text until `objectKeyRE` and the `_uri` naming cover it. Startup error
   `S3_ENDPOINT is set but S3_ACCESS_KEY or S3_SECRET_KEY is empty`: set both (compose:
-  `helix` / `helixhelix`).
+  `helix` / `helixhelix`). Presigned links that fail the signature check: the orchestrator's
+  `S3_REGION` (it signs without asking MinIO) or `S3_PUBLIC_ENDPOINT` host does not match the
+  store, or a proxy rewrote `Host` or the path.
 
 ### Moving training off the event loop let one worker run several trainings at once
 

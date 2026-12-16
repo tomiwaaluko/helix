@@ -114,3 +114,14 @@ def test_from_env_requires_credentials_with_endpoint(monkeypatch: Any, missing: 
     monkeypatch.delenv(missing)
     with pytest.raises(ValueError, match="S3_ACCESS_KEY or S3_SECRET_KEY"):
         BlobStore.from_env()
+
+
+def test_from_env_treats_empty_values_as_unset(monkeypatch: Any) -> None:
+    env = {"S3_ENDPOINT": "http://localhost:9100", "S3_ACCESS_KEY": "a", "S3_SECRET_KEY": "b"}
+    env |= dict.fromkeys(("S3_BUCKET_BLOBS", "S3_REGION", "S3_ADDRESSING_STYLE"), "")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    store = BlobStore.from_env()
+    assert store is not None
+    assert store._bucket == "helix-blobs"
+    assert store._client.meta.region_name == "us-east-1"

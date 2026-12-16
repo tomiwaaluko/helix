@@ -7,8 +7,11 @@
   It presigned every `s3://` value, in any bucket. Embedding-job `artifact_uri` is presigned only
   under `artifacts/`. The Go presigner and the worker's `BlobStore` no longer fall back to the
   compose MinIO credentials: with `S3_ENDPOINT` set and `S3_ACCESS_KEY`/`S3_SECRET_KEY` empty,
-  the orchestrator and the worker exit at startup. New `S3_PUBLIC_ENDPOINT` sets the host
-  presigned URLs are signed for. `make test-integration` passes the compose credentials.
+  the orchestrator and the worker exit at startup (the worker with one line, no traceback). New
+  `S3_PUBLIC_ENDPOINT` sets the host presigned URLs are signed for. The orchestrator now reads
+  `S3_REGION` (default `us-east-1`) and signs for it without asking MinIO; set it there too for
+  any other region. Empty `S3_BUCKET_BLOBS`/`S3_REGION` count as unset in the worker, as in Go.
+  `make test-integration` passes the compose credentials.
 
 - **Fix: finetune splits are names, and the job loads its labelled data.** `train_split` and
   `eval_split` must match `^[a-z0-9_]+$` and may not contain `holdout`, even with

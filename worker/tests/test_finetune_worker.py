@@ -267,6 +267,16 @@ def test_main_missing_bm25_index_fails_readably(tmp_path: Path) -> None:
     assert "Traceback" not in result.output
 
 
+def test_main_s3_endpoint_without_credentials_fails_readably() -> None:
+    env = {"S3_ENDPOINT": "http://localhost:9100", "S3_ACCESS_KEY": None, "S3_SECRET_KEY": None}
+    env["REDIS_URL"] = None
+    result = CliRunner().invoke(main, [], env=env)
+
+    assert result.exit_code == 1
+    assert "S3_ENDPOINT is set but S3_ACCESS_KEY or S3_SECRET_KEY is empty" in result.output
+    assert "Traceback" not in result.output
+
+
 @contextmanager
 def _stub_pipeline(train: Any) -> Iterator[AsyncMock]:
     """Patch every heavy dependency of _run_finetune_job; yields the promote mock."""
