@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Fix: the ClickHouse miner reads saved retrieval results.** `mine_from_clickhouse` kept a
+  `retrievals.results` entry only when it was a list, but ClickHouse (22.6+, including the 24.3
+  we run) returns named tuples in JSONEachRow as objects (`{"passage_id", "score", "rank"}`). It
+  dropped every result, so each mined example looked like a failure with no hard negatives, even
+  when the gold doc was retrieved. It now reads the object shape and pins it per query
+  (`output_format_json_named_tuples_as_objects=1`), so a server setting cannot bring the list
+  shape back. A `null` score (how ClickHouse writes NaN) reads as 0 instead of aborting the
+  mining. The unit tests mock the object shape.
+
 - **Fix: the collector writes retrieval and LLM-call rows again.** Every row was rejected before
   it reached ClickHouse (`retrievals` lacked `gold_passage_id`/`recall_at_k` in the Go row;
   `cost_usd` was a `float64` for a `Decimal(10, 6)` column), so `/retrievals`, `/llm-calls` and

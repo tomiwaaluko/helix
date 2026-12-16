@@ -40,8 +40,11 @@ def _make_httpx_client(wf_rows: list[dict[str, Any]], ret_rows: list[dict[str, A
     """Return a mock httpx.AsyncClient whose post() returns pre-canned JSONEachRow text."""
     call_count = 0
 
-    async def _post(url: str, *, content: bytes, headers: dict[str, str]) -> MagicMock:
+    async def _post(
+        url: str, *, content: bytes, headers: dict[str, str], params: dict[str, str]
+    ) -> MagicMock:
         nonlocal call_count
+        assert params == {"output_format_json_named_tuples_as_objects": "1"}
         call_count += 1
         sql = content.decode()
         if "deep_research" in sql:
@@ -84,7 +87,7 @@ async def test_mine_from_clickhouse_mines_failure_when_gold_missed() -> None:
             "trace_id": trace_id,
             "span_id": "sp-ret-1",
             "query": _QUESTION,
-            "results": [[_WRONG_DOC, 0.8, 1]],
+            "results": [{"passage_id": _WRONG_DOC, "score": 0.8, "rank": 1}],
         }
     ]
 
@@ -111,25 +114,19 @@ async def test_mine_from_clickhouse_no_failure_when_gold_retrieved() -> None:
             "trace_id": trace_id,
             "span_id": "sp-ret-2",
             "query": _QUESTION,
-            "results": [[_GOLD_DOC, 0.95, 1], [_WRONG_DOC, 0.6, 2]],
+            "results": [
+                {"passage_id": _WRONG_DOC, "score": 0.95, "rank": 1},
+                {"passage_id": _GOLD_DOC, "score": 0.6, "rank": 2},
+            ],
         }
     ]
 
-    eval_pass = EvalResultRow(
-        id="r2",
-        eval_id="eval-1",
-        example_id="ex_001",
-        scorer="retrieval_recall@10",
-        score=1.0,
-        details=None,
-        created_at="2026-06-15T00:00:00+00:00",
-    )
-
     mock_client = _make_httpx_client(wf_rows, ret_rows)
     with patch("helix.rag.miner.miner.httpx.AsyncClient", return_value=mock_client):
+        # No eval_results, as the finetune worker calls it: the gold-in-retrieved check decides.
         cases = await mine_from_clickhouse(
             [_EXAMPLE],
-            [eval_pass],
+            None,
             _CORPUS,
             ch_http_url="http://localhost:8123",
         )
@@ -138,16 +135,20 @@ async def test_mine_from_clickhouse_no_failure_when_gold_retrieved() -> None:
 
 
 async def test_mine_from_clickhouse_parses_tuple_results() -> None:
-    """Array(Tuple) result rows like [passage_id, score, rank] are parsed to doc_id + score."""
+    """Named Array(Tuple) results arrive as objects and are parsed to doc_id + score."""
     trace_id = "trace-ch-003"
     wf_rows = [{"trace_id": trace_id, "question": _QUESTION}]
-    # ClickHouse returns tuples as lists in JSONEachRow.
+    # ClickHouse >= 22.6 writes named tuples as JSON objects in JSONEachRow.
     ret_rows = [
         {
             "trace_id": trace_id,
             "span_id": "sp-ret-3",
             "query": _QUESTION,
-            "results": [[_WRONG_DOC, 0.77, 1]],
+            "results": [
+                {"passage_id": _WRONG_DOC, "score": 0.77, "rank": 1},
+                # ClickHouse writes a NaN score as null.
+                {"passage_id": "wiki_nan", "score": None, "rank": 2},
+            ],
         }
     ]
 
@@ -162,4 +163,4 @@ async def test_mine_from_clickhouse_parses_tuple_results() -> None:
 
     assert len(cases) == 1
     # retrieved_top_k is built from the rep_span results
-    assert cases[0].hard_negatives == [_WRONG_DOC]
+    assert cases[0].hard_negatives == [_WRONG_DOC, "wiki_nan"]

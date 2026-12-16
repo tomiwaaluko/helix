@@ -5,6 +5,100 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (miner fix: merge master)
+
+**Timestamp:** 2026-12-15 21:30 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+82af34c Merge remote-tracking branch 'origin/master' into fm/helix-miner-rows
+```
+```
+On branch fm/helix-miner-rows
+Your branch is ahead of 'origin/fm/helix-miner-rows' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** merge master (now with https://github.com/tomiwaaluko/helix/pull/11 and
+https://github.com/tomiwaaluko/helix/pull/12) into https://github.com/tomiwaaluko/helix/pull/13.
+Done.
+
+**What shipped:** merge commit only. `CHANGELOG.md` and `HANDOFF.md` conflicted at the top (both
+sides prepended entries); kept both, this branch's entries first. `ISSUES.md` merged cleanly. No
+code file conflicted. Worker suite on the merged tree: 244 passed; ruff and `mypy --strict` clean.
+
+**What's next:** unchanged. Once this lands, run the live check in the previous entry.
+
+**Open questions / gotchas:** none new.
+
+---
+
+## 2026-12-15 — Devin → next session (miner fix: review follow-ups)
+
+**Timestamp:** 2026-12-15 20:56 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e3a00a0 Pin the named-tuple JSON shape per miner query; read a null score as 0
+```
+```
+On branch fm/helix-miner-rows
+Your branch is ahead of 'origin/fm/helix-miner-rows' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** apply the review of https://github.com/tomiwaaluko/helix/pull/13. Done.
+
+**What shipped:**
+- Finding 1: `_ch_query` sends `output_format_json_named_tuples_as_objects=1` as a query param,
+  so a server/profile setting of 0 cannot silently drop every result. The test mock asserts it.
+- Finding 2: a `null` score (ClickHouse's NaN) reads as 0.0 instead of aborting the mining call;
+  covered in `test_mine_from_clickhouse_parses_tuple_results`.
+- Not taken: sort by tuple `rank` (4), a recall-1.0-skip test (5), and seeding `retrievals` in
+  `tests/integration/test_clickhouse.py` (3); 3 belongs to S2.3.
+
+**What's next:** unchanged (S2.2, then S2.3). After #11, #12 and #13 land, run one live check:
+the `curl` in ISSUES.md plus a `mine_from_clickhouse` run.
+
+**Open questions / gotchas:** none new.
+
+---
+
+## 2026-12-15 — Devin → next session (ClickHouse miner reads object-shaped results)
+
+**Timestamp:** 2026-12-15 20:32 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+dc63a44 Read ClickHouse named-tuple retrieval results as objects in the miner
+```
+```
+On branch fm/helix-miner-rows
+nothing to commit, working tree clean
+```
+
+**Current task:** fix finding 2 of the review of https://github.com/tomiwaaluko/helix/pull/12: the
+ClickHouse miner dropped every saved retrieval result. Done; PR against master.
+
+**What shipped:**
+- `mine_from_clickhouse` reads `retrievals.results` entries as JSONEachRow objects
+  (`{"passage_id", "score", "rank"}`, the ClickHouse 22.6+ default for named tuples). It kept
+  only lists, so every example looked like a failure with no hard negatives.
+- `test_miner_clickhouse.py` mocks the object shape. The gold-retrieved test now calls without
+  eval results (as the finetune worker does) with gold at rank 2; it and the tuple-parsing test
+  fail without the fix.
+
+**What's next:** unchanged (S2.2; the wider miner work stays in S2.3).
+
+**Open questions / gotchas:** not run against a live ClickHouse here (no Docker in this WSL);
+the object shape is the reviewer's verified 24.3 output. See ISSUES.md.
+
+---
+
 ## 2026-12-15 — Devin → next session (PR 12: merge master)
 
 **Timestamp:** 2026-12-15 21:30 EST
