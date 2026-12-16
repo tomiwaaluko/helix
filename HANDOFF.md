@@ -5,6 +5,39 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S4.6a: dashboard href allow-list)
+
+**Timestamp:** 2026-12-16 15:33 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f6db212 Only link http(s) URLs in the dashboard (S4.6a)
+```
+```
+On branch fm/helix-dashboard-links
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.6a (dashboard only links http(s) URLs). Done; PR open for review.
+
+**What shipped:**
+- `safeHref` in `web/lib/utils.ts`: returns the value only for an absolute `http:`/`https:` URL.
+- `embedding-job-table.tsx` links `artifact_uri` only through it; other values render as text.
+- `span-tree.tsx` offers "Load payload" for `*_uri` (what the orchestrator presigns) and `*_url`
+  keys, through the same allow-list. This closes the `_url` vs `_uri` gap noted in the S4.5a entry.
+- Tests: `safeHref` cases plus component tests in both views; a mutation that makes `safeHref`
+  pass everything fails four component tests.
+
+**Evidence:** web vitest 76 passed; `next lint`, `tsc --noEmit`, `prettier --check` and
+`next build` clean. Web only, so the Go/Python gates were not rerun.
+
+**What's next:** merge decision on the PR (owner). S4.6b (BFF CSRF/auth) is the next web slice.
+
+**Open questions / gotchas:**
+- Browser `fetch` of a presigned MinIO URL still needs CORS on the bucket; not checked here.
+
+---
+
 ## 2026-12-16 — Devin → next session (S3.3: review fixes on PR 19)
 
 **Timestamp:** 2026-12-16 14:33 EST
