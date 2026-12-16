@@ -5,6 +5,39 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (miner fix: review follow-ups)
+
+**Timestamp:** 2026-12-15 20:56 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e3a00a0 Pin the named-tuple JSON shape per miner query; read a null score as 0
+```
+```
+On branch fm/helix-miner-rows
+Your branch is ahead of 'origin/fm/helix-miner-rows' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** apply the review of https://github.com/tomiwaaluko/helix/pull/13. Done.
+
+**What shipped:**
+- Finding 1: `_ch_query` sends `output_format_json_named_tuples_as_objects=1` as a query param,
+  so a server/profile setting of 0 cannot silently drop every result. The test mock asserts it.
+- Finding 2: a `null` score (ClickHouse's NaN) reads as 0.0 instead of aborting the mining call;
+  covered in `test_mine_from_clickhouse_parses_tuple_results`.
+- Not taken: sort by tuple `rank` (4), a recall-1.0-skip test (5), and seeding `retrievals` in
+  `tests/integration/test_clickhouse.py` (3); 3 belongs to S2.3.
+
+**What's next:** unchanged (S2.2, then S2.3). After #11, #12 and #13 land, run one live check:
+the `curl` in ISSUES.md plus a `mine_from_clickhouse` run.
+
+**Open questions / gotchas:** none new.
+
+---
+
 ## 2026-12-15 — Devin → next session (ClickHouse miner reads object-shaped results)
 
 **Timestamp:** 2026-12-15 20:32 EST
