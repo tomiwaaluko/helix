@@ -114,7 +114,7 @@ def test_span_exporter_calls_start_and_end_when_configured() -> None:
     finally:
         otel_module._configured = False
 
-    mock_tracer.start_span.assert_called_once_with("my-span", attributes={"k": "v"})
+    mock_tracer.start_span.assert_called_once_with("my-span", context=None, attributes={"k": "v"})
     mock_span.set_status.assert_called_once()
     mock_span.end.assert_called_once()
 

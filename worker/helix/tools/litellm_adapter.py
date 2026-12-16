@@ -21,7 +21,7 @@ from typing import Any, cast
 
 from helix.logging import SpanLogger, new_id
 from helix.otel import OtelSpanExporter, is_configured
-from helix.runtime.context import current_eval_run_id
+from helix.runtime.context import current_task_meta
 from helix.tools.blob import BlobStore, maybe_offload
 from helix.tools.llm_cache import LLMCache, cache_enabled
 from helix.tools.rate_limit import RedisRateLimiter
@@ -58,7 +58,7 @@ def _emit_llm_call_otel(attrs: dict[str, Any]) -> None:
         "completion_tokens": str(attrs.get("completion_tokens", 0)),
         "cost_usd": str(attrs.get("cost_usd", 0.0)),
         "cache_hit": "true" if attrs.get("cache_hit") else "false",
-        "run_id": current_eval_run_id.get(),
+        **current_task_meta.get().span_attrs(),
     }
     with OtelSpanExporter("llm_call", otel_attrs):
         pass

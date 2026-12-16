@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 import helix.otel as otel_module
-from helix.runtime.context import current_eval_run_id
+from helix.runtime.context import TaskMeta, current_task_meta
 from helix.tools.litellm_adapter import _emit_llm_call_otel, _provider_from_model
 
 
@@ -84,7 +84,7 @@ def test_emit_llm_call_otel_emits_span_with_correct_attrs() -> None:
 
 def test_emit_llm_call_otel_includes_run_id_from_contextvar() -> None:
     otel_module._configured = True
-    token = current_eval_run_id.set("run-m8-test")
+    token = current_task_meta.set(TaskMeta(run_id="run-m8-test"))
 
     captured_attrs: dict[str, str] = {}
 
@@ -102,6 +102,6 @@ def test_emit_llm_call_otel_includes_run_id_from_contextvar() -> None:
         with patch("helix.tools.litellm_adapter.OtelSpanExporter", _CaptureExporter):
             _emit_llm_call_otel(_SAMPLE_ATTRS)
     finally:
-        current_eval_run_id.reset(token)
+        current_task_meta.reset(token)
 
     assert captured_attrs.get("run_id") == "run-m8-test"

@@ -5,6 +5,86 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.2 review fixes)
+
+**Timestamp:** 2026-12-15 20:40 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+46460f9 Bound the exit span flush, flush on SIGTERM, and guard the OTel wiring
+```
+```
+On branch fm/helix-otel-linkage
+Your branch is ahead of 'origin/fm/helix-otel-linkage' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 2-5 and nits 6-7 on https://github.com/tomiwaaluko/helix/pull/11.
+Done. Finding 1 (collector writers) is https://github.com/tomiwaaluko/helix/pull/12; untouched here.
+
+**What shipped:**
+- Exit flush is bounded at 3 s (`_shutdown_bounded`, daemon thread); the SDK exit hook is off.
+  SIGTERM → `default_int_handler`, so a pod stop drains the engine and flushes. Measured with an
+  unreachable collector: SIGTERM and SIGINT exit in 3.0 s (SIGINT took 7.3 s before here; the
+  reviewer saw 30 s).
+- Tests: worker start calls `configure_otel` with the env value and sets the SIGTERM handler;
+  a failing task marks its span ERROR and restores the span and `current_task_meta`; the bounded
+  flush returns when shutdown hangs; `CompleteTask` gets the workflow span id. Each fails under
+  its mutation (call removed, detach removed, signal line removed).
+- `task_attempts.span_id` = workflow span id; non-hex trace_id logs a warning (each time, not
+  once); `make test-integration` sets `CLICKHOUSE_HTTP_URL` with `helix:helix`.
+
+**What's next:** unchanged (collector writers in PR 12, then S2.3).
+
+**Open questions / gotchas:** SIGTERM exits through click's `Aborted!` path (exit 1).
+
+---
+
+## 2026-12-15 — Devin → next session (S2.2: OTel configuration and ID linkage)
+
+**Timestamp:** 2026-12-15 20:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+53b33e3 Export worker spans as one linked trace per run (S2.2)
+```
+```
+On branch fm/helix-otel-linkage
+nothing to commit, working tree clean
+```
+
+**Current task:** S2.2 of the implementation plan (C2 + N3). Done; PR against master.
+
+**What shipped:**
+- Worker calls `configure_otel(OTEL_EXPORTER_OTLP_ENDPOINT)`; `make worker` defaults it to
+  `localhost:4317` (`make collector`).
+- `current_eval_run_id` → `current_task_meta` (`TaskMeta`: run/task/worker/attempt). The remote
+  engine sets it per task and wraps the handler in a workflow span under a remote parent built
+  from the envelope `trace_id`; `OtelSpanExporter` attaches its span, so retrieval/LLM spans nest.
+- Compose ClickHouse has a `helix`/`helix` user; `make orchestrator` (now with `CLICKHOUSE_URL`)
+  and `make test-integration` use it. Host clients could not log in before.
+- Live run (compose Postgres/NATS/ClickHouse, Ollama `qwen2.5:0.5b`, 5-doc corpus): one trace,
+  6 spans (`deep_research` root, 3 `retrieve` + 2 `llm_call` children), all with the run's
+  trace_id, run_id, task_id, worker_id, attempt. With the collector down the next run succeeded
+  and the exporter only logged.
+
+**What's next:** S2.3. Before it is useful, the two collector writer bugs below need a slice.
+
+**Open questions / gotchas:**
+- `retrievals`/`llm_calls` stay empty: the collector writers fail on `gold_passage_id` and the
+  `Decimal` `cost_usd` (ISSUES.md). Spans themselves land.
+- Runs dispatch to pool `<workflow_name>` but `make worker`/chart use `research` (ISSUES.md);
+  the live run used `--pool deep_research`.
+- The default nomic embedder breaks on transformers 5 (ISSUES.md); the live run swapped in
+  `BAAI/bge-small-en-v1.5` through a scratch wrapper, not a repo change.
+- The finetune job's canary retrievals now also export spans tagged with the finetune run's
+  `run_id`. The miner already ignores them: it reads only retrievals under a trace with a
+  `deep_research` span (corrected after review).
+
+---
+
 ## 2026-12-15 — Devin → next session (S4.5a review fixes)
 
 **Timestamp:** 2026-12-15 19:20 EST
