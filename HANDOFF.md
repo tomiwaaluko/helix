@@ -5,6 +5,42 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.3: retrievals for the chosen traces)
+
+**Timestamp:** 2026-12-15 22:57 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+ff94de0 Read retrievals for the traces the workflow query chose
+```
+```
+On branch fm/helix-miner-inputs
+Your branch is ahead of 'origin/fm/helix-miner-inputs' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** the Codex bot's P2 on https://github.com/tomiwaaluko/helix/pull/14. Done.
+
+**What shipped:** confirmed the bug. The retrieval query re-ran the workflow selection as a
+subquery, so a newer run of a question that landed between the two requests replaced the
+chosen trace, and `if not r_spans: continue` then skipped the question silently. The retrieval
+query now filters on the trace IDs the first query returned (quoted with `_ch_string`, 1000
+per query, about 40 KB, under the 256 KiB `max_query_size`).
+
+**Evidence:** `test_a_run_landing_between_the_two_queries_does_not_drop_the_chosen_run` and
+`test_retrieval_trace_ids_are_quoted_and_batched` fail on the previous miner and pass now. The
+ClickHouse integration tests give 6 passed on 24.3 in Docker. Worker suite 253 passed; ruff,
+`mypy --strict` and the holdout check are clean.
+
+**What's next:** unchanged (S2.4; the ClickHouse integration test in CI).
+
+**Open questions / gotchas:** this machine's `/tmp` (a shared tmpfs) was full, so a backup copy
+there came out empty. Keep scratch files under the task data dir instead.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.3: merge master with the embedder fix)
 
 **Timestamp:** 2026-12-15 22:46 EST
