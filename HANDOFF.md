@@ -5,6 +5,40 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S4.5a review fixes)
+
+**Timestamp:** 2026-12-15 19:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+332d031 Address PR review: document S3_REGION signing, name S3_PUBLIC_ENDPOINT in errors, one-line worker S3 error
+```
+```
+On branch fm/helix-scoped-presign
+Your branch is ahead of 'origin/fm/helix-scoped-presign' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix review findings 1-4 on https://github.com/tomiwaaluko/helix/pull/10. Done.
+Findings 5-6 needed no change (6 belongs to S4.6a).
+
+**What shipped:**
+- Docs (`docs/PROJECT.md` §13.1, `infra/helm/README.md`): the orchestrator now signs for
+  `S3_REGION` without asking MinIO; the chart sets neither `S3_REGION` nor `S3_PUBLIC_ENDPOINT`.
+  `S3_PUBLIC_ENDPOINT` must be `scheme://host[:port]`, and a proxy must keep `Host` and the path.
+- A bad `S3_PUBLIC_ENDPOINT` fails startup with an error that names it.
+- Worker: empty `S3_BUCKET_BLOBS`/`S3_REGION`/`S3_ADDRESSING_STYLE` count as unset (as Go's
+  `cmp.Or`); missing credentials raise `BlobStoreConfigError` (a `ValueError`), which `main()`
+  turns into one line with no traceback. A narrow subclass, not all `ValueError`s.
+
+**What's next:** unchanged (S2.2).
+
+**Open questions / gotchas:** none new.
+
+---
+
 ## 2026-12-15 — Devin → next session (S4.5a: scoped presigning)
 
 **Timestamp:** 2026-12-15 19:02 EST
