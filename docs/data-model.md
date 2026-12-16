@@ -225,15 +225,34 @@ CREATE TABLE embedding_jobs (
 }
 ```
 
-`metrics` shape:
+`metrics` shape (written by the orchestrator when a worker's `finetune_job` task completes;
+the promotion gate is S3.1):
 
 ```json
 {
-  "before": {"recall@10": 0.61, "ci_low": 0.59, "ci_high": 0.63},
-  "after":  {"recall@10": 0.68, "ci_low": 0.66, "ci_high": 0.70},
-  "delta":  {"recall@10": 0.07, "p_value": 0.003}
+  "before": {"mean": 0.253},
+  "after":  {"mean": 0.343},
+  "gate": {
+    "rule": "n >= min_n and paired (1 - alpha) CI low > min_effect and improved > regressed with two-sided sign-test p < alpha",
+    "alpha": 0.1, "min_n": 30, "min_effect": 0.0,
+    "checks": {"min_n": true, "ci_low_gt_min_effect": true, "sign_test": true},
+    "passed": true
+  },
+  "paired": {
+    "mean": 0.0905, "ci_low": 0.0229, "ci_high": 0.1624, "p_le_0": 0.0126, "n": 51,
+    "sign_test_p": 0.0414, "improved": 15, "regressed": 5, "unchanged": 31,
+    "miss_to_hit": 8, "hit_to_miss": 4
+  },
+  "deltas": [0.0, 0.3333, 0.0]
 }
 ```
+
+`deltas` holds each canary question's after − before recall@10, in canary order. `reason`
+(`not_significant`, `canary_too_small` or `no_artifact_store`) is present when a candidate was
+archived for one. A job that ended before the canary (`no_failures`, `no_triplets`) has only
+the two means, at 0. The CLI's SQLite store keeps the full per-arm CIs (`mean`, `std`, `ci_low`,
+`ci_high`, `n`) and `delta_mean` as well. `finetune_jobs` has no metrics column: the decision
+lives in its linked `embedding_jobs` row.
 
 ### `failure_cases`
 

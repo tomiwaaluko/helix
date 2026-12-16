@@ -9,9 +9,12 @@ After the trainer produces a checkpoint, this module runs the promotion loop:
    the *current* ``corpus.active`` collection (baseline embedder).
 3. **After recall** — measures retrieval_recall@10 using the candidate embedder
    against the new collection.
-4. **Decision** — bootstraps 95% CIs for both.  If ``after.mean > before.mean``
-   the alias ``corpus.active`` is atomically swapped to the candidate collection
-   (promoted); otherwise the collection is left in place and the job is archived.
+4. **Decision** — the paired gate (``GateConfig``) tests the per-question deltas at one
+   level ``alpha``: at least ``min_n`` questions, the paired ``1 - alpha`` bootstrap CI's
+   low end above ``min_effect``, and more improved than regressed questions with an exact
+   two-sided sign-test p below ``alpha``.  If all hold, the alias ``corpus.active`` is
+   atomically swapped to the candidate collection (promoted); otherwise the collection is
+   left in place and the job is archived (``metrics["reason"]`` says why).
    A candidate with no ``checkpoint_uri`` serving can load is never swapped in
    (archived, ``metrics["reason"] = "no_artifact_store"``).
 
@@ -29,17 +32,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import statistics
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
 from helix.eval.harness import Example
+from helix.rag.promotion.stats import flip_counts, paired_bootstrap_ci, sign_test_p
 from helix.runtime.sqlite_store import SqliteStore
 from helix.tools.qdrant_adapter import Point, QdrantAdapter
 
@@ -67,14 +72,52 @@ def _load_jsonl(path: str) -> list[dict[str, Any]]:
 
 
 @dataclass(frozen=True)
+class GateConfig:
+    """The promotion rule's parameters. ``alpha`` is the single test level for both the
+    sign test and the paired CI (two-sided ``1 - alpha``), so the CI cannot veto a sign
+    test that passes only because it is computed at a stricter level."""
+
+    alpha: float = 0.10
+    min_n: int = 30
+    min_effect: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.alpha < 1.0:
+            raise ValueError(f"gate alpha must be in (0, 1), got {self.alpha}")
+        if self.min_n < 1:
+            raise ValueError(f"gate min_n must be >= 1, got {self.min_n}")
+        # Recall deltas lie in [-1, 1]; this also rejects nan and inf.
+        if not -1.0 < self.min_effect < 1.0:
+            raise ValueError(f"gate min_effect must be in (-1, 1), got {self.min_effect}")
+
+    @classmethod
+    def from_env(cls) -> GateConfig:
+        """Read ``HELIX_GATE_ALPHA``, ``HELIX_GATE_MIN_N``, ``HELIX_GATE_MIN_EFFECT``."""
+        kwargs: dict[str, Any] = {}
+        for name, cast in (("alpha", float), ("min_n", int), ("min_effect", float)):
+            var = f"HELIX_GATE_{name.upper()}"
+            raw = os.environ.get(var)
+            if raw is not None:
+                try:
+                    kwargs[name] = cast(raw)
+                except ValueError:
+                    raise ValueError(f"{var}={raw!r} is not a valid {cast.__name__}") from None
+        return cls(**kwargs)
+
+
+DEFAULT_GATE_CONFIG = GateConfig()
+
+
+@dataclass(frozen=True)
 class PromoteConfig:
     """Hyper-parameters for the canary eval step."""
 
     vector_size: int = 768
     distance: str = "Cosine"
     top_k: int = 10
-    bootstrap_samples: int = 1000
+    bootstrap_samples: int = 10000  # matches scripts/analyze_canary_flips.py
     seed: int = 0
+    gate: GateConfig = field(default_factory=GateConfig)
 
 
 @dataclass
@@ -84,7 +127,7 @@ class PromoteResult:
     job_id: str
     status: str  # "promoted" | "archived"
     collection: str  # candidate collection name (whether promoted or archived)
-    metrics: dict[str, Any]  # {"before": CI dict, "after": CI dict, "delta_mean": float}
+    metrics: dict[str, Any]  # before/after CIs, delta_mean, gate, paired, deltas[, reason]
 
 
 def candidate_collection(job_id: str) -> str:
@@ -151,6 +194,39 @@ def _bootstrap_ci(
     ci_low = boot_means[int((alpha / 2) * samples)]
     ci_high = boot_means[min(int((1 - alpha / 2) * samples), samples - 1)]
     return {"mean": mean, "std": std, "ci_low": ci_low, "ci_high": ci_high, "n": n}
+
+
+def paired_gate(
+    before: list[float], after: list[float], config: PromoteConfig
+) -> tuple[bool, dict[str, Any]]:
+    """Decide on the paired per-question scores; returns (passed, gate/paired/deltas metrics)."""
+    gate = config.gate
+    deltas = [a - b for b, a in zip(before, after, strict=True)]
+    ci = paired_bootstrap_ci(
+        deltas, samples=config.bootstrap_samples, seed=config.seed, alpha=gate.alpha
+    )
+    flips = flip_counts(before, after)
+    p = sign_test_p(flips["improved"], flips["regressed"])
+    checks = {
+        "min_n": len(deltas) >= gate.min_n,
+        "ci_low_gt_min_effect": ci["ci_low"] > gate.min_effect,
+        # Directional: a two-sided p < alpha from mostly *regressed* questions is no lift.
+        "sign_test": flips["improved"] > flips["regressed"] and p < gate.alpha,
+    }
+    passed = all(checks.values())
+    return passed, {
+        "gate": {
+            "rule": "n >= min_n and paired (1 - alpha) CI low > min_effect "
+            "and improved > regressed with two-sided sign-test p < alpha",
+            "alpha": gate.alpha,
+            "min_n": gate.min_n,
+            "min_effect": gate.min_effect,
+            "checks": checks,
+            "passed": passed,
+        },
+        "paired": {**ci, "sign_test_p": p, **flips},
+        "deltas": deltas,
+    }
 
 
 def _make_default_index_fn(
@@ -249,13 +325,14 @@ async def promote_candidate(
     Raises ``ValueError`` when ``examples`` is empty — there is nothing to measure.
 
     The ``active_alias`` (default ``corpus.active``) is swapped to the candidate collection
-    only when ``after.mean > before.mean`` and ``checkpoint_uri`` is set: it is where serving
-    loads the candidate's query embedder (an ``s3://`` artifact, or a local checkpoint dir
-    in CLI mode). ``None`` (no artifact store) archives with ``reason="no_artifact_store"``,
-    since no worker could embed queries for the candidate's vectors.  When a ``store`` is
-    given (the CLI), its job record is updated to ``promoted`` or ``archived`` with full CI
-    metrics regardless of outcome; the worker passes none and reports the result through
-    ``CompleteTask``.
+    only when the paired gate passes (``paired_gate``; a failure archives with
+    ``reason="canary_too_small"`` or ``"not_significant"``) and ``checkpoint_uri`` is set:
+    it is where serving loads the candidate's query embedder (an ``s3://`` artifact, or a
+    local checkpoint dir in CLI mode). ``None`` (no artifact store) archives with
+    ``reason="no_artifact_store"``, since no worker could embed queries for the candidate's
+    vectors.  When a ``store`` is given (the CLI), its job record is updated to ``promoted``
+    or ``archived`` with the full metrics regardless of outcome; the worker passes none and
+    reports the result through ``CompleteTask``.
     """
     if not examples:
         raise ValueError("promote_candidate requires at least one example")
@@ -292,8 +369,8 @@ async def promote_candidate(
     after_ci = _bootstrap_ci(after_scores, samples=cfg.bootstrap_samples, seed=cfg.seed)
     delta = after_ci["mean"] - before_ci["mean"]
 
-    lifted = after_ci["mean"] > before_ci["mean"]
-    promoted = lifted and checkpoint_uri is not None
+    passed, gate_metrics = paired_gate(before_scores, after_scores, cfg)
+    promoted = passed and checkpoint_uri is not None
     status = "promoted" if promoted else "archived"
 
     if promoted:
@@ -303,10 +380,16 @@ async def promote_candidate(
         "before": before_ci,
         "after": after_ci,
         "delta_mean": round(delta, 6),
+        **gate_metrics,
     }
-    if lifted and not promoted:
+    if not passed:
+        metrics["reason"] = (
+            "not_significant" if gate_metrics["gate"]["checks"]["min_n"] else "canary_too_small"
+        )
+    elif not promoted:
         metrics["reason"] = "no_artifact_store"
-        logger.warning("job %s lifted recall but has no loadable checkpoint: archived", job_id)
+        logger.warning("job %s passed the gate but has no loadable checkpoint: archived", job_id)
+    logger.info("job %s: %s (gate checks %s)", job_id, status, gate_metrics["gate"]["checks"])
     if store is not None:
         await store.update_embedding_job(
             job_id,

@@ -292,9 +292,12 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         Path("train.jsonl").write_text(
             "\n".join(json.dumps(e) for e in _TRAIN_DATASET), encoding="utf-8"
         )
-        Path("eval.jsonl").write_text("\n".join(json.dumps(e) for e in _DATASET), encoding="utf-8")
+        # 30 canary questions: the default gate's min_n; half of them flip Miss->Hit.
+        canary = "\n".join(json.dumps(e) for e in _DATASET * 15)
+        Path("eval.jsonl").write_text(canary, encoding="utf-8")
         _patch_factories(monkeypatch)
         captured = _patch_finetune_backends(monkeypatch)
+        monkeypatch.setenv("HELIX_GATE_ALPHA", "0.05")  # the CLI reads the gate from the env
 
         index_result = runner.invoke(
             cli,
@@ -347,6 +350,7 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         assert result.exit_code == 0, result.output
         assert "promoted" in result.output
+        assert "gate passed: paired 95% CI" in result.output
         assert captured["trained"] is True
         # At least one failure (the missed d3 gold) became a training triplet.
         assert captured["n_triplets"] >= 1
@@ -356,6 +360,17 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         # The canary's "before" arm is what serving gets, not a fresh base embedder.
         assert isinstance(captured["base_embedder"], EmbedderResolver)
         assert not captured["base_embedder"]._keep_serving  # strict: never a superseded pair
+
+
+def test_cli_finetune_refuses_an_invalid_gate_before_any_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HELIX_GATE_MIN_EFFECT", "nan")
+    finetune = ["finetune", "--train", "t.jsonl", "--eval", "e.jsonl", "--corpus", "c.jsonl"]
+    result = CliRunner().invoke(cli, finetune)
+
+    assert result.exit_code == 1
+    assert "promotion gate: gate min_effect must be in (-1, 1), got nan" in result.output
 
 
 def _alias_local_candidate(checkpoint: Path) -> None:

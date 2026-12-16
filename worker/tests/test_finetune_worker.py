@@ -22,7 +22,7 @@ from click.testing import CliRunner
 from helix.logging import SpanLogger
 from helix.rag.embedder_resolver import EmbedderResolver
 from helix.rag.miner.miner import FailureCase
-from helix.rag.promotion.promote import PromoteResult
+from helix.rag.promotion.promote import GateConfig, PromoteResult
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainConfig, TrainResult
 from helix.worker.__main__ import _run_finetune_job, main
 from helix.worker.data import DEFAULT_DATA_DIR, DataPaths, split_name
@@ -391,6 +391,25 @@ def test_main_s3_endpoint_without_credentials_fails_readably() -> None:
     assert "Traceback" not in result.output
 
 
+def test_main_reads_the_promotion_gate_from_the_environment() -> None:
+    env = {"HELIX_GATE_ALPHA": "0.05", "HELIX_GATE_MIN_N": "40", "HELIX_GATE_MIN_EFFECT": None}
+    with patch("helix.worker.__main__._run", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(main, [], env=env)
+
+    assert result.exit_code == 0, result.output
+    assert mock_run.call_args.kwargs["gate"] == GateConfig(alpha=0.05, min_n=40)
+
+
+def test_main_invalid_gate_fails_readably_before_starting() -> None:
+    with patch("helix.worker.__main__._run", new_callable=AsyncMock) as mock_run:
+        result = CliRunner().invoke(main, [], env={"HELIX_GATE_ALPHA": "1.5"})
+
+    assert result.exit_code == 1
+    assert "promotion gate: gate alpha must be in (0, 1), got 1.5" in result.output
+    assert "Traceback" not in result.output
+    mock_run.assert_not_called()
+
+
 @contextmanager
 def _stub_pipeline(train: Any) -> Iterator[AsyncMock]:
     """Patch every heavy dependency of _run_finetune_job; yields the promote mock."""
@@ -439,11 +458,13 @@ async def test_run_finetune_job_swaps_the_requested_alias(
 async def test_run_finetune_job_reports_why_a_lifting_candidate_was_archived(
     tmp_path: Any, span_logger: SpanLogger
 ) -> None:
+    gate = {"gate": {"passed": True}, "paired": {"sign_test_p": 0.01}, "deltas": [0.1]}
     refused = PromoteResult(
         job_id=_JOB_A,
         status="archived",
         collection=f"corpus.candidate.{_JOB_A}",
-        metrics={"before": {"mean": 0.7}, "after": {"mean": 0.8}, "reason": "no_artifact_store"},
+        metrics={"before": {"mean": 0.7}, "after": {"mean": 0.8}, "reason": "no_artifact_store"}
+        | gate,
     )
     with _stub_pipeline(lambda *a, **kw: _TRAIN_RESULT) as mock_promote:
         mock_promote.return_value = refused
@@ -456,6 +477,7 @@ async def test_run_finetune_job_reports_why_a_lifting_candidate_was_archived(
             span_logger=span_logger,
         )
     assert (result["outcome"], result["reason"]) == ("archived", "no_artifact_store")
+    assert {k: result[k] for k in gate} == gate  # the gate decision reaches the task output
 
 
 @pytest.mark.asyncio
@@ -587,9 +609,11 @@ async def test_run_finetune_job_wires_canary_lock_and_warmup(
             data=_data(tmp_path),
             redis=redis_sentinel,  # type: ignore[arg-type]
             span_logger=span_logger,
+            gate=GateConfig(alpha=0.2),
         )
 
     kwargs = mock_promote.await_args.kwargs
+    assert kwargs["config"].gate == GateConfig(alpha=0.2)  # the worker's env-read gate
     assert kwargs["index_fn"] is index_sentinel
     assert kwargs["retrieve_fn"] is retrieve_sentinel
     assert events == ["warm", "lock:corpus.x:True", "promote", "prune:corpus.x", "unlock"]

@@ -47,6 +47,24 @@ func NewServer(s store.Store, _ dispatch.Publisher, log *slog.Logger) *Server {
 	}
 }
 
+// embeddingJobMetrics is the embedding_jobs.metrics document for a finished finetune task:
+// the arm means plus the promotion gate's decision when the worker reported one.
+func embeddingJobMetrics(out store.FinetuneTaskOutput) map[string]any {
+	m := map[string]any{
+		"before": map[string]any{"mean": out.BeforeRecall},
+		"after":  map[string]any{"mean": out.AfterRecall},
+	}
+	if out.Reason != "" {
+		m["reason"] = out.Reason
+	}
+	for key, raw := range map[string]json.RawMessage{"gate": out.Gate, "paired": out.Paired, "deltas": out.Deltas} {
+		if len(raw) > 0 {
+			m[key] = raw
+		}
+	}
+	return m
+}
+
 // WithFinetuneJobs wires an optional FinetuneJobStore for updating finetune job
 // status when a finetune_job task completes via CompleteTask.
 func (s *Server) WithFinetuneJobs(fj finetuneJobCompleter) *Server {
@@ -171,10 +189,7 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 	if s.embeddingJobs != nil && disposition == "accepted" && len(storeResult.OutputJSON) > 0 {
 		var out store.FinetuneTaskOutput
 		if unmarshalErr := json.Unmarshal(storeResult.OutputJSON, &out); unmarshalErr == nil && out.JobID != "" {
-			metricsJSON, _ := json.Marshal(map[string]any{
-				"before": map[string]any{"mean": out.BeforeRecall},
-				"after":  map[string]any{"mean": out.AfterRecall},
-			})
+			metricsJSON, _ := json.Marshal(embeddingJobMetrics(out))
 			ejStatus := out.Outcome
 			if ejStatus == "" {
 				ejStatus = "done"

@@ -47,6 +47,11 @@ type FinetuneTaskOutput struct {
 	Config       json.RawMessage `json:"config,omitempty"`       // TrainConfig as JSON; empty when no training ran
 	ArtifactURI  string          `json:"artifact_uri,omitempty"` // s3:// URI of the uploaded checkpoint; empty when S3 unset
 	Error        string          `json:"error,omitempty"`
+	// The promotion gate's decision (S3.1), copied into embedding_jobs.metrics as-is.
+	Reason string          `json:"reason,omitempty"` // why a candidate was archived
+	Gate   json.RawMessage `json:"gate,omitempty"`   // rule, parameters, checks, verdict
+	Paired json.RawMessage `json:"paired,omitempty"` // paired CI, p-values, flip counts
+	Deltas json.RawMessage `json:"deltas,omitempty"` // per-question after - before recall
 }
 
 // FinetuneJobStore manages finetune_jobs in Postgres.

@@ -5,6 +5,100 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.1: review fixes on PR 17)
+
+**Timestamp:** 2026-12-16 00:49 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e5fca98 Document where the gate decision is stored
+```
+```
+On branch fm/helix-paired-gate
+Your branch is ahead of 'origin/fm/helix-paired-gate' by 2 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 1 to 3 on https://github.com/tomiwaaluko/helix/pull/17. Done.
+
+**What shipped:**
+- **(1)** `store.FinetuneTaskOutput` gains `reason`, `gate`, `paired` and `deltas`.
+  `CompleteTask` copies them into `embedding_jobs.metrics` (`embeddingJobMetrics`). There is no
+  schema change. `finetune_jobs` has no metrics column, so the decision lives in the linked
+  embedding job. README, `docs/PROJECT.md`, `docs/data-model.md` (the `metrics` shape) and
+  CHANGELOG now say what is really stored.
+- **(2)** New tests:
+  - a promote-level, 30-question, mean-positive canary that must archive with
+    `not_significant` and no alias swap;
+  - the CLI full loop runs with `HELIX_GATE_ALPHA=0.05`;
+  - the CLI refuses an invalid gate before doing any work.
+- **(3)** `min_effect` must lie in (-1, 1), which rejects nan and inf. Env parse errors name
+  the variable.
+- **(7)** The CLI prints the CI level with `:g`, so alpha 0.025 shows as 97.5%.
+
+**Evidence:**
+- Worker suite: 298 passed. Go: `go test ./cmd/... ./internal/... ./gen/...` all ok.
+- Ruff, `mypy --strict`, gofmt and `go vet` are clean.
+- Each of the reviewer's surviving mutations now fails at least one test: the mean rule,
+  `reason` always set to `canary_too_small`, the CLI dropping `gate=`, the CLI using
+  `GateConfig()`, and the old two-key metrics map in `CompleteTask`.
+- Go ran from the worktree's gitignored `.scratch/go` toolchain, with `GOCACHE` and `GOPATH`
+  under `.scratch`. `golangci-lint` is not available here; CI runs it.
+
+**What's next:** S3.2 (regression budget), S3.3 (canary reuse).
+
+**Open questions / gotchas:**
+- Not done: findings 4 (no question ids in `deltas`; S3.2's per-signature budget will need
+  them), 5 (the bootstrap runs on the event loop, 2 s at n=500) and 6 (questions with no gold
+  count toward `min_n`).
+- Plan section 6, item 4 puts the CI, p and flips in `metrics.gate`. They are in
+  `metrics.paired`, and `metrics.gate` holds the rule, checks and verdict.
+
+---
+
+## 2026-12-16 — Devin → next session (S3.1: paired significance gate)
+
+**Timestamp:** 2026-12-16 00:25 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8cac141 Promote only on a paired lift significant at one test level (S3.1)
+```
+```
+On branch fm/helix-paired-gate
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S3.1. Done; PR against master for review.
+
+**What shipped:** `paired_gate` in `rag/promotion/promote.py`. It promotes only when
+`n >= min_n` (30), the paired `1 - alpha` bootstrap CI low is above `min_effect` (0.0), and
+`improved > regressed` with a two-sided sign-test `p < alpha` (0.10). Set with `HELIX_GATE_*`
+(worker and CLI). The statistics moved to `rag/promotion/stats.py`, and the analysis script
+imports them. `metrics` gains `gate`, `paired` and `deltas`, and the worker task output carries
+them. The S2.4 rollout checklist is at the top of ISSUES.md "Fine-tune loop".
+
+**Deviation from the plan text:** alpha defaults to 0.10, not 0.05, and the CI is taken at
+`1 - alpha`, not 95% (owner decision: a borderline result promotes). So B4 (p=0.052) promotes
+instead of archiving. The sign-test condition is directional.
+
+**Evidence:** `tests/test_promotion_gate.py` covers the B3/B4/B5 canaries, each case where the
+conditions disagree, and exact reproduction of the recorded analysis JSON. Worker suite 292
+passed; ruff, `mypy --strict` and the holdout check are clean. There is no Go toolchain on this
+host, but no Go code changed.
+
+**What's next:** S3.2 (regression budget), S3.3 (canary reuse).
+
+**Open questions / gotchas:**
+- The orchestrator's CompleteTask hook still writes only the before/after means into
+  `embedding_jobs.metrics` (`internal/grpc/server.go`). The gate fields reach the task's
+  output JSON only. Copying them through is a small Go change, left for a session with Go.
+- Canaries under 30 questions now always archive, and the old 1-example tests now use 30.
+
+---
+
 ## 2026-12-16 — Devin → next session (S2.4: strict canaries)
 
 **Timestamp:** 2026-12-16 00:05 EST

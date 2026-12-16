@@ -292,7 +292,7 @@ async def test_serving_follows_promotion_and_rollback(
         result = await promote_candidate(
             ckpt,
             corpus,
-            _EXAMPLES,
+            _EXAMPLES * 30,  # the default gate's min_n
             _JOB,
             checkpoint_uri=str(ckpt),
             adapter=adapter,

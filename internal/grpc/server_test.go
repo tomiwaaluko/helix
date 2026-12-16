@@ -2,10 +2,12 @@ package grpcserver_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"reflect"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -162,6 +164,64 @@ func TestCompleteTask_StoreError_ReturnsInternal(t *testing.T) {
 	}
 	if status.Code(err) != codes.Internal {
 		t.Errorf("want codes.Internal, got %v", status.Code(err))
+	}
+}
+
+// fakeEmbeddingJobs records the metrics CompleteTask writes to embedding_jobs.
+type fakeEmbeddingJobs struct {
+	jobID   string
+	metrics []byte
+}
+
+func (f *fakeEmbeddingJobs) UpdateEmbeddingJobOutcome(_ context.Context, jobID, _ string, _ int, metricsJSON, _ []byte, _ string, _ bool) error {
+	f.jobID, f.metrics = jobID, metricsJSON
+	return nil
+}
+
+func (f *fakeEmbeddingJobs) UpdateEmbeddingJobPhase(context.Context, string, string) error {
+	return nil
+}
+
+func TestCompleteTask_FinetuneOutput_KeepsTheGateDecisionInEmbeddingJobMetrics(t *testing.T) {
+	gate := `"gate":{"passed":false,"checks":{"sign_test":false}},"paired":{"sign_test_p":0.75},"deltas":[0.2,-0.1]`
+	tests := []struct {
+		name   string
+		output string
+		want   string
+	}{
+		{
+			name:   "archived by the gate",
+			output: `{"job_id":"fj-1","outcome":"archived","before_recall":0.25,"after_recall":0.3,"reason":"not_significant",` + gate + `}`,
+			want:   `{"after":{"mean":0.3},"before":{"mean":0.25},"reason":"not_significant",` + gate + `}`,
+		},
+		{
+			name:   "no gate ran (no failures mined)",
+			output: `{"job_id":"fj-1","outcome":"no_failures","before_recall":0,"after_recall":0}`,
+			want:   `{"after":{"mean":0},"before":{"mean":0}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ej := &fakeEmbeddingJobs{}
+			srv := grpcserver.NewServer(&testutil.MockStore{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).
+				WithEmbeddingJobs(ej)
+			_, err := srv.CompleteTask(context.Background(), &helixv1.CompleteTaskRequest{
+				Result: &helixv1.TaskResult{TaskId: "task-1", Status: "succeeded", WorkerId: "w", OutputJson: []byte(tt.output)},
+			})
+			if err != nil {
+				t.Fatalf("CompleteTask: %v", err)
+			}
+			var got, want map[string]any
+			if err := json.Unmarshal(ej.metrics, &got); err != nil {
+				t.Fatalf("metrics %q: %v", ej.metrics, err)
+			}
+			if err := json.Unmarshal([]byte(tt.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			if ej.jobID != "fj-1" || !reflect.DeepEqual(got, want) {
+				t.Errorf("job %q metrics\n got %s\nwant %s", ej.jobID, ej.metrics, tt.want)
+			}
+		})
 	}
 }
 

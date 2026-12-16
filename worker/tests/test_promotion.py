@@ -37,6 +37,9 @@ _EXAMPLE = Example(
     },
 )
 
+# The smallest canary the default gate (min_n=30) will judge; each question flips Miss->Hit.
+_CANARY = [_EXAMPLE] * 30
+
 _EXAMPLE_NO_GOLD = Example(
     id="ex_002",
     input={"question": "Unknown?"},
@@ -150,7 +153,7 @@ async def test_promote_candidate_promoted_when_candidate_better(
         result = await promote_candidate(
             "ckpt",
             "corpus.jsonl",
-            [_EXAMPLE],
+            _CANARY,
             "job-1",
             checkpoint_uri="ckpt",
             adapter=adapter,  # type: ignore[arg-type]
@@ -197,6 +200,42 @@ async def test_promote_candidate_archived_when_candidate_worse(
 
     assert result.status == "archived"
     assert "corpus.active" not in adapter.aliases
+
+
+async def test_promote_candidate_archives_a_mean_positive_but_non_significant_lift() -> None:
+    """30 questions: 6 Miss->Hit, 4 Hit->Miss. The old mean-only rule would have swapped."""
+    canary = [
+        Example(
+            id=f"q{i}",
+            input={"question": f"q{i}"},
+            expected_output={"supporting_facts": [{"doc_id": f"g{i}"}]},
+        )
+        for i in range(30)
+    ]
+    coll = candidate_collection("job-5")
+    adapter = _StubAdapter()
+
+    async def _retrieve(query: str, collection: str, k: int) -> list[str]:
+        i = int(query[1:])
+        hit = i < 6 if collection == coll else 6 <= i < 10
+        return [f"g{i}"] if hit else [_NEG_ID]
+
+    result = await promote_candidate(
+        "ckpt",
+        "corpus.jsonl",
+        canary,
+        "job-5",
+        checkpoint_uri="ckpt",
+        adapter=adapter,  # type: ignore[arg-type]
+        index_fn=_make_index_fn(),
+        retrieve_fn=_retrieve,
+    )
+
+    assert result.metrics["delta_mean"] > 0
+    assert result.metrics["paired"]["sign_test_p"] == pytest.approx(0.753906, abs=1e-6)
+    assert result.status == "archived"
+    assert result.metrics["reason"] == "not_significant"
+    assert adapter.aliases == {}
 
 
 async def test_promote_candidate_archived_when_tied(tmp_path: Path) -> None:
@@ -255,7 +294,7 @@ async def test_promote_candidate_updates_job_on_promotion(tmp_path: Path) -> Non
         await promote_candidate(
             "ckpt",
             "corpus.jsonl",
-            [_EXAMPLE],
+            _CANARY,
             "job-1",
             checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
@@ -320,7 +359,16 @@ async def test_promote_candidate_metrics_structure(tmp_path: Path) -> None:
     finally:
         await store.__aexit__(None, None, None)
 
-    assert set(result.metrics.keys()) == {"before", "after", "delta_mean"}
+    assert set(result.metrics.keys()) == {
+        "before",
+        "after",
+        "delta_mean",
+        "gate",
+        "paired",
+        "deltas",
+        "reason",
+    }
+    assert result.metrics["reason"] == "canary_too_small"  # one question, min_n=30
     for key in ("before", "after"):
         ci = result.metrics[key]
         assert "mean" in ci
@@ -428,7 +476,7 @@ async def test_promote_candidate_without_store_evaluates_and_swaps_given_alias()
     result = await promote_candidate(
         "ckpt",
         "corpus.jsonl",
-        [_EXAMPLE],
+        _CANARY,
         "job-3",
         checkpoint_uri="ckpt",
         adapter=adapter,  # type: ignore[arg-type]
@@ -438,7 +486,7 @@ async def test_promote_candidate_without_store_evaluates_and_swaps_given_alias()
     )
 
     assert result.status == "promoted"
-    assert seen == ["corpus.bright.active", coll]
+    assert seen == ["corpus.bright.active"] * 30 + [coll] * 30
     assert adapter.aliases == {"corpus.bright.active": coll}
 
 
@@ -450,7 +498,7 @@ async def test_promote_candidate_without_a_loadable_checkpoint_archives() -> Non
     result = await promote_candidate(
         "ckpt",
         "corpus.jsonl",
-        [_EXAMPLE],
+        _CANARY,
         "job-4",
         checkpoint_uri=None,
         adapter=adapter,  # type: ignore[arg-type]

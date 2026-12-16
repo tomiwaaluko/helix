@@ -1,0 +1,144 @@
+"""The paired promotion gate, on the recorded BRIGHT canaries and synthetic edge cases."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from helix.rag.promotion.promote import GateConfig, PromoteConfig, paired_gate
+from helix.rag.promotion.stats import flip_counts, paired_bootstrap_ci, sign_test_p
+
+_BASELINES = Path(__file__).resolve().parents[2] / "evals" / "baselines"
+
+
+def _fixture(name: str) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads((_BASELINES / f"bright_{name}_canary_flips.json").read_text())
+    return data
+
+
+def _arms(data: dict[str, Any]) -> tuple[list[float], list[float]]:
+    rows = data["per_question"]
+    return [r["base"] for r in rows], [r["candidate"] for r in rows]
+
+
+def _synthetic(*moves: tuple[int, float], n: int = 30) -> tuple[list[float], list[float]]:
+    """``moves`` = (count, delta) groups; the rest of the ``n`` questions do not move."""
+    deltas = [d for count, d in moves for _ in range(count)]
+    deltas += [0.0] * (n - len(deltas))
+    before = [0.5] * n
+    return before, [b + d for b, d in zip(before, deltas, strict=True)]
+
+
+@pytest.mark.parametrize(
+    ("name", "p"),
+    [("b3", 0.041389), ("b5", 0.041389), ("b4", 0.052479)],  # b4 is the borderline one
+)
+def test_recorded_bright_canaries_promote_at_the_default_alpha(name: str, p: float) -> None:
+    passed, m = paired_gate(*_arms(_fixture(name)), PromoteConfig())
+
+    assert passed
+    assert m["gate"]["checks"] == {"min_n": True, "ci_low_gt_min_effect": True, "sign_test": True}
+    assert m["paired"]["sign_test_p"] == pytest.approx(p, abs=1e-6)
+    assert m["paired"]["ci_low"] > 0.02  # the 90% interval sits inside the recorded 95% one
+    assert len(m["deltas"]) == m["paired"]["n"] == 51
+
+
+def test_alpha_is_the_one_level_both_conditions_use() -> None:
+    """At alpha 0.05 the borderline B4 canary archives on the sign test, not the interval."""
+    passed, m = paired_gate(*_arms(_fixture("b4")), PromoteConfig(gate=GateConfig(alpha=0.05)))
+
+    assert not passed
+    assert m["gate"]["checks"]["sign_test"] is False
+    assert m["gate"]["checks"]["ci_low_gt_min_effect"] is True
+    assert m["paired"]["ci_low"] == pytest.approx(0.010458, abs=1e-6)  # the recorded 95% CI
+
+
+def test_a_mean_positive_but_non_significant_candidate_archives() -> None:
+    passed, m = paired_gate(*_synthetic((6, 0.2), (4, -0.1)), PromoteConfig())
+
+    assert m["paired"]["mean"] > 0
+    assert not passed
+    assert m["gate"]["checks"]["sign_test"] is False
+
+
+def test_a_few_large_gains_pass_the_interval_but_not_the_sign_test() -> None:
+    """4 movers can never reach p < 0.10 (2/16); the magnitude-blind sign test vetoes."""
+    passed, m = paired_gate(*_synthetic((4, 0.5)), PromoteConfig())
+
+    assert m["gate"]["checks"] == {"min_n": True, "ci_low_gt_min_effect": True, "sign_test": False}
+    assert m["paired"]["sign_test_p"] == pytest.approx(0.125)
+    assert not passed
+
+
+def test_many_small_gains_and_a_few_large_losses_fail_the_interval() -> None:
+    passed, m = paired_gate(*_synthetic((12, 0.05), (2, -0.5)), PromoteConfig())
+
+    assert m["gate"]["checks"] == {"min_n": True, "ci_low_gt_min_effect": False, "sign_test": True}
+    assert not passed
+
+
+def test_a_significant_sign_test_in_the_regressing_direction_is_no_lift() -> None:
+    """Most questions got worse: p < alpha, a positive interval, and still no promotion."""
+    passed, m = paired_gate(*_synthetic((5, 0.5), (20, -0.02)), PromoteConfig())
+
+    assert m["paired"]["sign_test_p"] < 0.10
+    assert m["gate"]["checks"] == {"min_n": True, "ci_low_gt_min_effect": True, "sign_test": False}
+    assert not passed
+
+
+def test_too_small_a_canary_archives_however_large_the_lift() -> None:
+    passed, m = paired_gate(*_synthetic((29, 0.5), n=29), PromoteConfig())
+
+    assert m["gate"]["checks"]["min_n"] is False
+    assert m["gate"]["checks"]["sign_test"] is True
+    assert not passed
+
+
+def test_min_effect_raises_the_interval_bar() -> None:
+    arms = _arms(_fixture("b5"))
+    passed, m = paired_gate(*arms, PromoteConfig(gate=GateConfig(min_effect=0.05)))
+
+    assert m["paired"]["ci_low"] < 0.05
+    assert not passed
+
+
+def test_gate_config_reads_and_validates_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert GateConfig.from_env() == GateConfig(alpha=0.10, min_n=30, min_effect=0.0)
+    monkeypatch.setenv("HELIX_GATE_ALPHA", "0.05")
+    monkeypatch.setenv("HELIX_GATE_MIN_N", "50")
+    monkeypatch.setenv("HELIX_GATE_MIN_EFFECT", "0.01")
+    assert GateConfig.from_env() == GateConfig(alpha=0.05, min_n=50, min_effect=0.01)
+    monkeypatch.setenv("HELIX_GATE_ALPHA", "5")
+    with pytest.raises(ValueError, match="alpha"):
+        GateConfig.from_env()
+    monkeypatch.setenv("HELIX_GATE_ALPHA", "abc")
+    with pytest.raises(ValueError, match="HELIX_GATE_ALPHA='abc' is not a valid float"):
+        GateConfig.from_env()
+    with pytest.raises(ValueError, match="min_n"):
+        GateConfig(min_n=0)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "1", "-1"])
+def test_gate_config_rejects_an_impossible_min_effect(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    """A recall delta lies in [-1, 1]: such a bar would archive every candidate silently."""
+    monkeypatch.setenv("HELIX_GATE_MIN_EFFECT", bad)
+    with pytest.raises(ValueError, match="min_effect"):
+        GateConfig.from_env()
+
+
+@pytest.mark.parametrize("name", ["b3", "b4", "b5"])
+def test_shared_stats_reproduce_the_recorded_analysis_output(name: str) -> None:
+    """scripts/analyze_canary_flips.py (95%, 10k resamples, seed 0) imports these functions."""
+    data = _fixture(name)
+    before, after = _arms(data)
+    flips = flip_counts(before, after)
+
+    deltas = [r["delta"] for r in data["per_question"]]
+    assert paired_bootstrap_ci(deltas, samples=10000, seed=0) == data["delta_ci"]
+    assert flips == {k: data[k] for k in flips}
+    assert sign_test_p(flips["improved"], flips["regressed"]) == data["sign_test_p"]
