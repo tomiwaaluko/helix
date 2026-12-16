@@ -41,8 +41,8 @@ nothing to commit, working tree clean
 **Evidence:** `tests/integration/test_clickhouse.py` gives 6 passed on ClickHouse 24.3 in Docker,
 and 3 failed against the PR's previous miner. Unit suite: 250 passed.
 
-**What's next:** unchanged from the previous entry (S2.4; pin transformers; add the ClickHouse
-integration test to CI).
+**What's next:** unchanged from the previous entry (S2.4; add the ClickHouse integration test to
+CI). The transformers pin has since landed (https://github.com/tomiwaaluko/helix/pull/15).
 
 **Open questions / gotchas:** `mine_window_days` still is not passed through REST (S7.3).
 
@@ -82,11 +82,12 @@ integration tests pass against real ClickHouse. I seeded 8 `hotpotqa_train_1000`
 collector-shaped rows with misses, then ran the real `_run_finetune_job` with the real HotpotQA
 corpus. It mined and built 16 triplets and reached `train_embedding`. Training then crashed on
 the known transformers-5 / nomic remote-code bug (ISSUES.md "Default embedder fails to load on
-transformers 5"). Not run: the orchestrator/collector/worker stack, real `deep_research` runs
+transformers 5"). Update: that bug is fixed by https://github.com/tomiwaaluko/helix/pull/15, and
+after merging it the same run trains all 16 triplets (see the merge entry above). Not run: the orchestrator/collector/worker stack, real `deep_research` runs
 (those need an LLM, and the default model is paid), and `test_finetune.py` end to end.
 
 **What's next:** S2.4 (serving follows the promoted embedder). Pin transformers/nomic (audit M11)
-so training can finish. Then wire `tests/integration/test_clickhouse.py` into the CI
+so training can finish (done since, in https://github.com/tomiwaaluko/helix/pull/15). Then wire `tests/integration/test_clickhouse.py` into the CI
 `clickhouse` job: it needs Python and the collector DDL there.
 
 **Open questions / gotchas:**
@@ -94,6 +95,83 @@ so training can finish. Then wire `tests/integration/test_clickhouse.py` into th
   pass it through yet (a REST body change; plan S7.3). Today every job uses 14 days.
 - The finetune integration test seeds ClickHouse rows that stay for the 14-day window, so later
   jobs on the same stack will mine and train instead of ending at `no_failures`.
+
+---
+
+## 2026-12-15 — Devin → next session (embedder fix: review follow-ups)
+
+**Timestamp:** 2026-12-15 22:18 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+4e60397 Raise the transformers ceiling to <5.17, where the Nomic API was removed
+```
+```
+On branch fm/helix-embedder-load
+Your branch is ahead of 'origin/fm/helix-embedder-load' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** apply review findings 1 and 2 on https://github.com/tomiwaaluko/helix/pull/15.
+Done.
+
+**What shipped:**
+- The ceiling is now `transformers<5.17`, not `<5`. I checked the wheels:
+  `get_extended_attention_mask` is still in 5.16.1 and missing from 5.17.0. `<5` pinned the
+  unmaintained 4.x line, which has advisories fixed only on 5.x. A fresh install now resolves
+  transformers 5.16.1 with sentence-transformers 6.3.0.
+- Version wording corrected in `worker/pyproject.toml`, the guard test comment, ISSUES.md
+  (heading, root cause, fix, watch-for), `docs/tech-stack.md` and CHANGELOG.
+- Re-verified in a fresh venv (GPU used, RTX 5070): the default model embeds (768-dim, same
+  leading values as on 4.57.6), and a one-epoch `train_embedding` on 4 triplets trains on CUDA,
+  saves and reloads. Worker suite 245 passed; ruff, `mypy --strict` and the holdout check are
+  clean. The guard still fails on 5.27.1.
+
+**What's next:** unchanged from the entry below.
+
+**Open questions / gotchas:** review nits 3 and 4 are left for follow-ups: pin the remote code
+revision (`revision=`/`code_revision=`), and `docs/tech-stack.md` mentions a uv lockfile the
+repo does not have.
+
+---
+
+## 2026-12-15 — Devin → next session (default embedder loads on a fresh install)
+
+**Timestamp:** 2026-12-15 21:58 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+463ef2c Hold transformers below 5 so the default Nomic embedder loads and trains
+```
+```
+On branch fm/helix-embedder-load
+nothing to commit, working tree clean
+```
+
+**Current task:** fix ISSUES.md "Default embedder fails to load on transformers 5" (part of audit
+M11). Done; the PR is raised from `fm/helix-embedder-load`.
+
+**What shipped:**
+- Reproduced on a fresh install (sentence-transformers 6.3.0, transformers 5.27.1): the default
+  model fails in `forward` on `get_extended_attention_mask`. The upstream remote code
+  (`nomic-ai/nomic-bert-2048`) is already at its latest revision, so there is nothing to update.
+- `worker/pyproject.toml` declares `transformers<5`; a fresh install now gets
+  sentence-transformers 5.7.0 and transformers 4.57.6. The model is unchanged.
+- Verified on this machine (free, local, GPU used: RTX 5070, torch 2.15.0+cu132): the default
+  model embeds (768-dim), and `train_embedding` on 4 triplets for 1 epoch trains on CUDA, saves,
+  and reloads. Worker suite: 245 passed; ruff and `mypy --strict` clean.
+- Guard: `test_transformers_keeps_api_the_nomic_remote_code_calls` (no download). It fails on the
+  old resolution and passes on the new one.
+
+**What's next:** rerun the live finetune check from the S2.3 work (it stopped at
+`train_embedding`) so a job gets through training to promotion.
+
+**Open questions / gotchas:**
+- The guard checks one method only; it does not load the model. The remote code revision is not
+  pinned, so an upstream change to `nomic-bert-2048` could still break loading.
+- Not run: Go tests and the web gate (no Go toolchain here; nothing in them changed).
 
 ---
 
@@ -357,7 +435,8 @@ nothing to commit, working tree clean
   `Decimal` `cost_usd` (ISSUES.md). Spans themselves land.
 - Runs dispatch to pool `<workflow_name>` but `make worker`/chart use `research` (ISSUES.md);
   the live run used `--pool deep_research`.
-- The default nomic embedder breaks on transformers 5 (ISSUES.md); the live run swapped in
+- The default nomic embedder broke on transformers 5 (ISSUES.md; fixed since by
+  https://github.com/tomiwaaluko/helix/pull/15); the live run swapped in
   `BAAI/bge-small-en-v1.5` through a scratch wrapper, not a repo change.
 - The finetune job's canary retrievals now also export spans tagged with the finetune run's
   `run_id`. The miner already ignores them: it reads only retrievals under a trace with a

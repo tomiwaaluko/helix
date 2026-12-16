@@ -63,3 +63,11 @@ def test_emits_internal_span_with_attributes(tmp_path: Path) -> None:
     assert span["attributes"]["count"] == 3
     assert span["attributes"]["dimension"] == 768
     assert span["attributes"]["model"] == "nomic-ai/nomic-embed-text-v1.5"
+
+
+def test_transformers_keeps_api_the_nomic_remote_code_calls() -> None:
+    # Guards the `transformers<5.17` pin without downloading the model: Nomic Embed v1.5's remote
+    # modeling code calls this inherited method in forward(); transformers 5.17.0 removed it.
+    from transformers.modeling_utils import PreTrainedModel
+
+    assert hasattr(PreTrainedModel, "get_extended_attention_mask")
