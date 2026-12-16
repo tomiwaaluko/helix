@@ -5,6 +5,49 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.4: serving follows the promoted embedder)
+
+**Timestamp:** 2026-12-15 23:23 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+b278c62 Serve queries with the embedder the promoted collection was built with (S2.4)
+```
+```
+On branch fm/helix-serving-embedder
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S2.4 (audit C3). Done; PR against master for review.
+
+**What shipped:** candidate points carry `checkpoint_uri` (the collection manifest), written at
+index time before any swap. `helix.rag.embedder_resolver.EmbedderResolver` resolves alias →
+concrete collection (60 s TTL) → manifest → embedder, downloading an `s3://` checkpoint once into
+`HELIX_MODELS_DIR/serving/<job_id>`. `HybridRetriever` takes a resolver and searches the concrete
+collection. The worker, the CLI `eval`/`run`/`finetune` mining and both canary "before" arms use
+it. The worker uploads before the canary. Without S3 it archives a lifting candidate with
+`reason: no_artifact_store`.
+
+**Deviation from the plan text:** the manifest is a Qdrant point payload field, not
+`s3://helix-blobs/manifests/<collection>.json`. It is written by the same indexer, works in
+local CLI mode without S3, and is deleted with the collection. There are no base-collection
+manifests: a non-candidate collection without one is served with the base model, and a candidate
+without one raises `ManifestError`. Rollout is an alias reset to the base collection
+(ISSUES.md), not a backfill.
+
+**Evidence:** `tests/test_embedder_resolver.py` (10 tests, including promote → serve → TTL →
+rollback through the real indexer and hybrid canary). Mutation checks: searching the alias
+instead of the concrete collection, or ignoring the manifest, both fail it. Worker suite 266
+passed; ruff, `mypy --strict` and the holdout check are clean. No real model was loaded.
+
+**What's next:** S3.1 (significance gate) per the plan.
+
+**Open questions / gotchas:** extracted serving checkpoints are never deleted (`shortcut:`
+comment in the resolver). The next fine-tune still trains from the base model, not from the
+promoted checkpoint, while the canary now compares against the promoted serving pair.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.3: retrievals for the chosen traces)
 
 **Timestamp:** 2026-12-15 22:57 EST
