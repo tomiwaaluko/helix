@@ -7,6 +7,7 @@ promotion backends so the tests run without ClickHouse, Qdrant, or a GPU.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 import time
@@ -24,7 +25,7 @@ from helix.rag.embedder_resolver import EmbedderResolver
 from helix.rag.miner.miner import FailureCase
 from helix.rag.promotion.promote import GateConfig, PromoteResult
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainConfig, TrainResult
-from helix.worker.__main__ import _run_finetune_job, main
+from helix.worker.__main__ import _run, _run_finetune_job, main
 from helix.worker.data import DEFAULT_DATA_DIR, DataPaths, split_name
 
 _CASE = FailureCase(
@@ -459,7 +460,14 @@ async def test_run_finetune_job_reports_why_a_lifting_candidate_was_archived(
     tmp_path: Any, span_logger: SpanLogger
 ) -> None:
     gate = {
-        "gate": {"passed": True, "hit_to_miss": [{"question_id": "q7", "signature": "ambiguous"}]},
+        "gate": {
+            "passed": True,
+            "hit_to_miss": [{"question_id": "q7", "signature": "ambiguous"}],
+            "canary_uses": 6,
+            "max_canary_uses": 5,
+            "canary_reuse_exceeded": True,
+            "canary_sha256": "ab12",
+        },
         "paired": {"sign_test_p": 0.01},
         "deltas": [0.1],
     }
@@ -482,6 +490,77 @@ async def test_run_finetune_job_reports_why_a_lifting_candidate_was_archived(
         )
     assert (result["outcome"], result["reason"]) == ("archived", "no_artifact_store")
     assert {k: result[k] for k in gate} == gate  # the gate decision reaches the task output
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_job_judges_with_the_canary_use_count_and_file_hash(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    data = _data(tmp_path)
+    with _stub_pipeline(lambda *a, **kw: _TRAIN_RESULT) as mock_promote:
+        await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=data,
+            span_logger=span_logger,
+            canary_uses=6,
+        )
+    kwargs = mock_promote.await_args.kwargs
+    assert kwargs["canary_uses"] == 6
+    eval_bytes = (tmp_path / "datasets" / "eval.jsonl").read_bytes()
+    assert kwargs["canary_sha256"] == hashlib.sha256(eval_bytes).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("task_input", "uses"),
+    [
+        ({"canary_uses": 6}, 6),
+        ({}, None),  # an older orchestrator
+        # Malformed: unknown rather than a failed job, and never a count that reads as within.
+        ({"canary_uses": 6.0}, None),
+        ({"canary_uses": True}, None),
+        ({"canary_uses": "6"}, None),
+        ({"canary_uses": 0}, None),
+        ({"canary_uses": -1}, None),
+    ],
+)
+async def test_worker_reads_canary_uses_from_the_task_input(
+    tmp_path: Path, task_input: dict[str, Any], uses: int | None
+) -> None:
+    """The orchestrator's count reaches the job; anything but an int >= 1 is unknown."""
+    handlers: dict[str, Any] = {}
+    engine = MagicMock()
+    engine.register_workflow.side_effect = lambda name, fn: handlers.__setitem__(name, fn)
+    engine.run = AsyncMock()
+    remote = MagicMock()
+    remote.return_value.__aenter__ = AsyncMock(return_value=engine)
+    remote.return_value.__aexit__ = AsyncMock(return_value=None)
+    with (
+        patch("helix.worker.__main__.configure_otel"),
+        patch("helix.worker.__main__.signal.signal"),
+        patch("helix.worker.__main__.get_redis", return_value=None),
+        patch("helix.worker.__main__.BlobStore.from_env", return_value=None),
+        patch("helix.worker.__main__._build_deps"),
+        patch("helix.worker.__main__.require_file"),
+        patch("helix.worker.__main__.RemoteEngine", remote),
+        patch("helix.worker.__main__._run_finetune_job", new_callable=AsyncMock) as run_job,
+    ):
+        await _run(
+            orchestrator="grpc://o",
+            nats_url="nats://n",
+            pool="research",
+            qdrant_url="http://q",
+            qdrant_path=None,
+            collection="corpus.active",
+            top_k=10,
+            model=None,
+            data=_data(tmp_path),
+            gate=GateConfig(),
+        )
+        await handlers["finetune_job"](job_id=_JOB_A, train_split="t", eval_split="e", **task_input)
+    assert run_job.await_args.kwargs["canary_uses"] == uses
 
 
 @pytest.mark.asyncio

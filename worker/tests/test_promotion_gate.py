@@ -245,3 +245,14 @@ def test_a_budget_on_a_signature_no_hit_to_miss_question_can_get_fails_at_startu
         GateConfig.from_env()
     with pytest.raises(ValueError, match="only labels a Hit->Miss question can get"):
         GateConfig(max_hit_to_miss_per_signature={suffix.lower(): 0})
+
+
+def test_gate_config_reads_and_validates_the_canary_use_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert GateConfig().max_canary_uses == 5
+    monkeypatch.setenv("HELIX_GATE_MAX_CANARY_USES", "8")
+    assert GateConfig.from_env() == GateConfig(max_canary_uses=8)
+    monkeypatch.setenv("HELIX_GATE_MAX_CANARY_USES", "0")
+    with pytest.raises(ValueError, match="max_canary_uses must be >= 1"):
+        GateConfig.from_env()

@@ -8,6 +8,7 @@ invocation, exactly as a Qdrant server would across two processes.
 """
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from click.testing import CliRunner  # noqa: E402
 import helix.cli as cli_mod  # noqa: E402
 from helix.cli import cli  # noqa: E402
 from helix.rag.embedder_resolver import EmbedderResolver, ManifestError  # noqa: E402
+from helix.runtime.sqlite_store import SqliteStore  # noqa: E402
 from helix.tools.embedder import Embedder  # noqa: E402
 from helix.tools.qdrant_adapter import Point, QdrantAdapter  # noqa: E402
 from helix.tools.reranker import Reranker  # noqa: E402
@@ -295,6 +297,17 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         # 30 canary questions: the default gate's min_n; half of them flip Miss->Hit.
         canary = "\n".join(json.dumps(e) for e in _DATASET * 15)
         Path("eval.jsonl").write_text(canary, encoding="utf-8")
+        eval_sha256 = hashlib.sha256(canary.encode()).hexdigest()
+
+        async def _seed_earlier_jobs() -> None:
+            async with SqliteStore(Path("helix.db")) as store:
+                for job_id, sha in (("earlier-same", eval_sha256), ("earlier-other", "ff")):
+                    await store.create_embedding_job("base", {}, job_id=job_id)
+                    await store.update_embedding_job(
+                        job_id, metrics={"gate": {"canary_sha256": sha}}
+                    )
+
+        asyncio.run(_seed_earlier_jobs())  # one earlier job judged on this very canary file
         _patch_factories(monkeypatch)
         captured = _patch_finetune_backends(monkeypatch)
         monkeypatch.setenv("HELIX_GATE_ALPHA", "0.05")  # the CLI reads the gate from the env
@@ -360,6 +373,19 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         # The canary's "before" arm is what serving gets, not a fresh base embedder.
         assert isinstance(captured["base_embedder"], EmbedderResolver)
         assert not captured["base_embedder"]._keep_serving  # strict: never a superseded pair
+
+        async def _job_gate() -> dict[str, Any]:
+            async with SqliteStore(Path("helix.db")) as store:
+                job_id = result.output.split("Fine-tune job ", 1)[1].split(":", 1)[0]
+                job = await store.get_embedding_job(job_id)
+                assert job is not None and job.metrics is not None
+                gate: dict[str, Any] = job.metrics["gate"]
+                return gate
+
+        gate = asyncio.run(_job_gate())
+        assert gate["canary_sha256"] == eval_sha256
+        assert gate["canary_uses"] == 2  # the earlier job on this file + this one
+        assert gate["canary_reuse_exceeded"] is False
 
 
 def test_cli_finetune_refuses_an_invalid_gate_before_any_work(

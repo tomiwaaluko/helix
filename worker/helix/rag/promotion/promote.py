@@ -19,6 +19,9 @@ After the trainer produces a checkpoint, this module runs the promotion loop:
    left in place and the job is archived (``metrics["reason"]`` says why).
    A candidate with no ``checkpoint_uri`` serving can load is never swapped in
    (archived, ``metrics["reason"] = "no_artifact_store"``).
+   The gate also records how many candidates this canary has judged (``canary_uses``) and the
+   canary file's sha256; past ``max_canary_uses`` it logs a warning and sets
+   ``canary_reuse_exceeded``, but never changes the decision.
 
 Every candidate point carries ``checkpoint_uri`` (the collection manifest), written
 at index time, before any swap; serving resolves the query embedder from it
@@ -32,6 +35,7 @@ build real ``Embedder`` instances lazily (model loading deferred to first call).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -95,13 +99,18 @@ class GateConfig:
     ``max_hit_to_miss`` caps the canary questions that go from a hit to a miss overall, and
     ``max_hit_to_miss_per_signature`` per ``classify()`` signature (``BUDGET_SIGNATURES``: the
     only labels a Hit->Miss question can get). Both are unset by default:
-    the recorded borderline canaries have 3-4 Hit->Miss questions each and must promote."""
+    the recorded borderline canaries have 3-4 Hit->Miss questions each and must promote.
+
+    ``max_canary_uses`` is how many candidates one canary may judge before a pass is flagged as
+    less trustworthy (each judged candidate leaks a little of the canary into the next choice).
+    Past it the gate warns and records ``canary_reuse_exceeded``; it never archives on reuse."""
 
     alpha: float = 0.10
     min_n: int = 30
     min_effect: float = 0.0
     max_hit_to_miss: int | None = None
     max_hit_to_miss_per_signature: Mapping[str, int] = field(default_factory=dict)
+    max_canary_uses: int = 5
 
     def __post_init__(self) -> None:
         if not 0.0 < self.alpha < 1.0:
@@ -113,6 +122,8 @@ class GateConfig:
             raise ValueError(f"gate min_effect must be in (-1, 1), got {self.min_effect}")
         if self.max_hit_to_miss is not None and self.max_hit_to_miss < 0:
             raise ValueError(f"gate max_hit_to_miss must be >= 0, got {self.max_hit_to_miss}")
+        if self.max_canary_uses < 1:
+            raise ValueError(f"gate max_canary_uses must be >= 1, got {self.max_canary_uses}")
         for signature, cap in self.max_hit_to_miss_per_signature.items():
             if signature not in BUDGET_SIGNATURES or cap < 0:
                 raise ValueError(
@@ -124,9 +135,10 @@ class GateConfig:
     @classmethod
     def from_env(cls) -> GateConfig:
         """Read ``HELIX_GATE_ALPHA``, ``HELIX_GATE_MIN_N``, ``HELIX_GATE_MIN_EFFECT``,
-        ``HELIX_GATE_MAX_HIT_TO_MISS`` and ``HELIX_GATE_MAX_HIT_TO_MISS_<SIGNATURE>``
-        (``_LEXICAL_ONLY`` or ``_SEMANTIC_MISMATCH``). Any other ``_<SIGNATURE>`` raises, so a
-        misspelt budget fails at startup instead of leaving the gate without one."""
+        ``HELIX_GATE_MAX_CANARY_USES``, ``HELIX_GATE_MAX_HIT_TO_MISS`` and
+        ``HELIX_GATE_MAX_HIT_TO_MISS_<SIGNATURE>`` (``_LEXICAL_ONLY`` or ``_SEMANTIC_MISMATCH``).
+        Any other ``_<SIGNATURE>`` raises, so a misspelt budget fails at startup instead of
+        leaving the gate without one."""
 
         def read(name: str, cast: type[float] | type[int]) -> float | int | None:
             var = f"HELIX_GATE_{name.upper()}"
@@ -144,6 +156,7 @@ class GateConfig:
             ("min_n", int),
             ("min_effect", float),
             ("max_hit_to_miss", int),
+            ("max_canary_uses", int),
         ):
             if (value := read(name, cast)) is not None:
                 kwargs[name] = value
@@ -182,6 +195,12 @@ class PromoteResult:
     status: str  # "promoted" | "archived"
     collection: str  # candidate collection name (whether promoted or archived)
     metrics: dict[str, Any]  # before/after CIs, delta_mean, gate, paired, deltas[, reason]
+
+
+def file_sha256(path: str | PathLike[str]) -> str:
+    """The canary file's sha256: tells whether two jobs on one split name judged the same file."""
+    with Path(path).open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def candidate_collection(job_id: str) -> str:
@@ -423,6 +442,8 @@ async def promote_candidate(
     index_fn: IndexFn | None = None,
     retrieve_fn: RetrieveFn | None = None,
     active_alias: str = ACTIVE_ALIAS,
+    canary_uses: int | None = None,
+    canary_sha256: str | None = None,
 ) -> PromoteResult:
     """Index the candidate checkpoint, canary-eval on dev examples, and promote if better.
 
@@ -438,6 +459,10 @@ async def promote_candidate(
     vectors.  When a ``store`` is given (the CLI), its job record is updated to ``promoted``
     or ``archived`` with the full metrics regardless of outcome; the worker passes none and
     reports the result through ``CompleteTask``.
+
+    ``canary_uses`` (this job included; ``None`` when the caller cannot count) and
+    ``canary_sha256`` are recorded in ``metrics["gate"]``. Over ``max_canary_uses`` logs a
+    warning and sets ``canary_reuse_exceeded``; the decision is the same either way.
     """
     if not examples:
         raise ValueError("promote_candidate requires at least one example")
@@ -483,6 +508,23 @@ async def promote_candidate(
         else []
     )
     passed, gate_metrics = paired_gate(before_scores, after_scores, cfg, hit_to_miss)
+    # Recorded after the decision so reuse cannot change it: the operator curates new splits.
+    reuse_exceeded = None if canary_uses is None else canary_uses > cfg.gate.max_canary_uses
+    gate_metrics["gate"].update(
+        canary_uses=canary_uses,
+        max_canary_uses=cfg.gate.max_canary_uses,
+        canary_reuse_exceeded=reuse_exceeded,
+        canary_sha256=canary_sha256,
+    )
+    if reuse_exceeded:
+        logger.warning(
+            "job %s: canary (sha256 %s) has now judged %d candidates, over max_canary_uses=%d; "
+            "a pass on it is less trustworthy, curate a new canary split",
+            job_id,
+            canary_sha256,
+            canary_uses,
+            cfg.gate.max_canary_uses,
+        )
     promoted = passed and checkpoint_uri is not None
     status = "promoted" if promoted else "archived"
 

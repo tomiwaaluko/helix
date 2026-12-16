@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Add: canary reuse accounting in the promotion gate (S3.3).** Each judged candidate leaks a
+  little of the canary into the next choice, so a pass on a much-reused canary is less
+  trustworthy. `metrics.gate` now records `canary_uses` (this job included), `max_canary_uses`
+  (`HELIX_GATE_MAX_CANARY_USES`, default 5), `canary_reuse_exceeded` and the canary file's
+  `canary_sha256`. Past the limit the gate logs a warning; it never refuses, archives or changes
+  the decision. The orchestrator counts earlier `finetune_jobs` on the same `eval_split` (except
+  `no_failures`, `no_triplets` and jobs that failed before the `evaluating` phase; in-flight jobs
+  count) and sends `canary_uses` in the task input; a malformed count is recorded as unknown; the fields reach `embedding_jobs.metrics` through the existing gate passthrough.
+  The CLI counts earlier jobs in its `--db` that judged a file with the same sha256. No schema or
+  proto change.
+
 - **Add: an optional regression budget in the promotion gate (S3.2).** `HELIX_GATE_MAX_HIT_TO_MISS`
   caps the canary questions that go from a hit to a miss, and
   `HELIX_GATE_MAX_HIT_TO_MISS_LEXICAL_ONLY` and `..._SEMANTIC_MISMATCH` cap them per failure

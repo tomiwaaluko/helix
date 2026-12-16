@@ -39,8 +39,23 @@
 - **Not yet run for real:** S2.4 (serving uses the promoted embedder) and S3.1 (the paired
   gate) are merged but tested only with fake encoders, stubbed retrieval and an embedded Qdrant.
   Neither has run against the real embedding model, a live Qdrant server or MinIO, so the first
-  real promotion is also their first end-to-end check. The S3.2 regression budget is in the same
-  state.
+  real promotion is also their first end-to-end check. The S3.2 regression budget and the S3.3
+  canary reuse count are in the same state.
+- **Canary reuse count (S3.3), deploy in either order:** an older worker ignores the new
+  `canary_uses` task-input key; a newer worker under an older orchestrator gets none and records
+  `canary_uses: null`, `canary_reuse_exceeded: null` (unknown, not "within"). The orchestrator
+  counts existing `finetune_jobs` rows, so the first job after the deploy on a split that already
+  judged more than `HELIX_GATE_MAX_CANARY_USES` (default 5) candidates warns at once. That is
+  intended: the operator curates a new canary split. Jobs that never finalize (a cancelled run, a
+  failed dispatch, a dead worker) stay `pending` and keep counting. The CLI counts only jobs that
+  recorded a `canary_sha256`, so its count starts at 1 on an existing `--db`.
+- **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
+  phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
+  (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
+  creation is best-effort). A redelivered task that judges twice counts once. Two jobs created at
+  the same instant can share a count: the count and the INSERT are separate statements with no
+  lock. An exact count would take `pg_advisory_xact_lock(hashtext(eval_split))` in one
+  transaction; not done, since the count only warns.
 
 ### The promotion gate promoted on any positive mean
 
