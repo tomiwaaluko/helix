@@ -5,6 +5,57 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.3: canary reuse accounting)
+
+**Timestamp:** 2026-12-16 14:18 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+2ebd301 Count how often a canary has judged a candidate (S3.3)
+```
+```
+On branch fm/helix-canary-reuse
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S3.3. Done; one PR against master for review.
+
+**What shipped:**
+- `GateConfig.max_canary_uses` (`HELIX_GATE_MAX_CANARY_USES`, default 5). `promote_candidate`
+  takes `canary_uses` and `canary_sha256` and records them in `metrics.gate` with
+  `max_canary_uses` and `canary_reuse_exceeded` (`null` when the count is unknown). Past the
+  limit it logs a warning; the decision is computed before and never changes (per the
+  decisions file: warn, never refuse or archive on reuse).
+- Orchestrator: `CreateFinetuneJob` counts earlier `finetune_jobs` on the same `eval_split`
+  whose status is not `failed`, `no_failures` or `no_triplets`, and the handler sends
+  `canary_uses` (count + 1) in the task input. `FinetuneJob.CanaryUses` is `json:"-"`, so the
+  REST shape is unchanged. The worker reads it, hashes the eval split file, and the fields reach
+  `embedding_jobs.metrics` through the existing `gate` passthrough.
+- CLI: counts earlier jobs in its SQLite `--db` whose `metrics.gate.canary_sha256` matches
+  the eval file (`SqliteStore.count_canary_uses`); the CLI takes a path, not a split name.
+- Docs: README, `docs/PROJECT.md`, `docs/data-model.md`, CHANGELOG, ISSUES rollout note.
+
+**Evidence:** worker suite 317 passed; ruff, `mypy --strict`, the holdout check, gofmt,
+`go vet` (also `-tags integration`) and `go test ./cmd/... ./internal/... ./gen/...` are clean.
+Twelve Python mutations and two Go mutations (archive on reuse, no warning, `>=` for `>`, unknown
+count reported as within, env var not read, worker/CLI not passing the count or hash, the handler
+not reading it, the CLI off by one, the wrong JSON path, the task input missing the count, the REST response gaining it) each
+fail a test. **Not run:** the new Postgres store test
+`TestCreateFinetuneJob_CountsCanaryUsesPerEvalSplit` (no Docker or Postgres here; it compiles),
+`golangci-lint`, and anything against the real model, a live Qdrant or MinIO.
+
+**What's next:** run `make test-store` on a machine with the dev stack to exercise the count
+query.
+
+**Open questions / gotchas:**
+- Concurrency: in-flight jobs count, so jobs queued together see each other; two created at the
+  same instant can share a count. Jobs that never finalize (cancelled run, failed dispatch, dead
+  worker) stay `pending` and keep counting. Warn-only, so erring high is the safe side.
+- The orchestrator counts by split name, so a renamed copy of a canary starts again at 1; the
+  recorded sha256 lets a reviewer spot it. The CLI counts by content.
+
+---
+
 ## 2026-12-16 — Devin → next session (S3.2: review fixes on PR 18)
 
 **Timestamp:** 2026-12-16 01:16 EST
