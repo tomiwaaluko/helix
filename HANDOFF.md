@@ -5,6 +5,59 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.1: review fixes on PR 17)
+
+**Timestamp:** 2026-12-16 00:49 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e5fca98 Document where the gate decision is stored
+```
+```
+On branch fm/helix-paired-gate
+Your branch is ahead of 'origin/fm/helix-paired-gate' by 2 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 1 to 3 on https://github.com/tomiwaaluko/helix/pull/17. Done.
+
+**What shipped:**
+- **(1)** `store.FinetuneTaskOutput` gains `reason`, `gate`, `paired` and `deltas`.
+  `CompleteTask` copies them into `embedding_jobs.metrics` (`embeddingJobMetrics`). There is no
+  schema change. `finetune_jobs` has no metrics column, so the decision lives in the linked
+  embedding job. README, `docs/PROJECT.md`, `docs/data-model.md` (the `metrics` shape) and
+  CHANGELOG now say what is really stored.
+- **(2)** New tests:
+  - a promote-level, 30-question, mean-positive canary that must archive with
+    `not_significant` and no alias swap;
+  - the CLI full loop runs with `HELIX_GATE_ALPHA=0.05`;
+  - the CLI refuses an invalid gate before doing any work.
+- **(3)** `min_effect` must lie in (-1, 1), which rejects nan and inf. Env parse errors name
+  the variable.
+- **(7)** The CLI prints the CI level with `:g`, so alpha 0.025 shows as 97.5%.
+
+**Evidence:**
+- Worker suite: 298 passed. Go: `go test ./cmd/... ./internal/... ./gen/...` all ok.
+- Ruff, `mypy --strict`, gofmt and `go vet` are clean.
+- Each of the reviewer's surviving mutations now fails at least one test: the mean rule,
+  `reason` always set to `canary_too_small`, the CLI dropping `gate=`, the CLI using
+  `GateConfig()`, and the old two-key metrics map in `CompleteTask`.
+- Go ran from the worktree's gitignored `.scratch/go` toolchain, with `GOCACHE` and `GOPATH`
+  under `.scratch`. `golangci-lint` is not available here; CI runs it.
+
+**What's next:** S3.2 (regression budget), S3.3 (canary reuse).
+
+**Open questions / gotchas:**
+- Not done: findings 4 (no question ids in `deltas`; S3.2's per-signature budget will need
+  them), 5 (the bootstrap runs on the event loop, 2 s at n=500) and 6 (questions with no gold
+  count toward `min_n`).
+- Plan section 6, item 4 puts the CI, p and flips in `metrics.gate`. They are in
+  `metrics.paired`, and `metrics.gate` holds the rule, checks and verdict.
+
+---
+
 ## 2026-12-16 — Devin → next session (S3.1: paired significance gate)
 
 **Timestamp:** 2026-12-16 00:25 EST
