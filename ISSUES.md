@@ -225,14 +225,20 @@
   (`converting Decimal to *float64 is unsupported`). The ClickHouse integration tests already
   failed against a real server, but nothing ran them, and they discarded writer logs, so a
   rejected row looked like "0 rows" (and async inserts made even the spans test flaky).
-- **Fix:** `RetrievalRow` carries all table columns; `LlmCallRow.CostUSD` is a `decimal.Decimal`
-  parsed from the span's `cost_usd` string; `ListLlmCalls` selects `toFloat64(cost_usd)`. No
-  schema change.
+- **Fix:** the retrievals insert names its columns, so `gold_passage_id`/`recall_at_k` take their
+  table DEFAULTs; `LlmCallRow.CostUSD` is a `decimal.Decimal` parsed from the span's `cost_usd`
+  string and rounded to 6 decimals (clickhouse-go truncates extra digits, so `2.9999999e-06`
+  stored as `0.000002`); `ListLlmCalls` selects `toFloat64(cost_usd)`. No schema change.
 - **Guard:** the `clickhouse` CI job runs `go test -tags integration ./internal/clickhouse/...`
   against ClickHouse 24.3. The round-trip tests fail on any writer error log and poll for
-  async-inserted rows; `TestLlmCallWriter_RoundTrip` checks `cost_usd` survives the round trip.
-- **Watch for:** a new column, or a Go type that does not match the column type, in a writer
-  row struct: the error shows only in the collector log, never to the span sender.
+  async-inserted rows; `TestLlmCallWriter_RoundTrip` checks a 6-decimal `cost_usd` survives the
+  round trip; `TestExport_LlmCallSpan_RoundsCostToSixDecimals` covers the rounding. The tests
+  catch client-side append/send errors only: with `wait_for_async_insert=0` a row the server
+  rejects later is never logged.
+- **Watch for:** a Go type that does not match the column type in a writer row struct, or a new
+  column without a DEFAULT that the writer does not send: the error shows only in the collector
+  log, never to the span sender. Open: `recall_at_k` is never computed (DEFAULT 0), so
+  `/retrievals` colors every row red; fixing that needs a schema or API/web change.
 
 ### Trace view presigned any `s3://` attribute value, in any bucket
 

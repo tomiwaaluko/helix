@@ -191,7 +191,7 @@ func parseLlmCallRow(sr chwriter.SpanRow, attrs map[string]string, span *tracev1
 	}
 	var costUSD decimal.Decimal
 	if v, err := decimal.NewFromString(attrs["cost_usd"]); err == nil {
-		costUSD = v
+		costUSD = v.Round(6) // cost_usd is Decimal(10, 6); clickhouse-go would truncate the rest
 	}
 	var durationMs uint32
 	end := span.GetEndTimeUnixNano()

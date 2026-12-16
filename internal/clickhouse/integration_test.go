@@ -150,7 +150,7 @@ func TestLlmCallWriter_RoundTrip(t *testing.T) {
 		PromptTokens:     512,
 		CompletionTokens: 128,
 		TotalTokens:      640,
-		CostUSD:          decimal.RequireFromString("0.003"),
+		CostUSD:          decimal.RequireFromString("0.000003"),
 		StartTime:        time.Now().UTC(),
 		DurationMs:       1500,
 		Status:           "ok",
@@ -175,8 +175,8 @@ func TestLlmCallWriter_RoundTrip(t *testing.T) {
 	if got.TotalTokens != 640 {
 		t.Errorf("TotalTokens: got %d, want 640", got.TotalTokens)
 	}
-	if got.CostUSD != 0.003 {
-		t.Errorf("CostUSD: got %v, want 0.003", got.CostUSD)
+	if got.CostUSD != 0.000003 {
+		t.Errorf("CostUSD: got %v, want 0.000003", got.CostUSD)
 	}
 }
 

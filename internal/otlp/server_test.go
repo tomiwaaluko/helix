@@ -375,6 +375,37 @@ func TestExport_LlmCallSpan_CallsLlmCallSink(t *testing.T) {
 	}
 }
 
+// cost_usd is Decimal(10, 6) and clickhouse-go truncates extra digits, so the collector rounds.
+func TestExport_LlmCallSpan_RoundsCostToSixDecimals(t *testing.T) {
+	cases := []struct{ sent, want string }{
+		{"1.5e-05", "0.000015"},
+		{"2.9999999e-06", "0.000003"},
+		{"4e-07", "0"},
+		{"6e-07", "0.000001"},
+		{"", "0"},
+		{"not-a-number", "0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.sent, func(t *testing.T) {
+			lcSink := &captureLlmCallSink{}
+			srv := otlpserver.NewServer(&captureSink{}, discardLog()).WithLlmCalls(lcSink)
+			req := retrievalSpanReq("llm_call", []*commonv1.KeyValue{
+				stringAttr("kind", "llm"),
+				stringAttr("cost_usd", tc.sent),
+			})
+			if _, err := srv.Export(context.Background(), req); err != nil {
+				t.Fatalf("Export: %v", err)
+			}
+			if len(lcSink.rows) != 1 {
+				t.Fatalf("want 1 llm call row, got %d", len(lcSink.rows))
+			}
+			if got, want := lcSink.rows[0].CostUSD, decimal.RequireFromString(tc.want); !got.Equal(want) {
+				t.Errorf("CostUSD: want %s, got %s", want, got)
+			}
+		})
+	}
+}
+
 func TestExport_NonLlmSpan_DoesNotCallLlmCallSink(t *testing.T) {
 	sink := &captureSink{}
 	rsink := &captureRetrievalSink{}
