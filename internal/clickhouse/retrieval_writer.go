@@ -26,6 +26,8 @@ type RetrievalRow struct {
 	Retriever      string        `ch:"retriever"`
 	TopK           uint32        `ch:"top_k"`
 	Results        []ResultTuple `ch:"results"`
+	GoldPassageID  string        `ch:"gold_passage_id"`
+	RecallAtK      uint8         `ch:"recall_at_k"`
 	StartTime      time.Time     `ch:"start_time"`
 	DurationMs     uint32        `ch:"duration_ms"`
 }

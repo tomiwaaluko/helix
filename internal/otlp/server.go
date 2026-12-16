@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/shopspring/decimal"
 	collectorv1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
@@ -188,8 +189,8 @@ func parseLlmCallRow(sr chwriter.SpanRow, attrs map[string]string, span *tracev1
 	if v, err := strconv.ParseUint(attrs["completion_tokens"], 10, 32); err == nil {
 		completionTokens = uint32(v)
 	}
-	var costUSD float64
-	if v, err := strconv.ParseFloat(attrs["cost_usd"], 64); err == nil {
+	var costUSD decimal.Decimal
+	if v, err := decimal.NewFromString(attrs["cost_usd"]); err == nil {
 		costUSD = v
 	}
 	var durationMs uint32

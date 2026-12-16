@@ -4,13 +4,15 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 func sampleLlmCallRows() []LlmCallRow {
 	return []LlmCallRow{
 		{TraceID: "t1", SpanID: "s1", RunID: "r1", Provider: "anthropic",
 			Model: "claude-sonnet-4-20250514", PromptTokens: 100, CompletionTokens: 50,
-			TotalTokens: 150, CostUSD: 0.001, StartTime: time.Now().UTC(), DurationMs: 500, Status: "ok"},
+			TotalTokens: 150, CostUSD: decimal.RequireFromString("0.001"), StartTime: time.Now().UTC(), DurationMs: 500, Status: "ok"},
 	}
 }
 

@@ -12,13 +12,13 @@ package clickhouse_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/shopspring/decimal"
 
 	ch "github.com/tomiwaaluko/helix/internal/clickhouse"
 )
@@ -44,8 +44,35 @@ func openTestConn(t *testing.T) driver.Conn {
 	return conn
 }
 
-func silentLog() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
+// failOnErrorLog returns a logger that fails the test on any error record. The async
+// writers only log flush errors, so without this a rejected row reads as "0 rows".
+func failOnErrorLog(t *testing.T) *slog.Logger {
+	t.Helper()
+	return slog.New(slog.NewTextHandler(testLogWriter{t}, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+type testLogWriter struct{ t *testing.T }
+
+func (w testLogWriter) Write(p []byte) (int, error) {
+	w.t.Errorf("writer logged an error: %s", p)
+	return len(p), nil
+}
+
+// eventually polls read until it returns rows: the connection inserts with
+// async_insert=1 and wait_for_async_insert=0, so rows are not visible right after Stop.
+func eventually[T any](t *testing.T, read func() ([]T, error)) []T {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows, err := read()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if len(rows) > 0 || time.Now().After(deadline) {
+			return rows
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // runID returns a unique run ID for the test to avoid cross-test row pollution.
@@ -60,7 +87,7 @@ func TestRetrievalWriter_RoundTrip(t *testing.T) {
 	ctx := context.Background()
 	rid := runID("ret")
 
-	w := ch.NewRetrievalWriter(conn, silentLog())
+	w := ch.NewRetrievalWriter(conn, failOnErrorLog(t))
 	w.Start(context.Background())
 	w.Write(ch.RetrievalRow{
 		TraceID:    "trace-itest",
@@ -76,10 +103,7 @@ func TestRetrievalWriter_RoundTrip(t *testing.T) {
 	w.Stop() // closes channel → drains → flushes to ClickHouse
 
 	r := ch.NewRetrievalReader(conn)
-	rows, err := r.ListRetrievals(ctx, rid)
-	if err != nil {
-		t.Fatalf("ListRetrievals: %v", err)
-	}
+	rows := eventually(t, func() ([]ch.RetrievalQueryRow, error) { return r.ListRetrievals(ctx, rid) })
 	if len(rows) != 1 {
 		t.Fatalf("got %d rows, want 1", len(rows))
 	}
@@ -115,7 +139,7 @@ func TestLlmCallWriter_RoundTrip(t *testing.T) {
 	ctx := context.Background()
 	rid := runID("llm")
 
-	w := ch.NewLlmCallWriter(conn, silentLog())
+	w := ch.NewLlmCallWriter(conn, failOnErrorLog(t))
 	w.Start(context.Background())
 	w.Write(ch.LlmCallRow{
 		TraceID:          "trace-itest",
@@ -126,7 +150,7 @@ func TestLlmCallWriter_RoundTrip(t *testing.T) {
 		PromptTokens:     512,
 		CompletionTokens: 128,
 		TotalTokens:      640,
-		CostUSD:          0.003,
+		CostUSD:          decimal.RequireFromString("0.003"),
 		StartTime:        time.Now().UTC(),
 		DurationMs:       1500,
 		Status:           "ok",
@@ -134,10 +158,7 @@ func TestLlmCallWriter_RoundTrip(t *testing.T) {
 	w.Stop()
 
 	r := ch.NewLlmCallReader(conn)
-	rows, err := r.ListLlmCalls(ctx, rid)
-	if err != nil {
-		t.Fatalf("ListLlmCalls: %v", err)
-	}
+	rows := eventually(t, func() ([]ch.LlmCallQueryRow, error) { return r.ListLlmCalls(ctx, rid) })
 	if len(rows) != 1 {
 		t.Fatalf("got %d rows, want 1", len(rows))
 	}
@@ -153,6 +174,9 @@ func TestLlmCallWriter_RoundTrip(t *testing.T) {
 	}
 	if got.TotalTokens != 640 {
 		t.Errorf("TotalTokens: got %d, want 640", got.TotalTokens)
+	}
+	if got.CostUSD != 0.003 {
+		t.Errorf("CostUSD: got %v, want 0.003", got.CostUSD)
 	}
 }
 
@@ -256,7 +280,7 @@ func TestBatchWriter_RoundTrip(t *testing.T) {
 	traceID := runID("trace")
 	now := time.Now().UTC()
 
-	w := ch.NewBatchWriter(conn, silentLog())
+	w := ch.NewBatchWriter(conn, failOnErrorLog(t))
 	w.Start(context.Background())
 	w.Write(ch.SpanRow{
 		TraceID:   traceID,
@@ -274,10 +298,7 @@ func TestBatchWriter_RoundTrip(t *testing.T) {
 	w.Stop()
 
 	r := ch.NewSpanReader(conn)
-	spans, err := r.GetTraceSpans(ctx, traceID)
-	if err != nil {
-		t.Fatalf("GetTraceSpans: %v", err)
-	}
+	spans := eventually(t, func() ([]ch.SpanRow, error) { return r.GetTraceSpans(ctx, traceID) })
 	if len(spans) != 1 {
 		t.Fatalf("got %d spans, want 1", len(spans))
 	}

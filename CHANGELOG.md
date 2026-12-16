@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Fix: the collector writes retrieval and LLM-call rows again.** Every row was rejected before
+  it reached ClickHouse (`retrievals` lacked `gold_passage_id`/`recall_at_k` in the Go row;
+  `cost_usd` was a `float64` for a `Decimal(10, 6)` column), so `/retrievals`, `/llm-calls` and
+  the miner saw nothing. `GET /llm-calls` also could not scan `cost_usd`; it now reads it as a
+  float. No schema change. A new `clickhouse` CI job runs the ClickHouse integration tests, which
+  now fail on any writer error. `github.com/shopspring/decimal` (already in the module graph via
+  clickhouse-go) is now a direct dependency.
+
 - **Security: presigning is scoped, and S3 credentials have no fallback.** The trace endpoint
   presigns a span attribute only when its key ends in `_uri` and the value is
   `s3://<S3_BUCKET_BLOBS>/` with a key under `YYYY/MM/DD/` or `artifacts/` (what the worker

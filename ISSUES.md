@@ -211,6 +211,29 @@
 
 ## Pipeline / design traps
 
+### Collector dropped every retrieval and LLM-call row; the integration tests hid it
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** spans reached ClickHouse but `retrievals` and `llm_calls` stayed empty, so
+  `/retrievals`, `/llm-calls` and the ClickHouse miner had no input. The collector logged
+  `missing destination name "gold_passage_id" in *clickhouse.RetrievalRow` and
+  `converting float64 to Decimal(10, 6) is unsupported`.
+- **Root cause:** `INSERT INTO <table>` with no column list makes clickhouse-go expect every
+  non-materialized column, and `RetrievalRow` had no `gold_passage_id`/`recall_at_k` fields.
+  clickhouse-go appends and scans `Decimal` only as `decimal.Decimal` (or string), not
+  `float64`, so `cost_usd` failed on write and, once written, on read
+  (`converting Decimal to *float64 is unsupported`). The ClickHouse integration tests already
+  failed against a real server, but nothing ran them, and they discarded writer logs, so a
+  rejected row looked like "0 rows" (and async inserts made even the spans test flaky).
+- **Fix:** `RetrievalRow` carries all table columns; `LlmCallRow.CostUSD` is a `decimal.Decimal`
+  parsed from the span's `cost_usd` string; `ListLlmCalls` selects `toFloat64(cost_usd)`. No
+  schema change.
+- **Guard:** the `clickhouse` CI job runs `go test -tags integration ./internal/clickhouse/...`
+  against ClickHouse 24.3. The round-trip tests fail on any writer error log and poll for
+  async-inserted rows; `TestLlmCallWriter_RoundTrip` checks `cost_usd` survives the round trip.
+- **Watch for:** a new column, or a Go type that does not match the column type, in a writer
+  row struct: the error shows only in the collector log, never to the span sender.
+
 ### Trace view presigned any `s3://` attribute value, in any bucket
 
 - **Date / session:** 2026-12-15, Devin

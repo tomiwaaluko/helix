@@ -7,24 +7,26 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/shopspring/decimal"
 )
 
 // LlmCallRow is a single row written to the llm_calls table.
+// CostUSD is a decimal.Decimal because clickhouse-go cannot append a float64 to Decimal(10, 6).
 type LlmCallRow struct {
-	TraceID          string    `ch:"trace_id"`
-	SpanID           string    `ch:"span_id"`
-	RunID            string    `ch:"run_id"`
-	Provider         string    `ch:"provider"`
-	Model            string    `ch:"model"`
-	PromptTokens     uint32    `ch:"prompt_tokens"`
-	CompletionTokens uint32    `ch:"completion_tokens"`
-	TotalTokens      uint32    `ch:"total_tokens"`
-	CostUSD          float64   `ch:"cost_usd"`
-	StartTime        time.Time `ch:"start_time"`
-	DurationMs       uint32    `ch:"duration_ms"`
-	Status           string    `ch:"status"`
-	PromptURI        string    `ch:"prompt_uri"`
-	CompletionURI    string    `ch:"completion_uri"`
+	TraceID          string          `ch:"trace_id"`
+	SpanID           string          `ch:"span_id"`
+	RunID            string          `ch:"run_id"`
+	Provider         string          `ch:"provider"`
+	Model            string          `ch:"model"`
+	PromptTokens     uint32          `ch:"prompt_tokens"`
+	CompletionTokens uint32          `ch:"completion_tokens"`
+	TotalTokens      uint32          `ch:"total_tokens"`
+	CostUSD          decimal.Decimal `ch:"cost_usd"`
+	StartTime        time.Time       `ch:"start_time"`
+	DurationMs       uint32          `ch:"duration_ms"`
+	Status           string          `ch:"status"`
+	PromptURI        string          `ch:"prompt_uri"`
+	CompletionURI    string          `ch:"completion_uri"`
 }
 
 // LlmCallWriter buffers LlmCallRows and flushes them to ClickHouse periodically.
