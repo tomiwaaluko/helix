@@ -38,6 +38,9 @@ from helix.rag.miner.miner import FailureCase, mine_from_clickhouse
 from helix.rag.promotion.backends import build_promotion_backends
 from helix.rag.promotion.lock import promotion_lock
 from helix.rag.promotion.promote import (
+    DEFAULT_GATE_CONFIG,
+    GateConfig,
+    PromoteConfig,
     PromoteResult,
     candidate_collection,
     promote_candidate,
@@ -174,6 +177,7 @@ async def _promote_job(
     checkpoint_uri: str | None,
     redis: Redis | None,
     span_logger: SpanLogger,
+    gate: GateConfig,
 ) -> PromoteResult:
     """Canary-evaluate and maybe promote. The canary models live only in this frame."""
     from helix.cli import _build_candidate_embedder, _build_reranker, _build_resolver
@@ -210,6 +214,7 @@ async def _promote_job(
                 job_id=job_id,
                 checkpoint_uri=checkpoint_uri,
                 adapter=adapter,
+                config=PromoteConfig(gate=gate),
                 index_fn=index_fn,
                 retrieve_fn=retrieve_fn,
                 active_alias=corpus_alias,
@@ -240,6 +245,7 @@ async def _run_finetune_job(
     data: DataPaths,
     redis: Redis | None = None,
     span_logger: SpanLogger,
+    gate: GateConfig = DEFAULT_GATE_CONFIG,
 ) -> dict[str, Any]:
     """Run the mine → train → promote pipeline for a production finetune job.
 
@@ -332,6 +338,7 @@ async def _run_finetune_job(
                 checkpoint_uri=artifact_uri,
                 redis=redis,
                 span_logger=span_logger,
+                gate=gate,
             )
         except BaseException as exc:
             # The traceback pins _promote_job's frame and with it the canary models.
@@ -364,8 +371,9 @@ async def _run_finetune_job(
     }
     if artifact_uri is not None:
         result["artifact_uri"] = artifact_uri
-    if "reason" in promote_result.metrics:
-        result["reason"] = promote_result.metrics["reason"]
+    for key in ("reason", "gate", "paired", "deltas"):  # why it promoted or archived
+        if key in promote_result.metrics:
+            result[key] = promote_result.metrics[key]
     return result
 
 
@@ -411,6 +419,10 @@ def main(
     # Resolved once here, so neither a relative variable nor a later CWD moves them.
     data = DataPaths.resolve(data_dir, bm25=bm25_path, corpus=corpus_path, models=models_dir)
     try:
+        gate = GateConfig.from_env()  # a bad value fails here, not after hours of training
+    except ValueError as exc:
+        raise click.ClickException(f"promotion gate: {exc}") from exc
+    try:
         asyncio.run(
             _run(
                 orchestrator=orchestrator,
@@ -422,6 +434,7 @@ def main(
                 top_k=top_k,
                 model=model,
                 data=data,
+                gate=gate,
             )
         )
     except (FileNotFoundError, BlobStoreConfigError) as exc:  # startup misconfig: one line
@@ -439,6 +452,7 @@ async def _run(
     top_k: int,
     model: str | None,
     data: DataPaths,
+    gate: GateConfig,
 ) -> None:
     span_logger = SpanLogger()
     # No-op when unset; export failures (collector down) are dropped off the event loop.
@@ -494,6 +508,7 @@ async def _run(
             data=data,
             redis=redis,
             span_logger=span_logger,
+            gate=gate,
         )
 
     async with RemoteEngine(

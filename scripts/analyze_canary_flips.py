@@ -1,9 +1,9 @@
 """Per-question flip analysis + paired significance test for a promotion canary.
 
-The promotion canary (`promote_candidate`) reports only bootstrapped CIs for the
-*before* and *after* means — it does not persist per-question scores, and it tests
-each arm independently rather than the paired delta. That makes a single positive
-run hard to trust: a +0.09 mean lift could be a handful of lucky questions.
+The promotion gate (`promote_candidate`) decides on these same paired statistics
+(`helix.rag.promotion.stats`) at its level `alpha` and records them in the job's
+`metrics`. This script recomputes them offline from a candidate collection, at a
+95% interval, for analysis outside a job.
 
 This script re-runs the **identical** hybrid retrieval the canary used (it mirrors
 `helix.rag.promotion.backends.build_promotion_backends`) over the canary split, scores both arms
@@ -28,13 +28,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import random
 import statistics
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "worker"))
+
+from helix.rag.promotion.stats import (  # noqa: E402  (needs the sys.path entry above)
+    flip_counts,
+    paired_bootstrap_ci,
+    sign_test_p,
+)
 
 QDRANT_PATH = ROOT / "data" / "qdrant"
 
@@ -53,47 +58,6 @@ def recall_at_k(retrieved: list[str], gold: set[str], k: int) -> float:
     if not gold:
         return 0.0
     return len(gold & set(retrieved[:k])) / len(gold)
-
-
-def paired_bootstrap_ci(
-    deltas: list[float], *, samples: int, seed: int, alpha: float = 0.05
-) -> dict[str, float]:
-    """Bootstrap the mean of the *paired* per-question deltas (resample questions)."""
-    n = len(deltas)
-    mean = statistics.fmean(deltas)
-    if n < 2:
-        return {"mean": mean, "ci_low": mean, "ci_high": mean, "p_gt_0": 1.0, "n": n}
-    rng = random.Random(seed)
-    boot = sorted(
-        sum(deltas[rng.randrange(n)] for _ in range(n)) / n for _ in range(samples)
-    )
-    ci_low = boot[int((alpha / 2) * samples)]
-    ci_high = boot[min(int((1 - alpha / 2) * samples), samples - 1)]
-    # Fraction of bootstrap resamples with mean delta <= 0 (one-sided bootstrap p-value).
-    p_le_0 = sum(1 for b in boot if b <= 0.0) / samples
-    return {
-        "mean": mean,
-        "ci_low": ci_low,
-        "ci_high": ci_high,
-        "p_le_0": p_le_0,
-        "n": n,
-    }
-
-
-def sign_test_p(improved: int, regressed: int) -> float:
-    """Two-sided exact binomial sign test p-value over questions that moved."""
-    n = improved + regressed
-    if n == 0:
-        return 1.0
-    k = min(improved, regressed)
-
-    def comb(a: int, b: int) -> int:
-        from math import comb as _c
-
-        return _c(a, b)
-
-    tail = sum(comb(n, i) for i in range(0, k + 1)) / (2**n)
-    return min(1.0, 2 * tail)
 
 
 async def retrieve_scores(
@@ -164,16 +128,13 @@ async def run(args: argparse.Namespace) -> None:
     base_mean = statistics.fmean(base)
     cand_mean = statistics.fmean(cand)
 
-    # Flip categories (recall is fractional for multi-gold questions).
-    miss_to_hit = sum(
-        1 for b, c in zip(base, cand, strict=True) if b == 0.0 and c > 0.0
+    flips = flip_counts(base, cand)
+    improved, regressed, unchanged = (
+        flips["improved"],
+        flips["regressed"],
+        flips["unchanged"],
     )
-    hit_to_miss = sum(
-        1 for b, c in zip(base, cand, strict=True) if b > 0.0 and c == 0.0
-    )
-    improved = sum(1 for d in deltas if d > 1e-9)
-    regressed = sum(1 for d in deltas if d < -1e-9)
-    unchanged = sum(1 for d in deltas if abs(d) <= 1e-9)
+    miss_to_hit, hit_to_miss = flips["miss_to_hit"], flips["hit_to_miss"]
 
     ci = paired_bootstrap_ci(deltas, samples=args.bootstrap, seed=args.seed)
     sign_p = sign_test_p(improved, regressed)

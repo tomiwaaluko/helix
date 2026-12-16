@@ -37,6 +37,9 @@ _EXAMPLE = Example(
     },
 )
 
+# The smallest canary the default gate (min_n=30) will judge; each question flips Miss->Hit.
+_CANARY = [_EXAMPLE] * 30
+
 _EXAMPLE_NO_GOLD = Example(
     id="ex_002",
     input={"question": "Unknown?"},
@@ -150,7 +153,7 @@ async def test_promote_candidate_promoted_when_candidate_better(
         result = await promote_candidate(
             "ckpt",
             "corpus.jsonl",
-            [_EXAMPLE],
+            _CANARY,
             "job-1",
             checkpoint_uri="ckpt",
             adapter=adapter,  # type: ignore[arg-type]
@@ -255,7 +258,7 @@ async def test_promote_candidate_updates_job_on_promotion(tmp_path: Path) -> Non
         await promote_candidate(
             "ckpt",
             "corpus.jsonl",
-            [_EXAMPLE],
+            _CANARY,
             "job-1",
             checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
@@ -320,7 +323,16 @@ async def test_promote_candidate_metrics_structure(tmp_path: Path) -> None:
     finally:
         await store.__aexit__(None, None, None)
 
-    assert set(result.metrics.keys()) == {"before", "after", "delta_mean"}
+    assert set(result.metrics.keys()) == {
+        "before",
+        "after",
+        "delta_mean",
+        "gate",
+        "paired",
+        "deltas",
+        "reason",
+    }
+    assert result.metrics["reason"] == "canary_too_small"  # one question, min_n=30
     for key in ("before", "after"):
         ci = result.metrics[key]
         assert "mean" in ci
@@ -428,7 +440,7 @@ async def test_promote_candidate_without_store_evaluates_and_swaps_given_alias()
     result = await promote_candidate(
         "ckpt",
         "corpus.jsonl",
-        [_EXAMPLE],
+        _CANARY,
         "job-3",
         checkpoint_uri="ckpt",
         adapter=adapter,  # type: ignore[arg-type]
@@ -438,7 +450,7 @@ async def test_promote_candidate_without_store_evaluates_and_swaps_given_alias()
     )
 
     assert result.status == "promoted"
-    assert seen == ["corpus.bright.active", coll]
+    assert seen == ["corpus.bright.active"] * 30 + [coll] * 30
     assert adapter.aliases == {"corpus.bright.active": coll}
 
 
@@ -450,7 +462,7 @@ async def test_promote_candidate_without_a_loadable_checkpoint_archives() -> Non
     result = await promote_candidate(
         "ckpt",
         "corpus.jsonl",
-        [_EXAMPLE],
+        _CANARY,
         "job-4",
         checkpoint_uri=None,
         adapter=adapter,  # type: ignore[arg-type]

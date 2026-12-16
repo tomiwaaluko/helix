@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Change: the promotion gate requires a significant paired lift (S3.1).** A candidate used to
+  promote on any positive mean recall@10 difference. It now promotes only when all of these hold
+  at one test level `alpha` (default 0.10): at least `min_n` canary questions (default 30), the
+  paired bootstrap `1 - alpha` CI's low end above `min_effect` (default 0.0), and more questions
+  improved than regressed with an exact two-sided sign-test p below `alpha`. Expect fewer
+  promotions: a mean-positive but non-significant candidate and any canary under 30 questions now
+  archive (`reason: not_significant` or `canary_too_small`). The recorded BRIGHT B3, B4 (p=0.052)
+  and B5 canaries all still promote. Configure with `HELIX_GATE_ALPHA`, `HELIX_GATE_MIN_N` and
+  `HELIX_GATE_MIN_EFFECT` (worker and CLI; a bad value fails at startup). `metrics` gains `gate`
+  (rule, parameters, each check, verdict), `paired` (CI, bootstrap and sign-test p, flips) and
+  `deltas`, and the finetune worker's task output carries them with `reason` (the orchestrator
+  still copies only the before/after means into `embedding_jobs.metrics`). The bootstrap now
+  uses 10k resamples. The statistics moved to
+  `helix.rag.promotion.stats`; `scripts/analyze_canary_flips.py` imports them and its output is
+  unchanged.
+
 - **Fix: serving uses the promoted embedder (S2.4).** After a promotion, research workers and
   `helix eval`/`run` embed queries with the candidate checkpoint the alias now points at, within
   a 60 s cache TTL, and search that concrete collection. Rolling the alias back restores the base

@@ -17,6 +17,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import helix.otel as otel_module
+from helix.rag.promotion.promote import GateConfig
 from helix.rag.retriever import _emit_retrieval_otel
 from helix.runtime.context import TaskMeta, current_task_meta
 from helix.runtime.remote_engine import RemoteEngine
@@ -148,6 +149,7 @@ async def test_worker_start_configures_otel_and_flushes_on_sigterm(
                 top_k=10,
                 model=None,
                 data=MagicMock(),
+                gate=GateConfig(),
             )
         assert signal.getsignal(signal.SIGTERM) is signal.default_int_handler
     finally:

@@ -292,7 +292,9 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         Path("train.jsonl").write_text(
             "\n".join(json.dumps(e) for e in _TRAIN_DATASET), encoding="utf-8"
         )
-        Path("eval.jsonl").write_text("\n".join(json.dumps(e) for e in _DATASET), encoding="utf-8")
+        # 30 canary questions: the default gate's min_n; half of them flip Miss->Hit.
+        canary = "\n".join(json.dumps(e) for e in _DATASET * 15)
+        Path("eval.jsonl").write_text(canary, encoding="utf-8")
         _patch_factories(monkeypatch)
         captured = _patch_finetune_backends(monkeypatch)
 
@@ -347,6 +349,7 @@ def test_cli_finetune_full_loop(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         assert result.exit_code == 0, result.output
         assert "promoted" in result.output
+        assert "gate passed: paired 90% CI" in result.output
         assert captured["trained"] is True
         # At least one failure (the missed d3 gold) became a training triplet.
         assert captured["n_triplets"] >= 1

@@ -43,6 +43,7 @@ from helix.rag.indexer import IndexResult, index_corpus
 from helix.rag.miner.miner import mine_failures, mine_from_clickhouse, to_store_row
 from helix.rag.promotion.backends import build_promotion_backends
 from helix.rag.promotion.promote import (
+    GateConfig,
     PromoteConfig,
     candidate_collection,
     promote_candidate,
@@ -710,7 +711,11 @@ def finetune(
         os.environ["HELIX_LLM_CACHE"] = "0"
     scorer_map = _resolve_scorers(scorers)
     train_config = TrainConfig(lr=lr, batch_size=batch_size, epochs=epochs, seed=seed)
-    promote_config = PromoteConfig(top_k=top_k, seed=seed)
+    try:
+        gate = GateConfig.from_env()
+    except ValueError as exc:
+        raise click.ClickException(f"promotion gate: {exc}") from exc
+    promote_config = PromoteConfig(top_k=top_k, seed=seed, gate=gate)
     logger = _span_logger(spans)
     result = asyncio.run(
         _finetune(
@@ -745,6 +750,14 @@ def finetune(
         after = result.metrics["after"]["mean"]
         delta = result.metrics["delta_mean"]
         click.echo(f"  recall@{top_k}: {before:.4f} → {after:.4f} (Δ {delta:+.4f})")
+        paired, verdict = result.metrics["paired"], result.metrics["gate"]
+        click.echo(
+            f"  gate {'passed' if verdict['passed'] else 'failed'}: "
+            f"paired {1 - verdict['alpha']:.0%} CI "
+            f"[{paired['ci_low']:+.4f}, {paired['ci_high']:+.4f}], "
+            f"sign-test p={paired['sign_test_p']:.4g} "
+            f"({paired['improved']} improved, {paired['regressed']} regressed)"
+        )
     if result.output_dir is not None:
         click.echo(f"  checkpoint: {result.output_dir}")
 

@@ -25,6 +25,40 @@
 
 ## Fine-tune loop
 
+### Before deploying S2.4 (serving uses the promoted embedder): rollout checklist
+
+- **Date / session:** 2026-12-16, Devin (S3.1)
+- **One-time alias reset:** on an install whose alias already points at a candidate promoted
+  before S2.4, the resolver refuses that candidate (no manifest). Point the alias back at the
+  base collection once (the `curl` under "Rollout on existing installs" in "A promotion swapped
+  the alias to vectors that serving queried with the base model" below), then rerun the job to
+  get the candidate back.
+- **S3 required to promote:** a worker without an artifact store (`S3_ENDPOINT` unset) archives
+  every candidate that passes the gate, with `reason: no_artifact_store`. Only the CLI promotes
+  from a local checkpoint dir.
+- **Not yet run for real:** S2.4 is tested with fake encoders and an embedded Qdrant only. It has
+  not run against the real embedding model, a live Qdrant server or MinIO, so the first real
+  promotion is also its first end-to-end check.
+
+### The promotion gate promoted on any positive mean
+
+- **Date / session:** 2026-12-16, Devin (S3.1)
+- **Symptom:** `promote_candidate` swapped the alias whenever `after.mean > before.mean`. One
+  question in 51 moving the right way was enough. The README claimed "statistical significance".
+- **Root cause:** the paired test lived only in `scripts/analyze_canary_flips.py`. The gate
+  bootstrapped each arm separately and never used the CIs.
+- **Fix:** `paired_gate` in `rag/promotion/promote.py`, with the statistics in
+  `rag/promotion/stats.py`. One level `alpha` drives both conditions: a fixed 95% CI next to a
+  sign test at 0.10 would silently veto a p<0.10 result. At alpha 0.05 the borderline B4 canary
+  shows the conditions disagreeing: its 95% CI low is +0.010 but its sign-test p is 0.052. The
+  sign-test condition is directional: a two-sided p<alpha from mostly regressed questions is no
+  lift.
+- **Guard:** `tests/test_promotion_gate.py` runs the gate on the recorded B3/B4/B5 canaries and
+  on each case where the conditions disagree. It also checks that the shared stats reproduce the
+  recorded analysis JSON exactly.
+- **Watch for:** canaries under 30 questions always archive (`canary_too_small`). A sign test
+  needs at least 5 questions that move, all in one direction, to reach p<0.10.
+
 ### A promotion swapped the alias to vectors that serving queried with the base model
 
 - **Date / session:** 2026-12-15, Devin (S2.4)

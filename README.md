@@ -59,7 +59,7 @@ Query ──▶ Retriever (dense+sparse+RRF) ──▶ Reranker ──▶ Agent
 
 1. **Mine:** The failure miner reads the last 14 days of `deep_research` runs from ClickHouse, joins each run's question to its retrievals on `trace_id`, and matches the questions to the job's labelled train split. Each train question whose gold passage was not retrieved becomes a (query, gold passage, hard negatives) triplet. Until label-free mining lands, only labelled train questions that ran through the runtime (e.g. submitted via `POST /api/v1/runs`) can be mined, not arbitrary production traffic.
 2. **Train:** Fine-tune [Nomic Embed v1.5](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5) with InfoNCE loss using sentence-transformers. Checkpoint saved to MinIO.
-3. **Promote:** Index the corpus into a new Qdrant collection with the candidate model, run a canary eval against the held-out hard set, and atomically swap the `corpus.active` alias if recall@10 improves with statistical significance.
+3. **Promote:** Index the corpus into a new Qdrant collection with the candidate model, run a canary eval against the held-out hard set, and atomically swap the `corpus.active` alias only if the per-question recall@10 lift is significant at one test level `alpha` (default 0.10): at least `min_n` canary questions (default 30), the paired bootstrap `1 - alpha` CI's low end above `min_effect` (default 0.0), and more questions improved than regressed with an exact two-sided sign-test p below `alpha`. Set them with `HELIX_GATE_ALPHA`, `HELIX_GATE_MIN_N` and `HELIX_GATE_MIN_EFFECT`. The decision, the paired CI, the p-value, the flips and the per-question deltas are recorded in the job's `metrics`.
 
 ---
 
@@ -122,7 +122,7 @@ Runs the `deep_research` workflow over 100 questions and writes a scored baselin
 make finetune
 ```
 
-Mines retrieval failures from the eval run, fine-tunes the embedding model, runs a canary eval, and promotes if the recall lifts significantly. Requires Qdrant to be running.
+Mines retrieval failures from the eval run, fine-tunes the embedding model, runs a canary eval, and promotes only if the paired recall lift passes the gate above. Requires Qdrant to be running.
 
 ### 5. Start the dashboard
 
