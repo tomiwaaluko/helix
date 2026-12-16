@@ -5,6 +5,53 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.2: regression budget)
+
+**Timestamp:** 2026-12-16 01:04 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5cbf858 Let the promotion gate cap Hit->Miss regressions (S3.2)
+```
+```
+On branch fm/helix-regression-budget
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S3.2. Done; one PR against master for review.
+
+**What shipped:**
+- `GateConfig.max_hit_to_miss` (overall) and `max_hit_to_miss_per_signature`, read from
+  `HELIX_GATE_MAX_HIT_TO_MISS` and `HELIX_GATE_MAX_HIT_TO_MISS_<SIGNATURE>`. Both are unset by
+  default. Over budget archives with `reason: regression_budget` and no alias swap. Reason order:
+  `canary_too_small`, `regression_budget`, `not_significant`.
+- `metrics.gate.hit_to_miss` always lists each Hit->Miss question (`question_id`, and the
+  `classify()` signature of its after-arm miss). It rides the existing `gate` passthrough, so the
+  worker and the orchestrator need no code change; the fixtures of both passthrough tests now
+  carry it.
+- ISSUES.md rollout note: S2.4 and S3.1 (and now S3.2) have not run against the real model, a
+  live Qdrant or MinIO.
+
+**Evidence:**
+- The recorded canaries have 3 (B3), 4 (B4) and 4 (B5) Hit->Miss questions, so a budget of 0
+  would archive all three. That is why the default has no budget.
+- Worker suite: 305 passed. Go: `go test ./cmd/... ./internal/... ./gen/...` all ok. Ruff,
+  `mypy --strict`, gofmt and `go vet` are clean. Go ran from the worktree's gitignored `.scratch`.
+  `golangci-lint` and the web gate were not run here (no Go lint binary; web untouched).
+- Two mutations now fail tests: dropping the per-signature check, and reporting
+  `not_significant` instead of `regression_budget`.
+
+**What's next:** S3.3 (canary reuse accounting).
+
+**Open questions / gotchas:**
+- A question's label joins the text of all its gold docs, so overlap with any gold passage makes it
+  `semantic_mismatch`. After-arm recall is 0, so `multi_hop_miss` never appears in a label.
+- `promote_candidate` now reads `corpus_path` when any question flips Hit->Miss. A test that
+  passes a fake path and has a flip fails with `FileNotFoundError`.
+- The recorded canary fixtures hold no question text, so their per-signature counts are unknown.
+
+---
+
 ## 2026-12-16 — Devin → next session (S3.1: review fixes on PR 17)
 
 **Timestamp:** 2026-12-16 00:49 EST
