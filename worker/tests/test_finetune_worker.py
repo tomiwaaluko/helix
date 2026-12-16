@@ -52,6 +52,20 @@ _PROMOTE_RESULT = PromoteResult(
 )
 
 
+@contextmanager
+def _fake_qdrant() -> Iterator[MagicMock]:
+    """Qdrant whose alias targets a base collection (no manifest); the base model is a stub."""
+    with (
+        patch("helix.worker.__main__.QdrantAdapter") as qdrant,
+        patch("helix.cli._build_embedder", return_value=MagicMock()),
+    ):
+        adapter = qdrant.return_value
+        adapter.alias = "corpus.active"
+        adapter.alias_target = AsyncMock(return_value="corpus.base")
+        adapter.first_payload = AsyncMock(return_value=None)
+        yield adapter
+
+
 @pytest.fixture()
 def span_logger() -> SpanLogger:
     return SpanLogger()
@@ -83,7 +97,7 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
         ) as mock_triplets,
         patch("helix.worker.__main__.train_embedding", return_value=_TRAIN_RESULT),
         patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock) as mock_promote,
-        patch("helix.worker.__main__.QdrantAdapter"),
+        _fake_qdrant(),
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
         patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
         patch("helix.worker.__main__._warm_models"),
@@ -107,8 +121,10 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
     assert result["triplets"] == 3
     assert result["before_recall"] == pytest.approx(0.72)
     assert result["after_recall"] == pytest.approx(0.81)
-    # No S3 configured (BlobStore.from_env returns None) → no artifact_uri key.
+    # No S3 configured (BlobStore.from_env returns None) → no artifact_uri key, and promotion
+    # is told there is no loadable checkpoint (so it refuses a swap).
     assert "artifact_uri" not in result
+    assert mock_promote.await_args.kwargs["checkpoint_uri"] is None
     # Same batch-4 config as the CLI, and the store-less promote evaluates corpus.active.
     assert result["config"]["batch_size"] == 4
     assert mock_promote.await_args.kwargs["active_alias"] == "corpus.active"
@@ -137,7 +153,7 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
         patch("helix.worker.__main__.build_triplets", return_value=[_TRIPLET]),
         patch("helix.worker.__main__.train_embedding", return_value=_TRAIN_RESULT),
         patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock) as mock_promote,
-        patch("helix.worker.__main__.QdrantAdapter"),
+        _fake_qdrant(),
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
         patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
         patch("helix.worker.__main__._warm_models"),
@@ -162,6 +178,8 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
         == "s3://helix-blobs/artifacts/00000000-0000-4000-8000-000000000002.tar.gz"
     )
     blob.put_artifact.assert_awaited_once()
+    # Uploaded before the canary: the promoted collection's manifest names the artifact.
+    assert mock_promote.await_args.kwargs["checkpoint_uri"] == result["artifact_uri"]
     # The uploaded payload is a non-empty gzip tarball.
     uploaded_bytes = blob.put_artifact.await_args.args[0]
     assert isinstance(uploaded_bytes, bytes) and len(uploaded_bytes) > 0
@@ -195,7 +213,7 @@ async def test_run_finetune_job_mines_real_traces_into_training(
         patch("helix.worker.__main__.DEFAULT_TRAIN_CONFIG", config),
         patch("helix.worker.__main__.train_embedding", return_value=_TRAIN_RESULT) as mock_train,
         patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock) as mock_promote,
-        patch("helix.worker.__main__.QdrantAdapter"),
+        _fake_qdrant(),
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
         patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
         patch("helix.worker.__main__._warm_models"),
@@ -386,7 +404,7 @@ def _stub_pipeline(train: Any) -> Iterator[AsyncMock]:
             patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock)
         )
         promote.return_value = _PROMOTE_RESULT
-        stack.enter_context(patch("helix.worker.__main__.QdrantAdapter"))
+        stack.enter_context(_fake_qdrant())
         stack.enter_context(
             patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None))
         )
@@ -414,6 +432,29 @@ async def test_run_finetune_job_swaps_the_requested_alias(
     kwargs = mock_promote.await_args.kwargs
     assert kwargs["active_alias"] == "corpus.bright.active"
     assert kwargs["checkpoint_dir"] == str(tmp_path / "00000000-0000-4000-8000-000000000005")
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_job_reports_why_a_lifting_candidate_was_archived(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    refused = PromoteResult(
+        job_id=_JOB_A,
+        status="archived",
+        collection=f"corpus.candidate.{_JOB_A}",
+        metrics={"before": {"mean": 0.7}, "after": {"mean": 0.8}, "reason": "no_artifact_store"},
+    )
+    with _stub_pipeline(lambda *a, **kw: _TRAIN_RESULT) as mock_promote:
+        mock_promote.return_value = refused
+        result = await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=_data(tmp_path),
+            span_logger=span_logger,
+        )
+    assert (result["outcome"], result["reason"]) == ("archived", "no_artifact_store")
 
 
 @pytest.mark.asyncio
@@ -699,6 +740,9 @@ async def test_canary_models_are_released_before_the_training_slot(
     alive_at_release: list[int] = []
 
     class _Model:
+        def load(self) -> None:
+            pass
+
         def embed_queries(self, texts: list[str]) -> list[list[float]]:
             return [[0.0] for _ in texts]
 

@@ -188,7 +188,7 @@ Workflow triggered manually or on cron. Steps:
 4. Evaluate the new model against the held-out hard set. Persist results with bootstrap confidence intervals.
 5. If recall@10 improvement passes the configured threshold and is statistically significant, promote the new model. Otherwise, archive.
 
-Promotion is implemented as Qdrant alias swap: index the corpus into a new collection with the candidate model, then atomically swap the `corpus.active` alias from `corpus.base` to `corpus.candidate.<job_id>`.
+Promotion is implemented as Qdrant alias swap: index the corpus into a new collection with the candidate model, then atomically swap the `corpus.active` alias from `corpus.base` to `corpus.candidate.<job_id>`. Each candidate point records the checkpoint's artifact URI, and research workers embed queries with the checkpoint the alias target names, within a 60 s cache TTL of the swap.
 
 ## Failure replay
 

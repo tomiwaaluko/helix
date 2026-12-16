@@ -54,9 +54,14 @@ class Embedder:
 
         return encode
 
-    def _embed(self, texts: list[str], prefix: str, span_name: str) -> list[list[float]]:
+    def load(self) -> EncodeFn:
+        """Load the model now (blocking) instead of on the first encode; idempotent."""
         if self._encode is None:
             self._encode = self._load()
+        return self._encode
+
+    def _embed(self, texts: list[str], prefix: str, span_name: str) -> list[list[float]]:
+        encode = self.load()
         prefixed = [prefix + t for t in texts]
         with self._spans.span(span_name, kind="internal") as attrs:
             attrs["model"] = self.model_name
@@ -64,7 +69,7 @@ class Embedder:
             vectors: list[list[float]] = []
             for start in range(0, len(prefixed), self._batch_size):
                 batch = prefixed[start : start + self._batch_size]
-                vectors.extend([list(v) for v in self._encode(batch, self._batch_size)])
+                vectors.extend([list(v) for v in encode(batch, self._batch_size)])
             attrs["dimension"] = len(vectors[0]) if vectors else 0
         return vectors
 

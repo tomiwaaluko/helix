@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Fix: serving uses the promoted embedder (S2.4).** After a promotion, research workers and
+  `helix eval`/`run` embed queries with the candidate checkpoint the alias now points at, within
+  a 60 s cache TTL, and search that concrete collection. Rolling the alias back restores the base
+  embedder. Each candidate collection records its checkpoint's `checkpoint_uri`. The worker uploads
+  the checkpoint before the canary and does not promote without an artifact store (`archived`,
+  `reason: no_artifact_store`). The canary's "before" arm uses the same resolver. Existing
+  installs whose alias points at a candidate promoted before this fix must reset the alias to the
+  base collection (see ISSUES.md); the resolver refuses such a candidate.
+
 - **Fix: production finetune jobs mine real traces into training (S2.3).** Seeded with
   `deep_research` runs of train questions whose gold was missed, a job now gets past
   `no_failures` and reaches `training`. Each question is judged by its newest run that did not

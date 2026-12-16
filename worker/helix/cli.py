@@ -38,6 +38,7 @@ from helix.eval.scorers import (
 )
 from helix.logging import SpanLogger
 from helix.rag.chunker import Chunk, TokenCounter, chunk_document
+from helix.rag.embedder_resolver import EmbedderResolver
 from helix.rag.indexer import IndexResult, index_corpus
 from helix.rag.miner.miner import mine_failures, mine_from_clickhouse, to_store_row
 from helix.rag.promotion.backends import build_promotion_backends
@@ -51,6 +52,7 @@ from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainConfig, train_emb
 from helix.rag.trainer.train import TrainFn as _TrainFn
 from helix.rag.trainer.triplets import build_triplets
 from helix.runtime.sqlite_store import SqliteStore
+from helix.tools.blob import BlobStore
 from helix.tools.bm25 import BM25Index
 from helix.tools.embedder import Embedder
 from helix.tools.litellm_adapter import _DEFAULT_MODEL as ADAPTER_DEFAULT_MODEL
@@ -78,6 +80,29 @@ def _build_embedder(span_logger: SpanLogger) -> Embedder:
 def _build_candidate_embedder(checkpoint_dir: str, span_logger: SpanLogger) -> Embedder:
     """The fine-tuned candidate embedder, loaded from a checkpoint dir (stubbed in tests)."""
     return Embedder(model_name=checkpoint_dir, span_logger=span_logger)
+
+
+def _build_resolver(
+    adapter: QdrantAdapter,
+    span_logger: SpanLogger,
+    *,
+    models_dir: str | Path | None = None,
+    blob_store: BlobStore | None = None,
+    ttl_s: float = 60.0,
+) -> EmbedderResolver:
+    """The query embedder for ``adapter``'s alias: base model, or the promoted checkpoint."""
+    root = models_dir or os.environ.get("HELIX_MODELS_DIR") or DEFAULT_MODELS_DIR
+    return EmbedderResolver(
+        adapter,
+        lambda ckpt: (
+            _build_embedder(span_logger)
+            if ckpt is None
+            else _build_candidate_embedder(ckpt, span_logger)
+        ),
+        models_dir=Path(root).resolve(),
+        blob_store=blob_store or BlobStore.from_env(),
+        ttl_s=ttl_s,
+    )
 
 
 def _build_adapter(
@@ -236,12 +261,17 @@ async def _open_retriever(
     span_logger: SpanLogger,
     collection_alias: str = "corpus.active",
 ) -> tuple[QdrantAdapter, HybridRetriever]:
-    embedder = _build_embedder(span_logger)
     bm25 = BM25Index.load(bm25_path)
     adapter = _build_adapter(
         span_logger, url=qdrant_url, path=qdrant_path, collection_alias=collection_alias
     )
-    retriever = HybridRetriever(embedder, adapter, bm25, _build_reranker(), span_logger=span_logger)
+    retriever = HybridRetriever(
+        _build_resolver(adapter, span_logger),
+        adapter,
+        bm25,
+        _build_reranker(),
+        span_logger=span_logger,
+    )
     return adapter, retriever
 
 
@@ -407,7 +437,8 @@ async def _finetune(
             # --- Phase 3: promote — canary-eval on the dev split, swap on lift ---
             eval_dataset = load_dataset(eval_dataset_path)
             index_fn, retrieve_fn = build_promotion_backends(
-                base_embedder=_build_embedder(span_logger),
+                # TTL 0: the "before" arm reads the alias as it stands when the canary runs.
+                base_embedder=_build_resolver(adapter, span_logger, ttl_s=0),
                 candidate_embedder=_build_candidate_embedder(output_dir, span_logger),
                 reranker=_build_reranker(),
                 adapter=adapter,
@@ -420,6 +451,7 @@ async def _finetune(
                 corpus_path,
                 eval_dataset,
                 job_id,
+                checkpoint_uri=output_dir,  # local mode: serving loads the checkpoint dir
                 adapter=adapter,
                 store=store,
                 config=promote_config,

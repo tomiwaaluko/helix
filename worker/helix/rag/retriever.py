@@ -22,6 +22,7 @@ from typing import Any
 
 from helix.logging import SpanLogger
 from helix.otel import OtelSpanExporter, is_configured
+from helix.rag.embedder_resolver import EmbedderResolver
 from helix.runtime.context import current_task_meta
 from helix.tools.bm25 import BM25Index
 from helix.tools.embedder import Embedder
@@ -82,7 +83,7 @@ class HybridRetriever:
 
     def __init__(
         self,
-        embedder: Embedder,
+        embedder: Embedder | EmbedderResolver,
         adapter: QdrantAdapter,
         bm25: BM25Index,
         reranker: Reranker,
@@ -105,9 +106,18 @@ class HybridRetriever:
         fuse_k: int = 50,
         rrf_k: int = 60,
     ) -> list[Doc]:
+        # A resolver pins the query embedder to the concrete collection it built, so an
+        # alias swap mid-query cannot pair the two wrongly; a plain Embedder uses the alias.
+        embedder, collection = (
+            await self._embedder.resolve()
+            if isinstance(self._embedder, EmbedderResolver)
+            else (self._embedder, None)
+        )
         with self._spans.span("retrieve", kind="retrieval") as attrs:
-            query_vector = self._embedder.embed_queries([query])[0]
-            dense_hits = await self._adapter.search(query_vector, top_k=dense_k)
+            query_vector = embedder.embed_queries([query])[0]
+            dense_hits = await self._adapter.search(
+                query_vector, top_k=dense_k, collection=collection
+            )
             sparse_hits = self._bm25.search(query, top_k=sparse_k)
 
             dense = [

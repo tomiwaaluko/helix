@@ -132,6 +132,7 @@ async def test_promote_candidate_rejects_empty_examples(tmp_path: Path) -> None:
                 "corpus.jsonl",
                 [],
                 "job-1",
+                checkpoint_uri="ckpt",
                 adapter=_StubAdapter(),  # type: ignore[arg-type]
                 store=store,
             )
@@ -151,6 +152,7 @@ async def test_promote_candidate_promoted_when_candidate_better(
             "corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=adapter,  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -180,6 +182,7 @@ async def test_promote_candidate_archived_when_candidate_worse(
             "corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=adapter,  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -207,6 +210,7 @@ async def test_promote_candidate_archived_when_tied(tmp_path: Path) -> None:
             "corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=adapter,  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -232,6 +236,7 @@ async def test_promote_candidate_calls_index_fn(tmp_path: Path) -> None:
             "my_corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(recorded),
@@ -252,6 +257,7 @@ async def test_promote_candidate_updates_job_on_promotion(tmp_path: Path) -> Non
             "corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -280,6 +286,7 @@ async def test_promote_candidate_updates_job_on_archive(tmp_path: Path) -> None:
             "corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -304,6 +311,7 @@ async def test_promote_candidate_metrics_structure(tmp_path: Path) -> None:
             "corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -339,6 +347,7 @@ async def test_promote_candidate_sets_evaluating_before_indexing(
             "corpus.jsonl",
             [_EXAMPLE],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
             store=store,
             index_fn=_instrumented_index,
@@ -362,6 +371,7 @@ async def test_promote_candidate_example_with_no_gold_gives_zero_recall(
             "corpus.jsonl",
             [_EXAMPLE_NO_GOLD],
             "job-1",
+            checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -386,6 +396,7 @@ async def test_promote_candidate_returns_correct_result_type(
             "corpus.jsonl",
             [_EXAMPLE],
             "job-2",
+            checkpoint_uri="ckpt",
             adapter=_StubAdapter(),  # type: ignore[arg-type]
             store=store,
             index_fn=_make_index_fn(),
@@ -419,6 +430,7 @@ async def test_promote_candidate_without_store_evaluates_and_swaps_given_alias()
         "corpus.jsonl",
         [_EXAMPLE],
         "job-3",
+        checkpoint_uri="ckpt",
         adapter=adapter,  # type: ignore[arg-type]
         index_fn=_make_index_fn(),
         retrieve_fn=_retrieve,
@@ -428,6 +440,28 @@ async def test_promote_candidate_without_store_evaluates_and_swaps_given_alias()
     assert result.status == "promoted"
     assert seen == ["corpus.bright.active", coll]
     assert adapter.aliases == {"corpus.bright.active": coll}
+
+
+async def test_promote_candidate_without_a_loadable_checkpoint_archives() -> None:
+    """No artifact store: a lifting candidate is never swapped in, and says why."""
+    coll = candidate_collection("job-4")
+    adapter = _StubAdapter()
+
+    result = await promote_candidate(
+        "ckpt",
+        "corpus.jsonl",
+        [_EXAMPLE],
+        "job-4",
+        checkpoint_uri=None,
+        adapter=adapter,  # type: ignore[arg-type]
+        index_fn=_make_index_fn(),
+        retrieve_fn=_make_retrieve_fn([_NEG_ID], [_GOLD_ID], coll),
+    )
+
+    assert result.status == "archived"
+    assert result.metrics["reason"] == "no_artifact_store"
+    assert result.metrics["delta_mean"] > 0
+    assert adapter.aliases == {}
 
 
 # ---------------------------------------------------------------------------
@@ -565,10 +599,11 @@ async def test_promotion_lock_redis_serializes_and_renews() -> None:
     assert "reacquire" in redis.calls
 
 
-async def test_default_index_fn_stamps_alias_and_indexed_at(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("checkpoint_uri", ["s3://helix-blobs/artifacts/j.tar.gz", None])
+async def test_default_index_fn_stamps_alias_indexed_at_and_manifest(
+    checkpoint_uri: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Pruning depends on the stamp: every candidate point carries alias + indexed_at."""
+    """Every candidate point carries alias + indexed_at (pruning) and checkpoint_uri (serving)."""
     import helix.rag.chunker as chunker
     import helix.tools.embedder as embedder_mod
     from helix.rag.chunker import Chunk
@@ -599,13 +634,21 @@ async def test_default_index_fn_stamps_alias_and_indexed_at(
         async def upsert_to(self, collection: str, points: list[Any]) -> None:
             upserted.extend(points)
 
-    index = _make_default_index_fn("ckpt", _Adapter(), PromoteConfig(), "corpus.x")  # type: ignore[arg-type]
+    index = _make_default_index_fn(
+        "ckpt",
+        _Adapter(),  # type: ignore[arg-type]
+        PromoteConfig(),
+        "corpus.x",
+        checkpoint_uri,
+    )
     await index(str(corpus), "corpus.candidate.j")
 
     assert upserted
     for point in upserted:
         assert point.payload["alias"] == "corpus.x"
         assert isinstance(point.payload["indexed_at"], float)
+        # No artifact: no manifest, so serving fails closed if the candidate went live anyway.
+        assert point.payload.get("checkpoint_uri") == checkpoint_uri
 
 
 class _BlipLock:
