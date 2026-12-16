@@ -40,8 +40,11 @@ def _make_httpx_client(wf_rows: list[dict[str, Any]], ret_rows: list[dict[str, A
     """Return a mock httpx.AsyncClient whose post() returns pre-canned JSONEachRow text."""
     call_count = 0
 
-    async def _post(url: str, *, content: bytes, headers: dict[str, str]) -> MagicMock:
+    async def _post(
+        url: str, *, content: bytes, headers: dict[str, str], params: dict[str, str]
+    ) -> MagicMock:
         nonlocal call_count
+        assert params == {"output_format_json_named_tuples_as_objects": "1"}
         call_count += 1
         sql = content.decode()
         if "deep_research" in sql:
@@ -141,7 +144,11 @@ async def test_mine_from_clickhouse_parses_tuple_results() -> None:
             "trace_id": trace_id,
             "span_id": "sp-ret-3",
             "query": _QUESTION,
-            "results": [{"passage_id": _WRONG_DOC, "score": 0.77, "rank": 1}],
+            "results": [
+                {"passage_id": _WRONG_DOC, "score": 0.77, "rank": 1},
+                # ClickHouse writes a NaN score as null.
+                {"passage_id": "wiki_nan", "score": None, "rank": 2},
+            ],
         }
     ]
 
@@ -156,4 +163,4 @@ async def test_mine_from_clickhouse_parses_tuple_results() -> None:
 
     assert len(cases) == 1
     # retrieved_top_k is built from the rep_span results
-    assert cases[0].hard_negatives == [_WRONG_DOC]
+    assert cases[0].hard_negatives == [_WRONG_DOC, "wiki_nan"]

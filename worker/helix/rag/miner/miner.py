@@ -247,6 +247,8 @@ async def _ch_query(http_url: str, sql: str) -> list[dict[str, Any]]:
             http_url,
             content=(sql + " FORMAT JSONEachRow").encode(),
             headers={"Content-Type": "text/plain"},
+            # Pin the named-tuple shape so a user/profile setting of 0 cannot drop every result.
+            params={"output_format_json_named_tuples_as_objects": "1"},
         )
         resp.raise_for_status()
     rows: list[dict[str, Any]] = []
@@ -307,7 +309,7 @@ async def mine_from_clickhouse(
         # [{"passage_id": id, "score": s, "rank": r}, ...]
         raw: list[Any] = row.get("results", [])
         results = [
-            {"doc_id": str(r["passage_id"]), "score": float(r["score"])}
+            {"doc_id": str(r["passage_id"]), "score": float(r.get("score") or 0.0)}
             for r in raw
             if isinstance(r, dict) and "passage_id" in r
         ]
