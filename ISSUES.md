@@ -25,6 +25,40 @@
 
 ## Fine-tune loop
 
+### A failed or partial run could decide a miss, and the miner limit counted runs
+
+- **Date / session:** 2026-12-15, Devin (S2.3 review)
+- **Symptom:** a question whose newest run errored after one sub-query was mined as a miss
+  for gold docs that an older, successful run had retrieved: a false triplet. With more than
+  `limit` runs in the window, older train-question runs dropped out with no log, and the job
+  ended `no_failures`.
+- **Root cause:** the workflow query took the newest `deep_research` span rows with no status
+  filter. Its `LIMIT` counted every span row: repeat runs, retried attempts and unrelated
+  questions all used up slots.
+- **Fix:** `mine_from_clickhouse` keeps runs with `status != 'error'` that have retrievals, uses
+  `LIMIT 1 BY question` and then `LIMIT n`, and warns when it hits `n`.
+- **Guard:** in `tests/integration/test_clickhouse.py`, the failed-run, no-retrieval and
+  question-limit tests fail against the old query. The unit tests also assert the SQL.
+- **Watch for:** a miner change that picks runs without checking span status.
+
+### ClickHouse URL credentials leaked into errors; the miner integration test could never pass
+
+- **Date / session:** 2026-12-15, Devin (S2.3)
+- **Symptom:** (1) with `CLICKHOUSE_HTTP_URL=http://user:pass@host:8123`, any failed miner query
+  raised `HTTPStatusError ... for url 'http://user:pass@host:8123'`, and that text becomes the
+  task's error in Postgres and the dashboard. (2) `tests/integration/test_clickhouse.py` seeded a
+  workflow span without a `question` attribute and wrote retrievals only to `spans`, while the
+  miner reads `attributes['question']` and the `retrievals` table, so it found nothing.
+- **Root cause:** (1) httpx turns URL userinfo into basic auth, but it also keeps the userinfo in
+  the request URL that its error messages print. (2) The test predates the collector's
+  `retrievals` fan-out and the `question` attribute (S2.2), and no CI job runs it.
+- **Fix:** `_ch_query` strips the userinfo and passes it as `httpx.BasicAuth`. The test now
+  seeds the rows the collector writes, with object-shaped `results`: on input, ClickHouse 24.3
+  expects named tuples as objects.
+- **Guard:** `test_mine_from_clickhouse_queries_are_bounded_and_auth_leaves_the_url`. The
+  integration test passes against a local ClickHouse 24.3 but is still not in CI.
+- **Watch for:** a password in a task error, or a miner integration test that seeds `spans` only.
+
 ### ClickHouse miner dropped every retrieval result (named tuples are JSON objects)
 
 - **Date / session:** 2026-12-15, Devin

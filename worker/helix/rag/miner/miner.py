@@ -240,15 +240,33 @@ _log = logging.getLogger(__name__)
 _CH_HTTP_URL_ENV = "CLICKHOUSE_HTTP_URL"
 
 
+_CH_MAX_EXECUTION_S = 60
+# A deep_research run makes one retrieval per sub-query; this only caps a runaway trace.
+_MAX_RETRIEVALS_PER_TRACE = 64
+# ~40 KB of quoted trace ids per retrieval query, well under ClickHouse's 256 KiB max_query_size.
+_TRACE_IDS_PER_QUERY = 1000
+
+
+def _ch_string(value: str) -> str:
+    """A ClickHouse single-quoted string literal."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
 async def _ch_query(http_url: str, sql: str) -> list[dict[str, Any]]:
     """Run a SQL query against ClickHouse HTTP interface, return parsed JSONEachRow."""
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    url = httpx.URL(http_url)
+    # Credentials move to a header: left in the URL, httpx echoes them in error messages.
+    auth = httpx.BasicAuth(url.username, url.password) if url.username else None
+    async with httpx.AsyncClient(timeout=_CH_MAX_EXECUTION_S + 10.0, auth=auth) as client:
         resp = await client.post(
-            http_url,
+            url.copy_with(userinfo=b""),
             content=(sql + " FORMAT JSONEachRow").encode(),
             headers={"Content-Type": "text/plain"},
-            # Pin the named-tuple shape so a user/profile setting of 0 cannot drop every result.
-            params={"output_format_json_named_tuples_as_objects": "1"},
+            params={
+                # Pin the named-tuple shape so a user/profile setting of 0 cannot drop every result.
+                "output_format_json_named_tuples_as_objects": "1",
+                "max_execution_time": str(_CH_MAX_EXECUTION_S),
+            },
         )
         resp.raise_for_status()
     rows: list[dict[str, Any]] = []
@@ -267,6 +285,8 @@ async def mine_from_clickhouse(
     ch_http_url: str,
     recall_scorer: str = _RECALL_SCORER,
     max_hard_negatives: int = 4,
+    window_days: int = 14,
+    limit: int = 10_000,
 ) -> list[FailureCase]:
     """Mine retrieval failures directly from ClickHouse ``spans`` + ``retrievals`` tables.
 
@@ -284,25 +304,55 @@ async def mine_from_clickhouse(
     - The Go collector populates the ``spans`` table with ``name='deep_research'``
       workflow spans (OTel integration active).
     - M7 retrieval fan-out populates the ``retrievals`` table.
+
+    Both queries read only the last ``window_days`` days. Each question is judged by its
+    newest non-failed ``deep_research`` run with retrievals, for at most ``limit`` questions,
+    joined to that run's retrievals on ``trace_id``.
     """
-    # Query workflow spans for question → trace_id mapping.
+    if window_days <= 0 or limit <= 0:
+        raise ValueError(f"window_days and limit must be positive, got {window_days}, {limit}")
+    since = f"start_time > now() - INTERVAL {int(window_days)} DAY"
+    # The question → trace side of the join: per question, its newest run that did not fail
+    # (a failed run's partial retrievals would fake a miss) and that has retrievals; at most
+    # `limit` questions. Retried attempts share a trace, so a later successful attempt counts.
     wf_sql = (
-        "SELECT trace_id, attributes['question'] AS question"
-        " FROM spans WHERE name = 'deep_research'"
+        "SELECT trace_id, attributes['question'] AS question FROM spans"
+        f" WHERE name = 'deep_research' AND status != 'error' AND {since}"
+        f" AND trace_id IN (SELECT trace_id FROM retrievals WHERE {since})"
+        f" ORDER BY start_time DESC LIMIT 1 BY question LIMIT {int(limit)}"
     )
     wf_rows = await _ch_query(ch_http_url, wf_sql)
+    if len(wf_rows) >= limit:
+        _log.warning(
+            "mine_from_clickhouse: hit limit=%d questions; older questions in the last %d days"
+            " were not mined",
+            limit,
+            window_days,
+        )
     question_to_trace: dict[str, str] = {}
     for row in wf_rows:
         q = row.get("question", "")
         t = row.get("trace_id", "")
         if q and t:
-            question_to_trace[q] = t
+            question_to_trace.setdefault(q, t)
 
-    # Query retrievals table; key by trace_id.
-    ret_rows = await _ch_query(
-        ch_http_url,
-        "SELECT trace_id, span_id, query, results FROM retrievals",
-    )
+    if not question_to_trace:
+        _log.warning("mine_from_clickhouse: no workflow spans found in ClickHouse — returning []")
+        return []
+
+    # Read the retrievals of exactly the runs chosen above: re-running the selection here
+    # would swap in a run that landed in between and drop the chosen one. (A finetune job's
+    # canary retrievals live in its own trace, under no deep_research span, so never here.)
+    traces = list(question_to_trace.values())
+    ret_rows: list[dict[str, Any]] = []
+    for i in range(0, len(traces), _TRACE_IDS_PER_QUERY):
+        ids = ", ".join(_ch_string(t) for t in traces[i : i + _TRACE_IDS_PER_QUERY])
+        ret_rows += await _ch_query(
+            ch_http_url,
+            "SELECT trace_id, span_id, query, results FROM retrievals"
+            f" WHERE {since} AND trace_id IN ({ids})"
+            f" LIMIT {_MAX_RETRIEVALS_PER_TRACE} BY trace_id",
+        )
     retrieval_by_trace: dict[str, list[dict[str, Any]]] = {}
     for row in ret_rows:
         # Named Array(Tuple(passage_id, score, rank)) → JSONEachRow objects (ClickHouse >= 22.6):
@@ -327,10 +377,6 @@ async def mine_from_clickhouse(
                     },
                 }
             )
-
-    if not question_to_trace:
-        _log.warning("mine_from_clickhouse: no workflow spans found in ClickHouse — returning []")
-        return []
 
     # When eval_results is non-empty, restrict to known failing examples.
     failing_ids: set[str] | None

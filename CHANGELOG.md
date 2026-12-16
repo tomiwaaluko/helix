@@ -1,5 +1,22 @@
 ## Unreleased
 
+- **Fix: production finetune jobs mine real traces into training (S2.3).** Seeded with
+  `deep_research` runs of train questions whose gold was missed, a job now gets past
+  `no_failures` and reaches `training`. Each question is judged by its newest run that did not
+  fail and has retrievals: a run that errored partway no longer fakes a miss. Both miner queries
+  read only the last 14 days (`mine_window_days` in the task input, checked before any work).
+  At most 10k distinct questions are read, and the miner logs a warning when it hits that limit.
+  Retrievals are fetched only for those runs' traces, capped per trace. Canary retrievals of a
+  finetune job were already never mined: they sit in the job's own trace, which has no
+  `deep_research` span. Queries run with `max_execution_time`. ClickHouse credentials in
+  `CLICKHOUSE_HTTP_URL` are sent as basic auth and no longer appear in error messages. Triplets
+  and the miner use the train config's `negatives_per_query`. The `training` checkpoint now fires
+  only once there are triplets. New tests: an un-mocked miner → triplets test, a worker test that
+  patches only training and promotion, and ClickHouse integration tests that seed the rows the
+  collector writes and cover failed runs, runs without retrievals and the question limit. The
+  finetune integration test fails on `no_failures` once it has seeded traces, and deletes them
+  afterwards.
+
 - **Fix: the default embedder loads and trains on a fresh install.** `worker/pyproject.toml` now
   declares `transformers<5.17`. Without it, a fresh install pulls in transformers 5.27.1, and the
   Nomic Embed v1.5 remote code fails on a method transformers 5.17.0 removed, which broke indexing,

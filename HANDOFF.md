@@ -5,6 +5,171 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.3: retrievals for the chosen traces)
+
+**Timestamp:** 2026-12-15 22:57 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+ff94de0 Read retrievals for the traces the workflow query chose
+```
+```
+On branch fm/helix-miner-inputs
+Your branch is ahead of 'origin/fm/helix-miner-inputs' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** the Codex bot's P2 on https://github.com/tomiwaaluko/helix/pull/14. Done.
+
+**What shipped:** confirmed the bug. The retrieval query re-ran the workflow selection as a
+subquery, so a newer run of a question that landed between the two requests replaced the
+chosen trace, and `if not r_spans: continue` then skipped the question silently. The retrieval
+query now filters on the trace IDs the first query returned (quoted with `_ch_string`, 1000
+per query, about 40 KB, under the 256 KiB `max_query_size`).
+
+**Evidence:** `test_a_run_landing_between_the_two_queries_does_not_drop_the_chosen_run` and
+`test_retrieval_trace_ids_are_quoted_and_batched` fail on the previous miner and pass now. The
+ClickHouse integration tests give 6 passed on 24.3 in Docker. Worker suite 253 passed; ruff,
+`mypy --strict` and the holdout check are clean.
+
+**What's next:** unchanged (S2.4; the ClickHouse integration test in CI).
+
+**Open questions / gotchas:** this machine's `/tmp` (a shared tmpfs) was full, so a backup copy
+there came out empty. Keep scratch files under the task data dir instead.
+
+---
+
+## 2026-12-15 — Devin → next session (S2.3: merge master with the embedder fix)
+
+**Timestamp:** 2026-12-15 22:46 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8e40c3e Merge remote-tracking branch 'origin/master' into fm/helix-miner-inputs
+```
+```
+On branch fm/helix-miner-inputs
+Your branch is ahead of 'origin/fm/helix-miner-inputs' by 2 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** merge master (now with https://github.com/tomiwaaluko/helix/pull/15) into
+https://github.com/tomiwaaluko/helix/pull/14. Done.
+
+**What shipped:** a merge commit. Only `CHANGELOG.md`, `HANDOFF.md` and `ISSUES.md` conflicted.
+CHANGELOG and HANDOFF keep both sides' entries, this branch's first. In ISSUES.md the transformers
+entry takes master's text, which already includes this branch's note that training was blocked.
+Older HANDOFF lines that said training crashes now point to the fix.
+
+**Evidence:** with the merged `transformers<5.17` pin (transformers 5.16.1 installed in
+`worker/.venv`), the seeded run from the S2.3 entry now trains: `REACHED TRAINING with 16
+triplets`, then `TRAINED 16 triplets, base nomic-ai/nomic-embed-text-v1.5`. It stops before
+promotion, which needs Qdrant and the BM25 index. Worker suite 251 passed; ruff, `mypy --strict`
+and the holdout check are clean.
+
+**What's next:** S2.4. Add `tests/integration/test_clickhouse.py` to CI.
+
+**Open questions / gotchas:** none new.
+
+---
+
+## 2026-12-15 — Devin → next session (S2.3 review follow-ups)
+
+**Timestamp:** 2026-12-15 22:06 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+7d9dff9 Judge each question by its last good run; limit questions, not span rows
+```
+```
+On branch fm/helix-miner-inputs
+Your branch is ahead of 'origin/fm/helix-miner-inputs' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** apply the review of https://github.com/tomiwaaluko/helix/pull/14. Done.
+
+**What shipped:**
+- Finding 1: the workflow query uses `LIMIT 1 BY question LIMIT n`, so the limit counts
+  questions, not span rows, and the miner warns when it hits `n`.
+- Finding 2: runs with `status = 'error'` are skipped, so a partial run no longer fakes a miss.
+- Finding 6: only runs that have retrievals are considered, so an older run is used when the
+  newest one has none.
+- Findings 3 and 4: every change now has a test that fails without it (checked by mutation):
+  the `training` checkpoint, `negatives_per_query` reaching the miner and the triplets, the
+  window check, and three real-ClickHouse cases (failed run, run without retrievals, question
+  limit). I corrected the canary claim: the `trace_id` lookup already kept canary retrievals
+  out, and the SQL `IN` only bounds the read.
+- Findings 5, 7 and 8: the finetune integration test deletes its seeded traces; a bad
+  `mine_window_days` fails before any work; the auth test no longer uses a private httpx field.
+- Not taken: finding 9 (synchronous JSON parsing; `LIMIT 1 BY question` already cuts the rows).
+
+**Evidence:** `tests/integration/test_clickhouse.py` gives 6 passed on ClickHouse 24.3 in Docker,
+and 3 failed against the PR's previous miner. Unit suite: 250 passed.
+
+**What's next:** unchanged from the previous entry (S2.4; add the ClickHouse integration test to
+CI). The transformers pin has since landed (https://github.com/tomiwaaluko/helix/pull/15).
+
+**Open questions / gotchas:** `mine_window_days` still is not passed through REST (S7.3).
+
+---
+
+## 2026-12-15 — Devin → next session (S2.3 miner inputs and composition)
+
+**Timestamp:** 2026-12-15 21:48 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f5187b0 Mine production finetune jobs from bounded, trace-joined ClickHouse reads (S2.3)
+```
+```
+On branch fm/helix-miner-inputs
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S2.3 (audit C1 and the miner part of M5). Implemented. The PR is
+raised from `fm/helix-miner-inputs`.
+
+**What shipped:**
+- Already on master, not redone: the worker loads the train split and corpus and passes both
+  to the miner (S2.1), `eval_results` defaults to `None`, the miner joins on `trace_id`, and
+  the workflow span carries `question` (S2.2).
+- New: both miner queries are windowed (14 days, `mine_window_days` task input) and limited (the
+  newest 10k runs), and retrievals are read only for those traces (`LIMIT 64 BY trace_id`).
+  Queries run with `max_execution_time=60`. URL credentials go out as basic auth and no longer
+  appear in errors. The newest run of a question wins. `negatives_per_query` comes from the
+  train config. The `training` checkpoint now fires only once there are triplets.
+- Tests: an un-mocked miner → triplets test, a worker test that patches only training and
+  promotion, and the rewritten ClickHouse integration tests. The finetune integration test now
+  seeds traces and fails unless the embedding job reaches `training`.
+
+**Live evidence (this machine: no Go, no local LLM; ClickHouse 24.3 in Docker):** the ClickHouse
+integration tests pass against real ClickHouse. I seeded 8 `hotpotqa_train_1000` questions as
+collector-shaped rows with misses, then ran the real `_run_finetune_job` with the real HotpotQA
+corpus. It mined and built 16 triplets and reached `train_embedding`. Training then crashed on
+the known transformers-5 / nomic remote-code bug (ISSUES.md "Default embedder fails to load on
+transformers 5"). Update: that bug is fixed by https://github.com/tomiwaaluko/helix/pull/15, and
+after merging it the same run trains all 16 triplets (see the merge entry above). Not run: the orchestrator/collector/worker stack, real `deep_research` runs
+(those need an LLM, and the default model is paid), and `test_finetune.py` end to end.
+
+**What's next:** S2.4 (serving follows the promoted embedder). Pin transformers/nomic (audit M11)
+so training can finish (done since, in https://github.com/tomiwaaluko/helix/pull/15). Then wire `tests/integration/test_clickhouse.py` into the CI
+`clickhouse` job: it needs Python and the collector DDL there.
+
+**Open questions / gotchas:**
+- `mine_window_days` is read from the task input, but `POST /api/v1/finetune-jobs` does not
+  pass it through yet (a REST body change; plan S7.3). Today every job uses 14 days.
+- The finetune integration test seeds ClickHouse rows that stay for the 14-day window, so later
+  jobs on the same stack will mine and train instead of ending at `no_failures`.
+
+---
+
 ## 2026-12-15 — Devin → next session (embedder fix: review follow-ups)
 
 **Timestamp:** 2026-12-15 22:18 EST
@@ -342,7 +507,8 @@ nothing to commit, working tree clean
   `Decimal` `cost_usd` (ISSUES.md). Spans themselves land.
 - Runs dispatch to pool `<workflow_name>` but `make worker`/chart use `research` (ISSUES.md);
   the live run used `--pool deep_research`.
-- The default nomic embedder breaks on transformers 5 (ISSUES.md); the live run swapped in
+- The default nomic embedder broke on transformers 5 (ISSUES.md; fixed since by
+  https://github.com/tomiwaaluko/helix/pull/15); the live run swapped in
   `BAAI/bge-small-en-v1.5` through a scratch wrapper, not a repo change.
 - The finetune job's canary retrievals now also export spans tagged with the finetune run's
   `run_id`. The miner already ignores them: it reads only retrievals under a trace with a

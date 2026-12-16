@@ -223,6 +223,7 @@ async def _run_finetune_job(
     eval_split: str,
     corpus_alias: str = "corpus.active",
     ch_http_url: str | None = None,
+    mine_window_days: int = 14,
     data: DataPaths,
     redis: Redis | None = None,
     span_logger: SpanLogger,
@@ -243,6 +244,8 @@ async def _run_finetune_job(
 
     if not ch_http_url:
         raise RuntimeError("CLICKHOUSE_HTTP_URL must be set for production finetune jobs")
+    if mine_window_days <= 0:
+        raise ValueError(f"mine_window_days must be positive, got {mine_window_days}")
 
     # Phase 1: mine the labelled train questions' failures from ClickHouse.
     train_examples, corpus = await asyncio.to_thread(
@@ -253,6 +256,8 @@ async def _run_finetune_job(
         train_dataset=train_examples,
         corpus=corpus,
         ch_http_url=ch_http_url,
+        max_hard_negatives=DEFAULT_TRAIN_CONFIG.negatives_per_query,
+        window_days=mine_window_days,
     )
     if not cases:
         logger.info("finetune_job %s: no failures mined — archived", job_id)
@@ -266,8 +271,9 @@ async def _run_finetune_job(
         }
 
     # Phase 2: build triplets and train.
-    await emit_task_checkpoint("training")
-    triplets = build_triplets(cases, corpus)
+    triplets = build_triplets(
+        cases, corpus, negatives_per_query=DEFAULT_TRAIN_CONFIG.negatives_per_query
+    )
     del corpus, train_examples  # not needed past here; the canary re-reads the corpus file
     if not triplets:
         logger.info("finetune_job %s: no triplets — archived", job_id)
@@ -280,6 +286,7 @@ async def _run_finetune_job(
             "triplets": 0,
         }
 
+    await emit_task_checkpoint("training")
     async with _TRAINING_SLOTS:
         # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
         train_result: TrainResult = await asyncio.to_thread(
@@ -463,6 +470,7 @@ async def _run(
             eval_split=str(kw.get("eval_split", "")),
             corpus_alias=str(kw.get("corpus_alias", "corpus.active")),
             ch_http_url=ch_http_url,
+            mine_window_days=int(str(kw.get("mine_window_days", 14))),
             data=data,
             redis=redis,
             span_logger=span_logger,

@@ -170,6 +170,57 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
 
 
 @pytest.mark.asyncio
+async def test_run_finetune_job_mines_real_traces_into_training(
+    tmp_path: Path, span_logger: SpanLogger
+) -> None:
+    """Real miner and triplet builder over faked ClickHouse rows; only training and promotion
+    are patched. A seeded production miss of a train question reaches train_embedding."""
+    data = _data(tmp_path)
+    wrong = [f"doc-wrong-{i}" for i in range(6)]
+    corpus = [{"id": "doc-wash", "text": "Washington."}] + [{"id": d, "text": d} for d in wrong]
+    data.corpus.write_text("\n".join(json.dumps(d) for d in corpus) + "\n")
+    question = _EXAMPLE["input"]["question"]  # type: ignore[index]
+
+    async def _fake_ch(url: str, sql: str) -> list[dict[str, Any]]:
+        assert "INTERVAL 3 DAY" in sql  # the job's mining window reaches both queries
+        if not sql.startswith("SELECT trace_id, span_id"):
+            return [{"trace_id": "t-prod", "question": question}]
+        miss = [{"passage_id": d, "score": 0.9, "rank": r} for r, d in enumerate(wrong, 1)]
+        return [{"trace_id": "t-prod", "span_id": "s-prod", "query": question, "results": miss}]
+
+    # 5 is above the miner's own default cap of 4, so both the miner and the triplets use it.
+    config = TrainConfig(negatives_per_query=5)
+    with (
+        patch("helix.rag.miner.miner._ch_query", _fake_ch),
+        patch("helix.worker.__main__.DEFAULT_TRAIN_CONFIG", config),
+        patch("helix.worker.__main__.train_embedding", return_value=_TRAIN_RESULT) as mock_train,
+        patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock) as mock_promote,
+        patch("helix.worker.__main__.QdrantAdapter"),
+        patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
+        patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
+        patch("helix.worker.__main__._warm_models"),
+        patch.dict("os.environ", {"QDRANT_URL": "http://localhost:6333"}),
+    ):
+        mock_promote.return_value = _PROMOTE_RESULT
+        result = await _run_finetune_job(
+            job_id="00000000-0000-4000-8000-000000000009",
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            mine_window_days=3,
+            data=data,
+            span_logger=span_logger,
+        )
+
+    triplets = mock_train.call_args.args[0]
+    assert len(triplets) == 1
+    assert "Washington." in triplets[0].positive
+    assert len(triplets[0].negatives) == 5
+    assert result["failures"] == 1
+    assert result["outcome"] == "promoted"
+
+
+@pytest.mark.asyncio
 async def test_run_finetune_job_no_failures(tmp_path: Path, span_logger: SpanLogger) -> None:
     """Returns no_failures when mine_from_clickhouse returns empty list."""
     with patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine:
@@ -186,6 +237,50 @@ async def test_run_finetune_job_no_failures(tmp_path: Path, span_logger: SpanLog
     assert result["outcome"] == "no_failures"
     assert result["failures"] == 0
     assert result["triplets"] == 0
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_job_no_triplets_never_reports_training(
+    tmp_path: Path, span_logger: SpanLogger
+) -> None:
+    """The "training" phase is reported only once there are triplets to train on."""
+    with (
+        patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine,
+        patch("helix.worker.__main__.build_triplets", return_value=[]),
+        patch("helix.worker.__main__.emit_task_checkpoint", new_callable=AsyncMock) as checkpoint,
+    ):
+        mock_mine.return_value = [_CASE]
+        result = await _run_finetune_job(
+            job_id="00000000-0000-4000-8000-000000000010",
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=_data(tmp_path),
+            span_logger=span_logger,
+        )
+
+    assert result["outcome"] == "no_triplets"
+    assert [c.args for c in checkpoint.await_args_list] == [("mining",)]
+
+
+@pytest.mark.asyncio
+async def test_run_finetune_job_rejects_a_bad_mining_window_before_mining(
+    tmp_path: Path, span_logger: SpanLogger
+) -> None:
+    with (
+        patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine,
+        pytest.raises(ValueError, match="mine_window_days"),
+    ):
+        await _run_finetune_job(
+            job_id="00000000-0000-4000-8000-000000000011",
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            mine_window_days=0,
+            data=_data(tmp_path),
+            span_logger=span_logger,
+        )
+    mock_mine.assert_not_called()
 
 
 @pytest.mark.asyncio
