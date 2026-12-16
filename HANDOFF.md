@@ -5,6 +5,55 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.3 miner inputs and composition)
+
+**Timestamp:** 2026-12-15 21:48 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f5187b0 Mine production finetune jobs from bounded, trace-joined ClickHouse reads (S2.3)
+```
+```
+On branch fm/helix-miner-inputs
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S2.3 (audit C1 and the miner part of M5). Implemented. The PR is
+raised from `fm/helix-miner-inputs`.
+
+**What shipped:**
+- Already on master, not redone: the worker loads the train split and corpus and passes both
+  to the miner (S2.1), `eval_results` defaults to `None`, the miner joins on `trace_id`, and
+  the workflow span carries `question` (S2.2).
+- New: both miner queries are windowed (14 days, `mine_window_days` task input) and limited (the
+  newest 10k runs), and retrievals are read only for those traces (`LIMIT 64 BY trace_id`).
+  Queries run with `max_execution_time=60`. URL credentials go out as basic auth and no longer
+  appear in errors. The newest run of a question wins. `negatives_per_query` comes from the
+  train config. The `training` checkpoint now fires only once there are triplets.
+- Tests: an un-mocked miner → triplets test, a worker test that patches only training and
+  promotion, and the rewritten ClickHouse integration tests. The finetune integration test now
+  seeds traces and fails unless the embedding job reaches `training`.
+
+**Live evidence (this machine: no Go, no local LLM; ClickHouse 24.3 in Docker):** the ClickHouse
+integration tests pass against real ClickHouse. I seeded 8 `hotpotqa_train_1000` questions as
+collector-shaped rows with misses, then ran the real `_run_finetune_job` with the real HotpotQA
+corpus. It mined and built 16 triplets and reached `train_embedding`. Training then crashed on
+the known transformers-5 / nomic remote-code bug (ISSUES.md "Default embedder fails to load on
+transformers 5"). Not run: the orchestrator/collector/worker stack, real `deep_research` runs
+(those need an LLM, and the default model is paid), and `test_finetune.py` end to end.
+
+**What's next:** S2.4 (serving follows the promoted embedder). Pin transformers/nomic (audit M11)
+so training can finish. Then wire `tests/integration/test_clickhouse.py` into the CI
+`clickhouse` job: it needs Python and the collector DDL there.
+
+**Open questions / gotchas:**
+- `mine_window_days` is read from the task input, but `POST /api/v1/finetune-jobs` does not
+  pass it through yet (a REST body change; plan S7.3). Today every job uses 14 days.
+- The finetune integration test seeds ClickHouse rows that stay for the 14-day window, so later
+  jobs on the same stack will mine and train instead of ending at `no_failures`.
+
+---
+
 ## 2026-12-15 — Devin → next session (miner fix: merge master)
 
 **Timestamp:** 2026-12-15 21:30 EST
