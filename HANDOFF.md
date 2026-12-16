@@ -5,6 +5,42 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.3: merge master with the embedder fix)
+
+**Timestamp:** 2026-12-15 22:46 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8e40c3e Merge remote-tracking branch 'origin/master' into fm/helix-miner-inputs
+```
+```
+On branch fm/helix-miner-inputs
+Your branch is ahead of 'origin/fm/helix-miner-inputs' by 2 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** merge master (now with https://github.com/tomiwaaluko/helix/pull/15) into
+https://github.com/tomiwaaluko/helix/pull/14. Done.
+
+**What shipped:** a merge commit. Only `CHANGELOG.md`, `HANDOFF.md` and `ISSUES.md` conflicted.
+CHANGELOG and HANDOFF keep both sides' entries, this branch's first. In ISSUES.md the transformers
+entry takes master's text, which already includes this branch's note that training was blocked.
+Older HANDOFF lines that said training crashes now point to the fix.
+
+**Evidence:** with the merged `transformers<5.17` pin (transformers 5.16.1 installed in
+`worker/.venv`), the seeded run from the S2.3 entry now trains: `REACHED TRAINING with 16
+triplets`, then `TRAINED 16 triplets, base nomic-ai/nomic-embed-text-v1.5`. It stops before
+promotion, which needs Qdrant and the BM25 index. Worker suite 251 passed; ruff, `mypy --strict`
+and the holdout check are clean.
+
+**What's next:** S2.4. Add `tests/integration/test_clickhouse.py` to CI.
+
+**Open questions / gotchas:** none new.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.3 review follow-ups)
 
 **Timestamp:** 2026-12-15 22:06 EST
