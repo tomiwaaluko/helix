@@ -5,6 +5,83 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (embedder fix: review follow-ups)
+
+**Timestamp:** 2026-12-15 22:18 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+4e60397 Raise the transformers ceiling to <5.17, where the Nomic API was removed
+```
+```
+On branch fm/helix-embedder-load
+Your branch is ahead of 'origin/fm/helix-embedder-load' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** apply review findings 1 and 2 on https://github.com/tomiwaaluko/helix/pull/15.
+Done.
+
+**What shipped:**
+- The ceiling is now `transformers<5.17`, not `<5`. I checked the wheels:
+  `get_extended_attention_mask` is still in 5.16.1 and missing from 5.17.0. `<5` pinned the
+  unmaintained 4.x line, which has advisories fixed only on 5.x. A fresh install now resolves
+  transformers 5.16.1 with sentence-transformers 6.3.0.
+- Version wording corrected in `worker/pyproject.toml`, the guard test comment, ISSUES.md
+  (heading, root cause, fix, watch-for), `docs/tech-stack.md` and CHANGELOG.
+- Re-verified in a fresh venv (GPU used, RTX 5070): the default model embeds (768-dim, same
+  leading values as on 4.57.6), and a one-epoch `train_embedding` on 4 triplets trains on CUDA,
+  saves and reloads. Worker suite 245 passed; ruff, `mypy --strict` and the holdout check are
+  clean. The guard still fails on 5.27.1.
+
+**What's next:** unchanged from the entry below.
+
+**Open questions / gotchas:** review nits 3 and 4 are left for follow-ups: pin the remote code
+revision (`revision=`/`code_revision=`), and `docs/tech-stack.md` mentions a uv lockfile the
+repo does not have.
+
+---
+
+## 2026-12-15 — Devin → next session (default embedder loads on a fresh install)
+
+**Timestamp:** 2026-12-15 21:58 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+463ef2c Hold transformers below 5 so the default Nomic embedder loads and trains
+```
+```
+On branch fm/helix-embedder-load
+nothing to commit, working tree clean
+```
+
+**Current task:** fix ISSUES.md "Default embedder fails to load on transformers 5" (part of audit
+M11). Done; the PR is raised from `fm/helix-embedder-load`.
+
+**What shipped:**
+- Reproduced on a fresh install (sentence-transformers 6.3.0, transformers 5.27.1): the default
+  model fails in `forward` on `get_extended_attention_mask`. The upstream remote code
+  (`nomic-ai/nomic-bert-2048`) is already at its latest revision, so there is nothing to update.
+- `worker/pyproject.toml` declares `transformers<5`; a fresh install now gets
+  sentence-transformers 5.7.0 and transformers 4.57.6. The model is unchanged.
+- Verified on this machine (free, local, GPU used: RTX 5070, torch 2.15.0+cu132): the default
+  model embeds (768-dim), and `train_embedding` on 4 triplets for 1 epoch trains on CUDA, saves,
+  and reloads. Worker suite: 245 passed; ruff and `mypy --strict` clean.
+- Guard: `test_transformers_keeps_api_the_nomic_remote_code_calls` (no download). It fails on the
+  old resolution and passes on the new one.
+
+**What's next:** rerun the live finetune check from the S2.3 work (it stopped at
+`train_embedding`) so a job gets through training to promotion.
+
+**Open questions / gotchas:**
+- The guard checks one method only; it does not load the model. The remote code revision is not
+  pinned, so an upstream change to `nomic-bert-2048` could still break loading.
+- Not run: Go tests and the web gate (no Go toolchain here; nothing in them changed).
+
+---
+
 ## 2026-12-15 — Devin → next session (miner fix: merge master)
 
 **Timestamp:** 2026-12-15 21:30 EST

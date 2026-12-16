@@ -124,7 +124,7 @@ Every choice below is justified against the alternatives we considered. Where th
 
 **Pick:** `sentence-transformers` + PyTorch for the fine-tuning loop, with `accelerate` as the training backend.
 
-**Why:** Mature library, sensible defaults, native InfoNCE loss support, integrates with HuggingFace model hub for sharing fine-tuned checkpoints. `sentence-transformers` `.fit()` delegates to `transformers.Trainer`, which requires `accelerate>=1.1.0` even for single-device CPU training; it is pinned explicitly in `worker/pyproject.toml` so the trainer is not a runtime-only surprise.
+**Why:** Mature library, sensible defaults, native InfoNCE loss support, integrates with HuggingFace model hub for sharing fine-tuned checkpoints. `sentence-transformers` `.fit()` delegates to `transformers.Trainer`, which requires `accelerate>=1.1.0` even for single-device CPU training; it is pinned explicitly in `worker/pyproject.toml` so the trainer is not a runtime-only surprise. `transformers` is held below 5.17: the Nomic Embed v1.5 remote modeling code calls `get_extended_attention_mask`, which transformers 5.17.0 removed, so the default model cannot load or train on 5.17 or later.
 
 ### tiktoken for chunk sizing
 

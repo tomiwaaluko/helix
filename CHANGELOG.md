@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Fix: the default embedder loads and trains on a fresh install.** `worker/pyproject.toml` now
+  declares `transformers<5.17`. Without it, a fresh install pulls in transformers 5.27.1, and the
+  Nomic Embed v1.5 remote code fails on a method transformers 5.17.0 removed, which broke indexing,
+  query embedding and fine-tune training. The model is unchanged. A new download-free test checks
+  that the method the remote code calls is still there.
+
 - **Fix: the ClickHouse miner reads saved retrieval results.** `mine_from_clickhouse` kept a
   `retrievals.results` entry only when it was a list, but ClickHouse (22.6+, including the 24.3
   we run) returns named tuples in JSONEachRow as objects (`{"passage_id", "score", "rank"}`). It

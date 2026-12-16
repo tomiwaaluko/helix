@@ -194,17 +194,31 @@
 
 ## Third-party bugs / traps
 
-### Default embedder fails to load on transformers 5
+### Default embedder fails to load on transformers 5 (5.17 and later)
 
-- **Date / session:** 2026-12-15, Devin (found, not fixed)
+- **Date / session:** 2026-12-15, Devin (found); fixed the same day, Devin
 - **Symptom:** `helix.cli index` (and any first query embedding) raises
   `AttributeError: 'NomicBertModel' object has no attribute 'get_extended_attention_mask'`.
-- **Root cause:** `sentence-transformers>=3.0` now resolves to 6.x, which requires
-  `transformers>=5`; the Hub remote code behind `nomic-ai/nomic-embed-text-v1.5`
-  (`trust_remote_code=True`) still calls a method transformers 5 removed.
-- **Fix:** none in the repo yet (needs pinning, which audit M11 covers). A fresh `worker/.venv`
-  cannot embed with the default model.
-- **Watch for:** the error above on a fresh install.
+  A finetune job that mines real triplets fails the same way inside `train_embedding`, so on a
+  fresh install no job gets past `training`.
+- **Root cause:** `sentence-transformers>=3.0` now resolves to 6.x with the newest
+  `transformers` (5.27.1); the Hub remote code behind `nomic-ai/nomic-embed-text-v1.5`
+  (`trust_remote_code=True`, `nomic-ai/nomic-bert-2048` at its latest revision `7710840`) still
+  calls `get_extended_attention_mask`, which transformers removed in 5.17.0 (present in every
+  wheel up to 5.16.1). Reproduced with sentence-transformers 6.3.0 and transformers 5.27.1.
+- **Fix:** `worker/pyproject.toml` declares `transformers<5.17`, so a fresh install resolves
+  sentence-transformers 6.3.0 and transformers 5.16.1. A `<5` ceiling also works, but it pins
+  the unmaintained 4.x line (4.57.6 has published advisories fixed only on 5.x). Same model,
+  same weights and remote code, so existing indexes and reported numbers still apply. Verified locally: the default model
+  embeds (768-dim), and a one-epoch `train_embedding` on 4 triplets runs on the GPU, saves, and
+  reloads.
+- **Guard:** `test_transformers_keeps_api_the_nomic_remote_code_calls` in
+  `tests/test_embedder.py` (no download) fails if the installed transformers lacks
+  `PreTrainedModel.get_extended_attention_mask`; CI installs fresh on every PR. It does not load
+  the model, so it misses any other remote-code break, and the remote code revision is not
+  pinned.
+- **Watch for:** the error above, or the guard failing after someone lifts the pin. Lift it only
+  once upstream remote code works on transformers 5.17+ (load + a tiny train, not just the guard).
 
 ### Floating `>=` pins broke mypy and a promotion test on a fresh install
 
