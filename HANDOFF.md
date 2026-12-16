@@ -5,6 +5,45 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S4.5a: scoped presigning)
+
+**Timestamp:** 2026-12-15 19:02 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+60f06fa Scope presigning to blob and artifact keys; drop S3 credential fallbacks (S4.5a)
+```
+```
+On branch fm/helix-scoped-presign
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.5a of the implementation plan (must merge before or with S2.2). Done; PR
+against master.
+
+**What shipped:**
+- `PresignAttrs` signs only `*_uri` keys naming `s3://<S3_BUCKET_BLOBS>/YYYY/MM/DD/<name>` or
+  `.../artifacts/<name>`; everything else is text. `presignArtifact` also requires `artifacts/`
+  (and now passes the key `artifact_uri`, not `u`).
+- No S3 credential fallback in Go or Python: `S3_ENDPOINT` with empty credentials exits the
+  orchestrator (now checked right after config load) and the worker at startup.
+- `S3_PUBLIC_ENDPOINT` (Go) is the presign host; the client has a fixed region so presigning
+  makes no network call. `make test-integration` defaults the compose credentials.
+- Writers checked: `maybe_offload` → `prompt_uri`/`completion_uri` (dated keys) and
+  `put_artifact` → `artifact_uri` (`artifacts/`) are all still presigned.
+
+**What's next:** S2.2 (telemetry wiring) is unblocked by this.
+
+**Open questions / gotchas:**
+- Not done (out of scope): Helm does not set `S3_PUBLIC_ENDPOINT` or `S3_BUCKET_BLOBS`
+  (defaults match the worker); Python `BlobStore.presign_get` (tests only) ignores
+  `S3_PUBLIC_ENDPOINT`; the dashboard still only treats `*_url` attrs as loadable blobs
+  (HANDOFF M5 note), so presigned `prompt_uri` shows as a link-less value until S4.6a/dashboard work.
+- `make`, `golangci-lint` and web `node_modules` were not available here; the Go, Python and
+  holdout steps of `make test`/`make lint` were run by hand. CI covers golangci-lint and web.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.1 review fixes)
 
 **Timestamp:** 2026-12-15 18:45 EST
