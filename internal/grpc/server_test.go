@@ -183,7 +183,7 @@ func (f *fakeEmbeddingJobs) UpdateEmbeddingJobPhase(context.Context, string, str
 }
 
 func TestCompleteTask_FinetuneOutput_KeepsTheGateDecisionInEmbeddingJobMetrics(t *testing.T) {
-	gate := `"gate":{"passed":false,"checks":{"sign_test":false}},"paired":{"sign_test_p":0.75},"deltas":[0.2,-0.1]`
+	gate := `"gate":{"passed":false,"checks":{"regression_budget":false},"hit_to_miss":[{"question_id":"q7","signature":"lexical_only"}]},"paired":{"sign_test_p":0.01},"deltas":[0.2,-0.1]`
 	tests := []struct {
 		name   string
 		output string
@@ -191,8 +191,8 @@ func TestCompleteTask_FinetuneOutput_KeepsTheGateDecisionInEmbeddingJobMetrics(t
 	}{
 		{
 			name:   "archived by the gate",
-			output: `{"job_id":"fj-1","outcome":"archived","before_recall":0.25,"after_recall":0.3,"reason":"not_significant",` + gate + `}`,
-			want:   `{"after":{"mean":0.3},"before":{"mean":0.25},"reason":"not_significant",` + gate + `}`,
+			output: `{"job_id":"fj-1","outcome":"archived","before_recall":0.25,"after_recall":0.3,"reason":"regression_budget",` + gate + `}`,
+			want:   `{"after":{"mean":0.3},"before":{"mean":0.25},"reason":"regression_budget",` + gate + `}`,
 		},
 		{
 			name:   "no gate ran (no failures mined)",

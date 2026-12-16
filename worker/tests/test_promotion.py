@@ -6,6 +6,7 @@ stubbed so the tests run without Docker, the 0.5 GB model, or gradient descent.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,8 @@ import pytest
 
 from helix.eval.harness import Example
 from helix.rag.promotion.promote import (
+    GateConfig,
+    PromoteConfig,
     PromoteResult,
     _bootstrap_ci,
     candidate_collection,
@@ -45,6 +48,14 @@ _EXAMPLE_NO_GOLD = Example(
     input={"question": "Unknown?"},
     expected_output={"answer": "?", "supporting_facts": []},
 )
+
+
+@pytest.fixture
+def corpus(tmp_path: Path) -> str:
+    """A real corpus file: a Hit->Miss question is labelled from its gold passage's text."""
+    path = tmp_path / "corpus.jsonl"
+    path.write_text(json.dumps({"id": _GOLD_ID, "text": "Paris is the capital of France."}))
+    return str(path)
 
 
 class _StubAdapter:
@@ -173,16 +184,14 @@ async def test_promote_candidate_promoted_when_candidate_better(
     assert adapter.aliases.get("corpus.active") == coll
 
 
-async def test_promote_candidate_archived_when_candidate_worse(
-    tmp_path: Path,
-) -> None:
+async def test_promote_candidate_archived_when_candidate_worse(tmp_path: Path, corpus: str) -> None:
     coll = candidate_collection("job-1")
     adapter = _StubAdapter()
     store = await _make_store(tmp_path)
     try:
         result = await promote_candidate(
             "ckpt",
-            "corpus.jsonl",
+            corpus,
             [_EXAMPLE],
             "job-1",
             checkpoint_uri="ckpt",
@@ -202,7 +211,9 @@ async def test_promote_candidate_archived_when_candidate_worse(
     assert "corpus.active" not in adapter.aliases
 
 
-async def test_promote_candidate_archives_a_mean_positive_but_non_significant_lift() -> None:
+async def test_promote_candidate_archives_a_mean_positive_but_non_significant_lift(
+    corpus: str,
+) -> None:
     """30 questions: 6 Miss->Hit, 4 Hit->Miss. The old mean-only rule would have swapped."""
     canary = [
         Example(
@@ -222,7 +233,7 @@ async def test_promote_candidate_archives_a_mean_positive_but_non_significant_li
 
     result = await promote_candidate(
         "ckpt",
-        "corpus.jsonl",
+        corpus,
         canary,
         "job-5",
         checkpoint_uri="ckpt",
@@ -236,6 +247,69 @@ async def test_promote_candidate_archives_a_mean_positive_but_non_significant_li
     assert result.status == "archived"
     assert result.metrics["reason"] == "not_significant"
     assert adapter.aliases == {}
+
+
+async def test_promote_candidate_archives_over_the_regression_budget_without_a_swap(
+    tmp_path: Path,
+) -> None:
+    """20 Miss->Hit, 5 Hit->Miss: significant, so only the budget can keep the alias."""
+    canary = [
+        Example(
+            id=f"q{i}",
+            input={"question": f"what is q{i}"},
+            expected_output={"supporting_facts": [{"doc_id": f"g{i}"}]},
+        )
+        for i in range(30)
+    ]
+    # g24's passage shares the question's token (semantic_mismatch); the rest share none.
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text(
+        "\n".join(
+            json.dumps({"id": f"g{i}", "text": f"q{i} facts" if i == 24 else "unrelated"})
+            for i in range(30)
+        )
+    )
+    coll = candidate_collection("job-6")
+
+    async def _retrieve(query: str, collection: str, k: int) -> list[str]:
+        i = int(query.rsplit("q", 1)[1])
+        hit = (i < 20 or i >= 25) if collection == coll else i >= 20
+        return [f"g{i}"] if hit else [_NEG_ID]
+
+    async def _promote(adapter: _StubAdapter, config: PromoteConfig) -> PromoteResult:
+        return await promote_candidate(
+            "ckpt",
+            corpus,
+            canary,
+            "job-6",
+            checkpoint_uri="ckpt",
+            adapter=adapter,  # type: ignore[arg-type]
+            store=store,
+            config=config,
+            index_fn=_make_index_fn(),
+            retrieve_fn=_retrieve,
+        )
+
+    budget = PromoteConfig(gate=GateConfig(max_hit_to_miss_per_signature={"lexical_only": 2}))
+    adapter = _StubAdapter()
+    store = await _make_store(tmp_path, job_id="job-6")
+    try:
+        result = await _promote(adapter, budget)
+        job = await store.get_embedding_job("job-6")
+        default = await _promote(_StubAdapter(), PromoteConfig())
+    finally:
+        await store.__aexit__(None, None, None)
+
+    flips = [{"question_id": f"q{i}", "signature": "lexical_only"} for i in range(20, 24)]
+    flips.append({"question_id": "q24", "signature": "semantic_mismatch"})
+    assert result.metrics["paired"]["sign_test_p"] < 0.01
+    assert (result.status, result.metrics["reason"]) == ("archived", "regression_budget")
+    assert result.metrics["gate"]["hit_to_miss"] == flips
+    assert adapter.aliases == {}
+    assert job is not None and job.status == "archived"
+    assert job.metrics is not None and job.metrics["gate"]["hit_to_miss"] == flips
+    assert default.status == "promoted"  # no budget by default, and the flips still recorded
+    assert default.metrics["gate"]["hit_to_miss"] == flips
 
 
 async def test_promote_candidate_archived_when_tied(tmp_path: Path) -> None:
@@ -316,13 +390,13 @@ async def test_promote_candidate_updates_job_on_promotion(tmp_path: Path) -> Non
     assert "delta_mean" in job.metrics
 
 
-async def test_promote_candidate_updates_job_on_archive(tmp_path: Path) -> None:
+async def test_promote_candidate_updates_job_on_archive(tmp_path: Path, corpus: str) -> None:
     coll = candidate_collection("job-1")
     store = await _make_store(tmp_path)
     try:
         await promote_candidate(
             "ckpt",
-            "corpus.jsonl",
+            corpus,
             [_EXAMPLE],
             "job-1",
             checkpoint_uri="ckpt",

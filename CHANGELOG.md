@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Add: an optional regression budget in the promotion gate (S3.2).** `HELIX_GATE_MAX_HIT_TO_MISS`
+  caps the canary questions that go from a hit to a miss, and
+  `HELIX_GATE_MAX_HIT_TO_MISS_LEXICAL_ONLY` and `..._SEMANTIC_MISMATCH` cap them per failure
+  signature. Those are the only labels `classify()` gives a question with no gold retrieved, so
+  any other `HELIX_GATE_MAX_HIT_TO_MISS_*` name (a typo, `MULTI_HOP_MISS`, `AMBIGUOUS`) fails at
+  startup instead of leaving the gate without a budget. Over budget archives with
+  `reason: regression_budget` and no alias swap. Both are unset by default, so a borderline lift
+  still promotes: a budget of 0 would archive the recorded B3 (3 Hit->Miss), B4 (4) and B5 (4)
+  canaries. `metrics.gate` always lists the Hit->Miss questions (`question_id`, and the
+  `classify()` signature of the after-arm miss) and reaches `embedding_jobs.metrics`.
+
 - **Change: the promotion gate requires a significant paired lift (S3.1).** A candidate used to
   promote on any positive mean recall@10 difference. It now promotes only when all of these hold
   at one test level `alpha` (default 0.10): at least `min_n` canary questions (default 30), the

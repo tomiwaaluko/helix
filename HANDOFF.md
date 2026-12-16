@@ -5,6 +5,95 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.2: review fixes on PR 18)
+
+**Timestamp:** 2026-12-16 01:16 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+6c0bc93 Fail fast on regression budgets the gate can never apply
+```
+```
+On branch fm/helix-regression-budget
+Your branch is ahead of 'origin/fm/helix-regression-budget' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 1 to 4 on https://github.com/tomiwaaluko/helix/pull/18. Done.
+
+**What shipped:**
+- **(1)** Any `HELIX_GATE_MAX_HIT_TO_MISS_*` name other than `_LEXICAL_ONLY` or
+  `_SEMANTIC_MISMATCH` raises at startup and names the variable, so a typo can no longer leave
+  the gate without a budget.
+- **(2)** Budgets exist only for `BUDGET_SIGNATURES = (lexical_only, semantic_mismatch)`. A
+  Hit->Miss question has no gold doc retrieved, so `classify()` (unchanged) cannot label it
+  `multi_hop_miss` or `ambiguous`. `GateConfig` rejects the other two with that reason. README,
+  CHANGELOG, `docs/PROJECT.md`, `docs/data-model.md` and ISSUES now say so. `after_retrieved`
+  is still passed to `classify()`, with a comment explaining that it cannot change the label.
+- **(3)** `load_corpus(path, ids)` keeps only the flipped questions' gold passages.
+- **(4)** New tests: the per-signature cap boundary, a negative per-signature cap, and the
+  default run's recorded `hit_to_miss`.
+
+**Evidence:** worker suite 308 passed; ruff, `mypy --strict`, the holdout check and
+`go test ./internal/grpc/` are clean. Each of these mutations fails at least one test: `<=`
+changed to `<`, the negative cap check removed, no labels without a budget, the env typo
+check removed, and all four signatures allowed.
+
+**What's next:** S3.3 (canary reuse accounting).
+
+**Open questions / gotchas:** none new.
+
+---
+
+## 2026-12-16 — Devin → next session (S3.2: regression budget)
+
+**Timestamp:** 2026-12-16 01:04 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5cbf858 Let the promotion gate cap Hit->Miss regressions (S3.2)
+```
+```
+On branch fm/helix-regression-budget
+nothing to commit, working tree clean
+```
+
+**Current task:** plan slice S3.2. Done; one PR against master for review.
+
+**What shipped:**
+- `GateConfig.max_hit_to_miss` (overall) and `max_hit_to_miss_per_signature`, read from
+  `HELIX_GATE_MAX_HIT_TO_MISS` and `HELIX_GATE_MAX_HIT_TO_MISS_<SIGNATURE>`. Both are unset by
+  default. Over budget archives with `reason: regression_budget` and no alias swap. Reason order:
+  `canary_too_small`, `regression_budget`, `not_significant`.
+- `metrics.gate.hit_to_miss` always lists each Hit->Miss question (`question_id`, and the
+  `classify()` signature of its after-arm miss). It rides the existing `gate` passthrough, so the
+  worker and the orchestrator need no code change; the fixtures of both passthrough tests now
+  carry it.
+- ISSUES.md rollout note: S2.4 and S3.1 (and now S3.2) have not run against the real model, a
+  live Qdrant or MinIO.
+
+**Evidence:**
+- The recorded canaries have 3 (B3), 4 (B4) and 4 (B5) Hit->Miss questions, so a budget of 0
+  would archive all three. That is why the default has no budget.
+- Worker suite: 305 passed. Go: `go test ./cmd/... ./internal/... ./gen/...` all ok. Ruff,
+  `mypy --strict`, gofmt and `go vet` are clean. Go ran from the worktree's gitignored `.scratch`.
+  `golangci-lint` and the web gate were not run here (no Go lint binary; web untouched).
+- Two mutations now fail tests: dropping the per-signature check, and reporting
+  `not_significant` instead of `regression_budget`.
+
+**What's next:** S3.3 (canary reuse accounting).
+
+**Open questions / gotchas:**
+- A question's label joins the text of all its gold docs, so overlap with any gold passage makes it
+  `semantic_mismatch`. After-arm recall is 0, so `multi_hop_miss` never appears in a label.
+- `promote_candidate` now reads `corpus_path` when any question flips Hit->Miss. A test that
+  passes a fake path and has a flip fails with `FileNotFoundError`.
+- The recorded canary fixtures hold no question text, so their per-signature counts are unknown.
+
+---
+
 ## 2026-12-16 — Devin → next session (S3.1: review fixes on PR 17)
 
 **Timestamp:** 2026-12-16 00:49 EST

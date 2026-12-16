@@ -226,16 +226,18 @@ CREATE TABLE embedding_jobs (
 ```
 
 `metrics` shape (written by the orchestrator when a worker's `finetune_job` task completes;
-the promotion gate is S3.1):
+the promotion gate is S3.1, its regression budget S3.2):
 
 ```json
 {
   "before": {"mean": 0.253},
   "after":  {"mean": 0.343},
   "gate": {
-    "rule": "n >= min_n and paired (1 - alpha) CI low > min_effect and improved > regressed with two-sided sign-test p < alpha",
+    "rule": "n >= min_n and paired (1 - alpha) CI low > min_effect and improved > regressed with two-sided sign-test p < alpha and Hit->Miss questions within max_hit_to_miss (overall and per signature; unset means no budget)",
     "alpha": 0.1, "min_n": 30, "min_effect": 0.0,
-    "checks": {"min_n": true, "ci_low_gt_min_effect": true, "sign_test": true},
+    "max_hit_to_miss": null, "max_hit_to_miss_per_signature": {},
+    "hit_to_miss": [{"question_id": "q17", "signature": "lexical_only"}],
+    "checks": {"min_n": true, "ci_low_gt_min_effect": true, "sign_test": true, "regression_budget": true},
     "passed": true
   },
   "paired": {
@@ -247,9 +249,12 @@ the promotion gate is S3.1):
 }
 ```
 
-`deltas` holds each canary question's after − before recall@10, in canary order. `reason`
-(`not_significant`, `canary_too_small` or `no_artifact_store`) is present when a candidate was
-archived for one. A job that ended before the canary (`no_failures`, `no_triplets`) has only
+`deltas` holds each canary question's after − before recall@10, in canary order.
+`gate.hit_to_miss` lists the canary questions that found gold before and none after, each with
+the `classify()` failure signature of its after-arm miss (`lexical_only` or `semantic_mismatch`:
+no gold doc was retrieved, so the other two cannot occur); the regression budget counts them.
+`reason` (`canary_too_small`, `regression_budget`, `not_significant` or `no_artifact_store`)
+is present when a candidate was archived for one. A job that ended before the canary (`no_failures`, `no_triplets`) has only
 the two means, at 0. The CLI's SQLite store keeps the full per-arm CIs (`mean`, `std`, `ci_low`,
 `ci_high`, `n`) and `delta_mean` as well. `finetune_jobs` has no metrics column: the decision
 lives in its linked `embedding_jobs` row.

@@ -586,9 +586,11 @@ the reranker is not promoted. Atomically swap `corpus.active` to the candidate o
 when the paired gate passes at one test level `alpha` (default 0.10): at least `min_n`
 questions (default 30), the paired `1 - alpha` bootstrap CI's low end above `min_effect`
 (default 0.0), and more improved than regressed questions with an exact two-sided
-sign-test p < `alpha` (`GateConfig`, `HELIX_GATE_*`); otherwise archive. The
+sign-test p < `alpha`, and no more Hit->Miss questions than the optional regression budget
+allows, overall and per failure signature (`lexical_only`, `semantic_mismatch`; unset by default; `GateConfig`, `HELIX_GATE_*`);
+otherwise archive. The
 `embedding_jobs` row records `promoted` or `archived` with the gate decision
-(`metrics.gate`), the paired CI, p-values and flips (`metrics.paired`), the per-question
+(`metrics.gate`, with the Hit->Miss questions and their signatures), the paired CI, p-values and flips (`metrics.paired`), the per-question
 deltas and any archive reason, regardless of outcome. The worker path stores only the means
 of the per-arm CIs; the CLI's SQLite store keeps the full CIs.
 

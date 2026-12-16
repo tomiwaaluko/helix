@@ -41,6 +41,11 @@ def sign_test_p(improved: int, regressed: int) -> float:
     return min(1.0, 2 * tail)
 
 
+def hit_to_miss_indices(before: list[float], after: list[float]) -> list[int]:
+    """Questions that found gold before and none after (the gate's regression budget counts)."""
+    return [i for i, (b, a) in enumerate(zip(before, after, strict=True)) if b > 0.0 and a == 0.0]
+
+
 def flip_counts(before: list[float], after: list[float]) -> dict[str, int]:
     """Per-question movement between two arms (recall is fractional for multi-gold questions)."""
     pairs = list(zip(before, after, strict=True))
@@ -49,5 +54,5 @@ def flip_counts(before: list[float], after: list[float]) -> dict[str, int]:
         "regressed": sum(1 for b, a in pairs if a - b < -_EPS),
         "unchanged": sum(1 for b, a in pairs if abs(a - b) <= _EPS),
         "miss_to_hit": sum(1 for b, a in pairs if b == 0.0 and a > 0.0),
-        "hit_to_miss": sum(1 for b, a in pairs if b > 0.0 and a == 0.0),
+        "hit_to_miss": len(hit_to_miss_indices(before, after)),
     }
