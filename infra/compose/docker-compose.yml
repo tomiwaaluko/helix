@@ -52,6 +52,11 @@ services:
 
   clickhouse:
     image: clickhouse/clickhouse-server:24.3
+    environment:
+      # Without a user the image limits `default` to in-container clients, so the
+      # host-run collector and orchestrator could not connect.
+      CLICKHOUSE_USER: helix
+      CLICKHOUSE_PASSWORD: helix
     ports:
       - "8123:8123"
       - "9000:9000"

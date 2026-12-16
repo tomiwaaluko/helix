@@ -34,6 +34,8 @@ import nats.js
 import nats.js.errors
 
 from helix.logging import SpanLogger
+from helix.otel import OtelSpanExporter
+from helix.runtime.context import TaskMeta, current_task_meta
 from helix.runtime.idempotency import Idempotency
 
 if TYPE_CHECKING:
@@ -232,8 +234,19 @@ class RemoteEngine:
 
         assert self._stub is not None
         token = _current_task.set(_TaskCtx(task_id=task_id, attempt=attempt, stub=self._stub))
+        meta = TaskMeta(
+            run_id=envelope.run_id, task_id=task_id, worker_id=self._worker_id, attempt=attempt
+        )
+        meta_token = current_task_meta.set(meta)
+        span_attrs = meta.span_attrs()
+        if isinstance(question := input_data.get("question"), str):
+            span_attrs["question"] = question  # the labelled miner joins on it
+        workflow_span = OtelSpanExporter(
+            envelope.workflow_name, span_attrs, trace_id=envelope.trace_id
+        )
         try:
-            result = await handler(**input_data)
+            with workflow_span:
+                result = await handler(**input_data)
             duration_ms = int(time.monotonic() * 1000) - start_ms
             output_json = json.dumps(
                 result if isinstance(result, dict) else {"result": str(result)}
@@ -245,7 +258,7 @@ class RemoteEngine:
                 status="succeeded",
                 output=output_json,
                 error="",
-                span_id=span_id,
+                span_id=workflow_span.span_id or span_id,
                 duration_ms=duration_ms,
             )
         except Exception as exc:  # noqa: BLE001
@@ -259,10 +272,11 @@ class RemoteEngine:
                 status="failed",
                 output=b"{}",
                 error=str(exc),
-                span_id=span_id,
+                span_id=workflow_span.span_id or span_id,
                 duration_ms=duration_ms,
             )
         finally:
+            current_task_meta.reset(meta_token)
             _current_task.reset(token)
 
     async def _complete(

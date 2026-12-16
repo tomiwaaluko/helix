@@ -172,6 +172,18 @@
 
 ## Third-party bugs / traps
 
+### Default embedder fails to load on transformers 5
+
+- **Date / session:** 2026-12-15, Devin (found, not fixed)
+- **Symptom:** `helix.cli index` (and any first query embedding) raises
+  `AttributeError: 'NomicBertModel' object has no attribute 'get_extended_attention_mask'`.
+- **Root cause:** `sentence-transformers>=3.0` now resolves to 6.x, which requires
+  `transformers>=5`; the Hub remote code behind `nomic-ai/nomic-embed-text-v1.5`
+  (`trust_remote_code=True`) still calls a method transformers 5 removed.
+- **Fix:** none in the repo yet (needs pinning, which audit M11 covers). A fresh `worker/.venv`
+  cannot embed with the default model.
+- **Watch for:** the error above on a fresh install.
+
 ### Floating `>=` pins broke mypy and a promotion test on a fresh install
 
 - **Date / session:** 2026-12-15, Devin
@@ -211,6 +223,45 @@
 
 ## Pipeline / design traps
 
+### Worker spans never reached ClickHouse, and would not have formed a trace if they had
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** the trace, retrievals and LLM-calls views were empty for every run made through
+  the orchestrator, and the production miner had no input.
+- **Root cause:** nothing called `configure_otel`, so `OtelSpanExporter` was always a no-op in
+  the worker. Had it been on, each span would still have been its own trace: `start_span` was
+  given no parent and nothing made a span current. `run_id` came from `current_eval_run_id`,
+  which only the eval harness set, and no span carried `task_id`/`worker_id`/`attempt_number`.
+- **Fix:** the worker calls `configure_otel(OTEL_EXPORTER_OTLP_ENDPOINT)` at startup and
+  `make worker` defaults it to `localhost:4317` (`make collector`). `RemoteEngine` sets
+  `current_task_meta` (run, task, worker, attempt) per task and wraps the handler in a workflow
+  span whose remote parent carries the envelope's 32-hex `trace_id`. `OtelSpanExporter` makes
+  its span current, so retrieval and LLM spans (including `asyncio.gather` children) nest under
+  it. The parent span id is invented, so the dashboard shows the workflow span as the root.
+  Exit flushes through `_shutdown_bounded` (3 s) instead of the SDK's exit hook, which retried a
+  down collector for ~30 s, so Ctrl-C on `make worker` without `make collector` hung; SIGTERM is
+  routed to the Ctrl-C path so a pod stop flushes the last batch.
+- **Guard:** `tests/test_remote_engine_otel.py` (in-memory exporter: one trace, envelope
+  trace_id, children parented to the workflow span, task attributes on every span; error status
+  and context restored on failure; worker start calls `configure_otel` and sets the SIGTERM
+  handler; bounded exit flush).
+- **Watch for:** spans with a new random trace_id per span (something stopped attaching the
+  context), or a run whose `trace_id` is not 32 lowercase hex (the workflow then starts a fresh
+  trace that the trace endpoint cannot find).
+
+### Runs never reach a `make worker` worker: dispatch pool is the workflow name
+
+- **Date / session:** 2026-12-15, Devin (found, not fixed)
+- **Symptom:** `POST /api/v1/runs` for `deep_research` stays `running`; its task stays `ready`
+  with 0 attempts. The NATS stream holds the message; consumer `worker-research` has 0 pending.
+- **Root cause:** `createRun` publishes to `helix.tasks.dispatch.<workflow_name>`
+  (`deep_research`), but `make worker`, the worker's `--pool` default and the chart all use
+  `research`.
+- **Fix:** none yet (needs a choice: map workflows to pools in the orchestrator, or rename the
+  pool). Workaround: run the worker with `--pool deep_research`.
+- **Watch for:** the symptom above; `curl localhost:8222/jsz?consumers=true` shows which
+  subjects have consumers.
+
 ### Collector dropped every retrieval and LLM-call row; the integration tests hid it
 
 - **Date / session:** 2026-12-15, Devin
@@ -240,12 +291,28 @@
   log, never to the span sender. Open: `recall_at_k` is never computed (DEFAULT 0), so
   `/retrievals` colors every row red; fixing that needs a schema or API/web change.
 
+### Compose ClickHouse rejected every host client
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** `make collector` logged `clickhouse connect failed ... helix: Authentication
+  failed`; the orchestrator's `default` user failed the same way and disabled the trace endpoint.
+- **Root cause:** with no `CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD`, the image writes
+  `users.d/default-user.xml` limiting `default` to `127.0.0.1`/`::1` inside the container, and
+  no `helix` user exists although the Makefile's URL used `helix:helix`.
+- **Fix:** compose sets `CLICKHOUSE_USER=helix`, `CLICKHOUSE_PASSWORD=helix` (the image then
+  removes `default`); `make orchestrator` and `make test-integration` use
+  `clickhouse://helix:helix@localhost:9000/default`, as `make collector` already did, and the
+  Python integration leg gets `CLICKHOUSE_HTTP_URL=http://helix:helix@localhost:8123`. An existing volume keeps working: the user is config, not data.
+- **Guard:** none (the live stack is not in CI).
+- **Watch for:** `Authentication failed` from ClickHouse after editing compose or the URLs.
+
 ### Trace view presigned any `s3://` attribute value, in any bucket
 
 - **Date / session:** 2026-12-15, Devin
-- **Symptom:** none yet (latent: spans do not reach ClickHouse). Once they do, a run whose
-  question is an `s3://…` URI gets that object presigned in the trace view, because the
-  retrieval span's `query` attribute is the user's sub-query.
+- **Symptom:** latent until the worker exported spans (it does since S2.2). With spans in
+  ClickHouse, a run whose question is an `s3://…` URI would get that object presigned in the
+  trace view, because the retrieval span's `query` and the workflow span's `question` attributes
+  are the user's text.
 - **Root cause:** `PresignAttrs` signed every value starting with `s3://`, whatever the key or
   bucket, with the orchestrator's MinIO key. Both the Go presigner and the worker's `BlobStore`
   also fell back to the compose MinIO credentials when `S3_ACCESS_KEY`/`S3_SECRET_KEY` were

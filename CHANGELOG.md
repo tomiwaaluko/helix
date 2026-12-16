@@ -11,6 +11,19 @@
   now fail on any writer error. `github.com/shopspring/decimal` (already in the module graph via
   clickhouse-go) is now a direct dependency.
 
+- **Fix: worker spans reach the collector as one trace per run.** The worker configures OTel
+  from `OTEL_EXPORTER_OTLP_ENDPOINT` (it never did), and `make worker` points it at
+  `make collector` (`localhost:4317`; set it empty to disable). Each task runs inside a
+  `deep_research` / `finetune_job` workflow span that joins the run's `trace_id`, with the
+  question as an attribute; retrieval and LLM spans are its children and carry `run_id`,
+  `task_id`, `worker_id` and `attempt_number`. `current_eval_run_id` became `current_task_meta`
+  (the harness sets its `run_id`). Unset endpoint or a down collector: the worker runs as before,
+  and failed exports are dropped. Exit waits at most 3 s to flush spans (the SDK hook could hang
+  ~30 s on a down collector), SIGTERM exits like Ctrl-C so the last batch is flushed, and
+  `task_attempts.span_id` is now the workflow span's id. A non-hex run `trace_id` logs a warning. Compose ClickHouse now has a `helix`/`helix` user, which
+  `make orchestrator` and `make test-integration` (including its `CLICKHOUSE_HTTP_URL`) use; host
+  clients could not log in before.
+
 - **Security: presigning is scoped, and S3 credentials have no fallback.** The trace endpoint
   presigns a span attribute only when its key ends in `_uri` and the value is
   `s3://<S3_BUCKET_BLOBS>/` with a key under `YYYY/MM/DD/` or `artifacts/` (what the worker
