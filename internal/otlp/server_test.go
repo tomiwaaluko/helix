@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shopspring/decimal"
 	collectorv1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	resourcev1 "go.opentelemetry.io/proto/otlp/resource/v1"
@@ -344,7 +345,7 @@ func TestExport_LlmCallSpan_CallsLlmCallSink(t *testing.T) {
 		stringAttr("provider", "anthropic"),
 		stringAttr("prompt_tokens", "100"),
 		stringAttr("completion_tokens", "50"),
-		stringAttr("cost_usd", "0.001"),
+		stringAttr("cost_usd", "1.5e-05"), // Python str(float) form
 		stringAttr("run_id", "run-abc"),
 	}
 	req := retrievalSpanReq("llm_call", attrs)
@@ -368,6 +369,40 @@ func TestExport_LlmCallSpan_CallsLlmCallSink(t *testing.T) {
 	}
 	if row.TotalTokens != 150 {
 		t.Errorf("TotalTokens: want 150, got %d", row.TotalTokens)
+	}
+	if want := decimal.RequireFromString("0.000015"); !row.CostUSD.Equal(want) {
+		t.Errorf("CostUSD: want %s, got %s", want, row.CostUSD)
+	}
+}
+
+// cost_usd is Decimal(10, 6) and clickhouse-go truncates extra digits, so the collector rounds.
+func TestExport_LlmCallSpan_RoundsCostToSixDecimals(t *testing.T) {
+	cases := []struct{ sent, want string }{
+		{"1.5e-05", "0.000015"},
+		{"2.9999999e-06", "0.000003"},
+		{"4e-07", "0"},
+		{"6e-07", "0.000001"},
+		{"", "0"},
+		{"not-a-number", "0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.sent, func(t *testing.T) {
+			lcSink := &captureLlmCallSink{}
+			srv := otlpserver.NewServer(&captureSink{}, discardLog()).WithLlmCalls(lcSink)
+			req := retrievalSpanReq("llm_call", []*commonv1.KeyValue{
+				stringAttr("kind", "llm"),
+				stringAttr("cost_usd", tc.sent),
+			})
+			if _, err := srv.Export(context.Background(), req); err != nil {
+				t.Fatalf("Export: %v", err)
+			}
+			if len(lcSink.rows) != 1 {
+				t.Fatalf("want 1 llm call row, got %d", len(lcSink.rows))
+			}
+			if got, want := lcSink.rows[0].CostUSD, decimal.RequireFromString(tc.want); !got.Equal(want) {
+				t.Errorf("CostUSD: want %s, got %s", want, got)
+			}
+		})
 	}
 }
 

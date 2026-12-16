@@ -19,6 +19,7 @@ import io
 import logging
 import os
 import shutil
+import signal
 import sys
 import tarfile
 import traceback
@@ -32,6 +33,7 @@ from helix import configure_redis
 from helix.eval.corpus import load_corpus
 from helix.eval.harness import load_dataset
 from helix.logging import SpanLogger
+from helix.otel import configure_otel
 from helix.rag.miner.miner import FailureCase, mine_from_clickhouse
 from helix.rag.promotion.backends import build_promotion_backends
 from helix.rag.promotion.lock import promotion_lock
@@ -413,6 +415,10 @@ async def _run(
     data: DataPaths,
 ) -> None:
     span_logger = SpanLogger()
+    # No-op when unset; export failures (collector down) are dropped off the event loop.
+    configure_otel(os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    # SIGTERM takes the Ctrl-C path: the engine drains and the exit hook flushes spans.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     # M3 infra: Redis (exactly-once + rate limit) and MinIO (blob offload).
     # All three are no-ops when their env vars are unset.

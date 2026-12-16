@@ -16,7 +16,8 @@ type ResultTuple struct {
 	Rank      uint32  `ch:"rank"`
 }
 
-// RetrievalRow is a single row written to the retrievals table.
+// RetrievalRow is a single row written to the retrievals table. gold_passage_id and
+// recall_at_k are left out so their table DEFAULTs apply (see insertRetrievals).
 type RetrievalRow struct {
 	TraceID        string        `ch:"trace_id"`
 	SpanID         string        `ch:"span_id"`
@@ -29,6 +30,11 @@ type RetrievalRow struct {
 	StartTime      time.Time     `ch:"start_time"`
 	DurationMs     uint32        `ch:"duration_ms"`
 }
+
+// insertRetrievals names its columns: without a list, clickhouse-go requires every table
+// column in the row struct, so a column that has a DEFAULT would still break the insert.
+const insertRetrievals = "INSERT INTO retrievals (trace_id, span_id, run_id, query, query_embedding, " +
+	"retriever, top_k, results, start_time, duration_ms)"
 
 // RetrievalWriter buffers RetrievalRows and flushes them to ClickHouse periodically.
 // Retrieval telemetry is fire-and-forget (same pattern as BatchWriter for spans).
@@ -130,7 +136,7 @@ func (rw *RetrievalWriter) flush(batch []RetrievalRow) error {
 	}
 
 	ctx := context.Background()
-	pb, err := rw.conn.PrepareBatch(ctx, "INSERT INTO retrievals")
+	pb, err := rw.conn.PrepareBatch(ctx, insertRetrievals)
 	if err != nil {
 		return fmt.Errorf("prepare retrieval batch: %w", err)
 	}

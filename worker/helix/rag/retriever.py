@@ -22,7 +22,7 @@ from typing import Any
 
 from helix.logging import SpanLogger
 from helix.otel import OtelSpanExporter, is_configured
-from helix.runtime.context import current_eval_run_id
+from helix.runtime.context import current_task_meta
 from helix.tools.bm25 import BM25Index
 from helix.tools.embedder import Embedder
 from helix.tools.qdrant_adapter import QdrantAdapter
@@ -71,7 +71,7 @@ def _emit_retrieval_otel(attrs: dict[str, Any]) -> None:
         "retriever": str(attrs.get("retriever", "")),
         "top_k": str(attrs.get("top_k", 0)),
         "results": json.dumps(attrs.get("results", [])),
-        "run_id": current_eval_run_id.get(),
+        **current_task_meta.get().span_attrs(),
     }
     with OtelSpanExporter("retrieve", otel_attrs):
         pass

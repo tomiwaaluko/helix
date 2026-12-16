@@ -46,7 +46,7 @@ func (r *LlmCallReader) ListLlmCalls(ctx context.Context, runID string) ([]LlmCa
 		const q = `
 			SELECT trace_id, span_id, run_id, provider, model,
 			       prompt_tokens, completion_tokens, total_tokens,
-			       cost_usd, start_time, duration_ms, status
+			       toFloat64(cost_usd) AS cost_usd, start_time, duration_ms, status
 			FROM llm_calls
 			WHERE run_id = ?
 			ORDER BY start_time DESC
@@ -56,7 +56,7 @@ func (r *LlmCallReader) ListLlmCalls(ctx context.Context, runID string) ([]LlmCa
 		const q = `
 			SELECT trace_id, span_id, run_id, provider, model,
 			       prompt_tokens, completion_tokens, total_tokens,
-			       cost_usd, start_time, duration_ms, status
+			       toFloat64(cost_usd) AS cost_usd, start_time, duration_ms, status
 			FROM llm_calls
 			ORDER BY start_time DESC
 			LIMIT 500`
