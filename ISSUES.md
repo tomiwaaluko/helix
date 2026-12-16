@@ -413,6 +413,22 @@
 
 ## Pipeline / design traps
 
+### Trace view never offered presigned `*_uri` blobs; artifact link took any scheme
+
+- **Date / session:** 2026-12-16, Devin (S4.6a)
+- **Symptom:** with presigning on, `prompt_uri`/`completion_uri` showed as a bare URL in the
+  trace view, never a "Load payload" button. The embeddings view rendered any `artifact_uri` as a
+  "download" link, including `javascript:` and unsigned `s3://` values.
+- **Root cause:** the orchestrator presigns attributes whose key ends in `_uri`
+  (`internal/minio/presigner.go`), but `span-tree.tsx` checked `_url` and an `https://` prefix
+  (local MinIO presigns `http://`). `embedding-job-table.tsx` put the raw value in `href`.
+- **Fix:** `safeHref` in `web/lib/utils.ts` (absolute `http:`/`https:` only); both renderers go
+  through it and the trace view accepts `_uri` and `_url` keys.
+- **Guard:** `safeHref` cases in `web/lib/__tests__/utils.test.ts`; component tests in
+  `embedding-job-table.test.tsx` and `span-tree.test.tsx` (unsafe values render as text).
+- **Watch for:** any new `href={...}` or `fetch(...)` fed from API data: route it through
+  `safeHref`.
+
 ### Worker spans never reached ClickHouse, and would not have formed a trace if they had
 
 - **Date / session:** 2026-12-15, Devin

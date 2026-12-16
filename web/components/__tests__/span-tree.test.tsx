@@ -120,4 +120,43 @@ describe("SpanTree", () => {
     await user.click(screen.getByText("llm.completion"));
     await waitFor(() => screen.getByText("Load payload"));
   });
+
+  it.each([
+    [
+      "presigned https _uri",
+      "prompt_uri",
+      "https://minio.example.com/helix-blobs/p.bin?X-Amz-Signature=1",
+    ],
+    [
+      "presigned http _uri",
+      "completion_uri",
+      "http://localhost:9100/helix-blobs/c.bin?X-Amz-Signature=1",
+    ],
+  ])('renders "Load payload" for a %s attribute', async (_label, key, value) => {
+    const user = userEvent.setup();
+    mockFetchTrace.mockResolvedValue(blobTrace(key, value));
+    renderWithClient(<SpanTree runId="run-1" />);
+    await waitFor(() => screen.getByText("task.root"));
+    await user.click(screen.getByText("task.root"));
+    expect(await screen.findByText("Load payload")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["javascript: _uri", "prompt_uri", "javascript:alert(1)"],
+    ["unsigned s3 _uri", "prompt_uri", "s3://helix-blobs/p.bin"],
+    ["https value on a non-blob key", "source", "https://example.com/page"],
+  ])("renders a %s attribute as plain text", async (_label, key, value) => {
+    const user = userEvent.setup();
+    mockFetchTrace.mockResolvedValue(blobTrace(key, value));
+    renderWithClient(<SpanTree runId="run-1" />);
+    await waitFor(() => screen.getByText("task.root"));
+    await user.click(screen.getByText("task.root"));
+    expect(await screen.findByText(value)).toBeInTheDocument();
+    expect(screen.queryByText("Load payload")).not.toBeInTheDocument();
+  });
 });
+
+function blobTrace(key: string, value: string): TraceResponse {
+  const base = makeTrace();
+  return { ...base, spans: [{ ...base.spans[0], attributes: { [key]: value } }] };
+}

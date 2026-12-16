@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchTrace } from "@/lib/api";
 import type { SpanRecord } from "@/lib/types";
+import { safeHref } from "@/lib/utils";
 import type { BadgeProps } from "@/components/ui/badge";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -106,7 +107,8 @@ function SpanAttrs({ attrs, depth }: { attrs: Record<string, string>; depth: num
 function AttrRow({ name, value }: { name: string; value: string }) {
   const [payload, setPayload] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const isBlob = value.startsWith("https://") && name.endsWith("_url");
+  // The orchestrator presigns *_uri attributes (internal/minio); *_url is still accepted.
+  const isBlob = (name.endsWith("_uri") || name.endsWith("_url")) && safeHref(value) !== null;
 
   async function loadBlob() {
     setLoading(true);

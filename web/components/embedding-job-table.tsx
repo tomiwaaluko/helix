@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/table";
 import { fetchEmbeddingJobs } from "@/lib/api";
 import type { EmbeddingJob } from "@/lib/types";
+import { safeHref } from "@/lib/utils";
 
 function StatusBadge({ status }: { status: string }) {
   const colour =
@@ -79,6 +80,7 @@ export function EmbeddingJobTable() {
             const before = metrics?.before?.mean ?? null;
             const after = metrics?.after?.mean ?? null;
             const delta = before != null && after != null ? after - before : null;
+            const artifactHref = safeHref(job.artifact_uri);
             return (
               <TableRow key={job.id}>
                 <TableCell className="font-mono text-xs">{job.id.slice(0, 8)}…</TableCell>
@@ -98,9 +100,9 @@ export function EmbeddingJobTable() {
                   {job.promoted_at ? new Date(job.promoted_at).toLocaleDateString() : "—"}
                 </TableCell>
                 <TableCell className="text-xs">
-                  {job.artifact_uri ? (
+                  {artifactHref ? (
                     <a
-                      href={job.artifact_uri}
+                      href={artifactHref}
                       className="text-blue-600 underline"
                       target="_blank"
                       rel="noreferrer"
@@ -108,7 +110,7 @@ export function EmbeddingJobTable() {
                       download
                     </a>
                   ) : (
-                    "—"
+                    job.artifact_uri || "—"
                   )}
                 </TableCell>
               </TableRow>
