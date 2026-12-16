@@ -211,6 +211,31 @@
 
 ## Pipeline / design traps
 
+### Trace view presigned any `s3://` attribute value, in any bucket
+
+- **Date / session:** 2026-12-15, Devin
+- **Symptom:** none yet (latent: spans do not reach ClickHouse). Once they do, a run whose
+  question is an `s3://…` URI gets that object presigned in the trace view, because the
+  retrieval span's `query` attribute is the user's sub-query.
+- **Root cause:** `PresignAttrs` signed every value starting with `s3://`, whatever the key or
+  bucket, with the orchestrator's MinIO key. Both the Go presigner and the worker's `BlobStore`
+  also fell back to the compose MinIO credentials when `S3_ACCESS_KEY`/`S3_SECRET_KEY` were
+  missing, so a broken install ran with them silently.
+- **Fix:** sign only when the key ends in `_uri` and the value is
+  `s3://<S3_BUCKET_BLOBS>/` + `YYYY/MM/DD/<name>` or `artifacts/<name>` (the only keys
+  `BlobStore.put` / `put_artifact` write); everything else passes through as text.
+  `presignArtifact` also requires `artifacts/`. No credential fallback: `S3_ENDPOINT` with empty
+  credentials exits the orchestrator and the worker at startup. `S3_PUBLIC_ENDPOINT` sets the
+  presign host (`internal/minio/presigner.go`, `worker/helix/tools/blob.py`).
+- **Guard:** `TestPresignAttrs_Scope` (incl. `query=` vs `prompt_uri=`, other bucket, `..`),
+  `TestFromEnv_EndpointWithoutCredentials_Errors`,
+  `TestGetEmbeddingJob_ArtifactURIOutsideArtifacts_NotPresigned`,
+  `test_from_env_requires_credentials_with_endpoint`.
+- **Watch for:** a new blob writer with a different key layout or attribute name: its URIs
+  show as raw `s3://` text until `objectKeyRE` and the `_uri` naming cover it. Startup error
+  `S3_ENDPOINT is set but S3_ACCESS_KEY or S3_SECRET_KEY is empty`: set both (compose:
+  `helix` / `helixhelix`).
+
 ### Moving training off the event loop let one worker run several trainings at once
 
 - **Date / session:** 2026-12-15, Devin (PR 8 review)

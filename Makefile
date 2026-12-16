@@ -100,9 +100,12 @@ test: web-test
 
 # End-to-end integration test (requires make dev running).
 # Set CLICKHOUSE_URL, DATABASE_URL, REDIS_URL, S3_ENDPOINT, and HELIX_INTEGRATION=1
-# (the Go Postgres tests read HELIX_TEST_DATABASE_URL instead).
+# (the Go Postgres tests read HELIX_TEST_DATABASE_URL instead). S3 credentials default
+# to the compose MinIO's local development values.
 test-integration:
-	cd worker && HELIX_INTEGRATION=1 python3.12 -m pytest tests/integration/ -x -q -v
+	cd worker && HELIX_INTEGRATION=1 \
+	  S3_ACCESS_KEY=$${S3_ACCESS_KEY:-helix} S3_SECRET_KEY=$${S3_SECRET_KEY:-helixhelix} \
+	  python3.12 -m pytest tests/integration/ -x -q -v
 	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://localhost:9000?database=default} \
 	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
 	  go test -tags integration ./cmd/... ./internal/... -count=1 -timeout 300s -v

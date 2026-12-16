@@ -41,10 +41,18 @@ class BlobStore:
 
     @classmethod
     def from_env(cls) -> BlobStore | None:
-        """Build a ``BlobStore`` from ``S3_*`` env vars, or ``None`` when unset."""
+        """Build a ``BlobStore`` from ``S3_*`` env vars, or ``None`` when unset.
+
+        Raises ``ValueError`` when ``S3_ENDPOINT`` is set but ``S3_ACCESS_KEY`` or
+        ``S3_SECRET_KEY`` is empty: there are no built-in credentials.
+        """
         endpoint = os.environ.get("S3_ENDPOINT")
         if not endpoint:
             return None
+        access_key = os.environ.get("S3_ACCESS_KEY")
+        secret_key = os.environ.get("S3_SECRET_KEY")
+        if not access_key or not secret_key:
+            raise ValueError("S3_ENDPOINT is set but S3_ACCESS_KEY or S3_SECRET_KEY is empty")
 
         import boto3
         from botocore.config import Config
@@ -53,8 +61,8 @@ class BlobStore:
         client = boto3.client(
             "s3",
             endpoint_url=endpoint,
-            aws_access_key_id=os.environ.get("S3_ACCESS_KEY", "helix"),
-            aws_secret_access_key=os.environ.get("S3_SECRET_KEY", "helixhelix"),
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
             region_name=os.environ.get("S3_REGION", "us-east-1"),
             config=Config(signature_version="s3v4", s3={"addressing_style": addressing}),
         )

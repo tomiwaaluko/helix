@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Security: presigning is scoped, and S3 credentials have no fallback.** The trace endpoint
+  presigns a span attribute only when its key ends in `_uri` and the value is
+  `s3://<S3_BUCKET_BLOBS>/` with a key under `YYYY/MM/DD/` or `artifacts/` (what the worker
+  writes); any other value, such as a question that is an `s3://` URI, is returned as text.
+  It presigned every `s3://` value, in any bucket. Embedding-job `artifact_uri` is presigned only
+  under `artifacts/`. The Go presigner and the worker's `BlobStore` no longer fall back to the
+  compose MinIO credentials: with `S3_ENDPOINT` set and `S3_ACCESS_KEY`/`S3_SECRET_KEY` empty,
+  the orchestrator and the worker exit at startup. New `S3_PUBLIC_ENDPOINT` sets the host
+  presigned URLs are signed for. `make test-integration` passes the compose credentials.
+
 - **Fix: finetune splits are names, and the job loads its labelled data.** `train_split` and
   `eval_split` must match `^[a-z0-9_]+$` and may not contain `holdout`, even with
   `HELIX_HOLDOUT_UNLOCK=1` (`POST /api/v1/finetune-jobs` returns 400; the worker refuses them

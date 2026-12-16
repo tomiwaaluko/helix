@@ -200,7 +200,7 @@ Read at worker startup (`__main__` / `RemoteEngine`), passed down explicitly (th
 |---|---|---|
 | `REDIS_URL` | unset → no-op | exactly-once + rate limiter |
 | `S3_ENDPOINT` | unset → no-op | blob store |
-| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `helix` / `helixhelix` | MinIO creds |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | required when `S3_ENDPOINT` is set (no default since S4.5a; compose uses `helix` / `helixhelix`) | MinIO creds |
 | `S3_REGION` | `us-east-1` | boto3 requires a region |
 | `S3_BUCKET_BLOBS` | `helix-blobs` | blob bucket |
 | `HELIX_SPAN_PAYLOADS` | unset → off | enable payload capture + offload |

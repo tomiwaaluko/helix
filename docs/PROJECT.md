@@ -457,12 +457,12 @@ JSON over HTTPS, bearer-token auth. Surfaces (selected):
 | Group | Endpoints |
 |---|---|
 | Runs | `POST /runs`, `GET /runs/{id}` (includes `tasks` tree), `GET /runs`, `POST /runs/{id}/cancel`, `GET /runs/{id}/events` (SSE), `POST /runs/{id}/replay` |
-| Traces | `GET /runs/{id}/trace` (spans from ClickHouse; `s3://` blob attrs rewritten to presigned HTTPS, 1h expiry), `GET /spans/{id}` |
+| Traces | `GET /runs/{id}/trace` (spans from ClickHouse; in-scope `*_uri` blob attrs rewritten to presigned HTTPS, 1h expiry), `GET /spans/{id}` |
 | Evals | `POST /evals`, `GET /evals`, `GET /evals/{id}`, `POST /evals/{id}/events`, `GET /evals/{id}/compare?baseline=` |
 | Retrievals | `GET /retrievals` (filters: `run_id`, `recall_at_10__lt`, `failure_signature`), `POST /retrievals/mine` |
 | LLM calls | `GET /llm-calls` (optional `?run_id=`) |
 | Finetune jobs | `POST /finetune-jobs`, `GET /finetune-jobs`, `GET /finetune-jobs/{id}` |
-| Embeddings | `GET /embedding-jobs`, `GET /embedding-jobs/{id}` (artifact `s3://` URIs presigned), `POST /embeddings/jobs/{id}/promote`, `POST /embeddings/rollback` |
+| Embeddings | `GET /embedding-jobs`, `GET /embedding-jobs/{id}` (artifact `s3://` URIs under `artifacts/` presigned), `POST /embeddings/jobs/{id}/promote`, `POST /embeddings/rollback` |
 | Workers | `GET /workers`, `POST /workers/{id}/drain` |
 
 Endpoints that depend on ClickHouse return **503 with a clear message** when
@@ -614,9 +614,11 @@ What is physically on disk (counts from the tracked tree):
   /`embedding_jobs` row from the parsed `FinetuneTaskOutput`. `Checkpoint` parses
   `{"phase":"..."}` and updates the embedding-job status (real-time phase visibility).
 - **`internal/api/handler.go`** — REST handlers. ClickHouse-dependent routes return
-  503 when unconfigured. `presignArtifact` rewrites `s3://` artifact URIs to presigned
-  HTTPS GET URLs (1h expiry), reusing the trace endpoint's `attrPresigner`.
-- **`internal/minio/presigner.go`** — MinIO presigning (dep `minio/minio-go/v7`).
+  503 when unconfigured. `presignArtifact` rewrites `s3://` artifact URIs under `artifacts/` to
+  presigned HTTPS GET URLs (1h expiry), reusing the trace endpoint's `attrPresigner`.
+- **`internal/minio/presigner.go`** — MinIO presigning (dep `minio/minio-go/v7`). Signs only
+  `*_uri` attributes naming `s3://<S3_BUCKET_BLOBS>/YYYY/MM/DD/<name>` or
+  `.../artifacts/<name>`; everything else passes through as text.
 
 ### 9.2 Python worker (`worker/helix/`)
 
@@ -815,6 +817,13 @@ Go services: `make build`, `make orchestrator`, `make collector`, `make worker`.
 
 > MinIO's API is on host **9100** (console 9101) to avoid ClickHouse's host 9000.
 > Span-payload offload is gated by `HELIX_SPAN_PAYLOADS` (default off).
+> S3 env (orchestrator and worker): `S3_ENDPOINT` unset disables blob storage. When it is
+> set, `S3_ACCESS_KEY` and `S3_SECRET_KEY` are required and startup fails without them
+> (there are no built-in credentials; compose's MinIO uses `helix` / `helixhelix`, which
+> `make test-integration` supplies by default). `S3_BUCKET_BLOBS` (default `helix-blobs`)
+> must match on both. `S3_PUBLIC_ENDPOINT` (orchestrator, optional) is the host presigned
+> URLs are signed for, when browsers cannot reach `S3_ENDPOINT`; `S3_REGION` defaults to
+> `us-east-1`.
 
 ### 13.2 Production (Kubernetes + Helm)
 

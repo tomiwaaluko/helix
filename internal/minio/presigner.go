@@ -4,10 +4,12 @@
 package minio
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -15,18 +17,35 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
+// objectKeyRE matches the keys this deployment writes: dated span payloads
+// (BlobStore.put: YYYY/MM/DD/<span_id>.bin) and model artifacts
+// (BlobStore.put_artifact: artifacts/<job_id>.tar.gz). A flat, dot-free-leading
+// name keeps "..", nested paths, queries and fragments out.
+var objectKeyRE = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2}|artifacts)/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
+
 // Presigner generates presigned GET URLs for s3:// blob URIs stored in span attributes.
+// Only URIs in its configured bucket with a key matching objectKeyRE are signed.
 type Presigner struct {
 	client *miniogo.Client
+	bucket string
 }
 
-// FromEnv creates a Presigner from S3_ENDPOINT / S3_ACCESS_KEY / S3_SECRET_KEY env vars.
-// Returns nil, nil when S3_ENDPOINT is not set (presigning is disabled; blob URIs are
-// omitted from trace responses rather than returned as s3:// references).
+// FromEnv creates a Presigner from the S3_* env vars. Returns nil, nil when S3_ENDPOINT
+// is not set (presigning is disabled). Returns an error when S3_ENDPOINT is set but
+// S3_ACCESS_KEY or S3_SECRET_KEY is empty: there are no built-in credentials.
+// URLs are signed for S3_PUBLIC_ENDPOINT (the host browsers reach) when set, else
+// S3_ENDPOINT; the bucket is S3_BUCKET_BLOBS (default helix-blobs, as in the worker).
 func FromEnv() (*Presigner, error) {
 	endpoint := os.Getenv("S3_ENDPOINT")
 	if endpoint == "" {
 		return nil, nil
+	}
+	accessKey, secretKey := os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
+	if accessKey == "" || secretKey == "" {
+		return nil, errors.New("S3_ENDPOINT is set but S3_ACCESS_KEY or S3_SECRET_KEY is empty")
+	}
+	if public := os.Getenv("S3_PUBLIC_ENDPOINT"); public != "" {
+		endpoint = public
 	}
 
 	useSSL := strings.HasPrefix(endpoint, "https://")
@@ -34,59 +53,46 @@ func FromEnv() (*Presigner, error) {
 	endpoint = strings.TrimPrefix(endpoint, "https://")
 	endpoint = strings.TrimPrefix(endpoint, "http://")
 
-	accessKey := os.Getenv("S3_ACCESS_KEY")
-	if accessKey == "" {
-		accessKey = "helix"
-	}
-	secretKey := os.Getenv("S3_SECRET_KEY")
-	if secretKey == "" {
-		secretKey = "helixhelix"
-	}
-
+	region := cmp.Or(os.Getenv("S3_REGION"), "us-east-1")
 	client, err := miniogo.New(endpoint, &miniogo.Options{
 		Creds:  credentials.NewStaticV4(accessKey, secretKey, ""),
 		Secure: useSSL,
+		// A fixed region makes presigning local: no bucket-location call to the
+		// (possibly public, unreachable-from-here) endpoint.
+		Region: region,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("minio client init: %w", err)
 	}
-	return &Presigner{client: client}, nil
+	return &Presigner{client: client, bucket: cmp.Or(os.Getenv("S3_BUCKET_BLOBS"), "helix-blobs")}, nil
 }
 
-// PresignAttrs returns a copy of attrs where any value starting with "s3://" is replaced
-// by a presigned HTTPS GET URL valid for the given expiry duration. Other values are
-// preserved unchanged. Returns the original attrs map unchanged when p is nil.
+// PresignAttrs returns a copy of attrs where each value whose key ends in "_uri" and
+// that names an object in scope (see Presigner) is replaced by a presigned HTTPS GET
+// URL valid for expiry. Every other value, including other s3:// strings, is preserved
+// as text. Returns the original attrs map unchanged when p is nil.
 func (p *Presigner) PresignAttrs(attrs map[string]string, expiry time.Duration) (map[string]string, error) {
 	if p == nil || len(attrs) == 0 {
 		return attrs, nil
 	}
 	out := make(map[string]string, len(attrs))
 	for k, v := range attrs {
-		if strings.HasPrefix(v, "s3://") {
-			signed, err := p.presignURI(v, expiry)
-			if err != nil {
-				return nil, fmt.Errorf("presign attr %q: %w", k, err)
-			}
-			out[k] = signed
-		} else {
+		key, ok := p.objectKey(v)
+		if !ok || !strings.HasSuffix(k, "_uri") {
 			out[k] = v
+			continue
 		}
+		presigned, err := p.client.PresignedGetObject(context.Background(), p.bucket, key, expiry, nil)
+		if err != nil {
+			return nil, fmt.Errorf("presign attr %q: %w", k, err)
+		}
+		out[k] = presigned.String()
 	}
 	return out, nil
 }
 
-// presignURI converts an s3://bucket/key URI to a presigned HTTPS GET URL.
-func (p *Presigner) presignURI(uri string, expiry time.Duration) (string, error) {
-	u, err := url.Parse(uri)
-	if err != nil || u.Scheme != "s3" {
-		return "", fmt.Errorf("not an s3 URI: %q", uri)
-	}
-	bucket := u.Host
-	key := strings.TrimPrefix(u.Path, "/")
-
-	presigned, err := p.client.PresignedGetObject(context.Background(), bucket, key, expiry, nil)
-	if err != nil {
-		return "", fmt.Errorf("presign s3://%s/%s: %w", bucket, key, err)
-	}
-	return presigned.String(), nil
+// objectKey returns the object key of uri when it is s3://<bucket>/<key> with key in scope.
+func (p *Presigner) objectKey(uri string) (string, bool) {
+	key, ok := strings.CutPrefix(uri, "s3://"+p.bucket+"/")
+	return key, ok && objectKeyRE.MatchString(key)
 }
