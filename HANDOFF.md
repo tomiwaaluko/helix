@@ -5,6 +5,49 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.3 review follow-ups)
+
+**Timestamp:** 2026-12-15 22:06 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+7d9dff9 Judge each question by its last good run; limit questions, not span rows
+```
+```
+On branch fm/helix-miner-inputs
+Your branch is ahead of 'origin/fm/helix-miner-inputs' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** apply the review of https://github.com/tomiwaaluko/helix/pull/14. Done.
+
+**What shipped:**
+- Finding 1: the workflow query uses `LIMIT 1 BY question LIMIT n`, so the limit counts
+  questions, not span rows, and the miner warns when it hits `n`.
+- Finding 2: runs with `status = 'error'` are skipped, so a partial run no longer fakes a miss.
+- Finding 6: only runs that have retrievals are considered, so an older run is used when the
+  newest one has none.
+- Findings 3 and 4: every change now has a test that fails without it (checked by mutation):
+  the `training` checkpoint, `negatives_per_query` reaching the miner and the triplets, the
+  window check, and three real-ClickHouse cases (failed run, run without retrievals, question
+  limit). I corrected the canary claim: the `trace_id` lookup already kept canary retrievals
+  out, and the SQL `IN` only bounds the read.
+- Findings 5, 7 and 8: the finetune integration test deletes its seeded traces; a bad
+  `mine_window_days` fails before any work; the auth test no longer uses a private httpx field.
+- Not taken: finding 9 (synchronous JSON parsing; `LIMIT 1 BY question` already cuts the rows).
+
+**Evidence:** `tests/integration/test_clickhouse.py` gives 6 passed on ClickHouse 24.3 in Docker,
+and 3 failed against the PR's previous miner. Unit suite: 250 passed.
+
+**What's next:** unchanged from the previous entry (S2.4; pin transformers; add the ClickHouse
+integration test to CI).
+
+**Open questions / gotchas:** `mine_window_days` still is not passed through REST (S7.3).
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.3 miner inputs and composition)
 
 **Timestamp:** 2026-12-15 21:48 EST
