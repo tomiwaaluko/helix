@@ -5,6 +5,52 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.4: review fixes on PR 16)
+
+**Timestamp:** 2026-12-15 23:44 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+11366d7 Keep retrieval up across a swap: retry pruned collections, serve on failed loads
+```
+```
+On branch fm/helix-serving-embedder
+Your branch is ahead of 'origin/fm/helix-serving-embedder' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings 1 to 6 on https://github.com/tomiwaaluko/helix/pull/16. Done.
+
+**What shipped:**
+- **(1)** `HybridRetriever._dense_search` re-reads the alias once (`resolve(refresh=True)`) after a failed search and retries if the collection moved. A pruned cached collection no longer fails retrieval.
+- **(2)** A failed load keeps the current pair, retries after `retry_s` (5 s, capped at the TTL), and raises only when there is no current pair.
+- **(3)** `isinstance` wiring checks: worker `_build_deps`, CLI `_open_retriever`, the CLI canary arm, and the worker canary arm (TTL 0).
+- **(4)** Local checkpoint dirs must sit under `models_dir`.
+- **(5)** The resolver reads `BlobStore.from_env()` only for an `s3://` manifest.
+- **(6)** Tests for the hostile archive and for concurrent first resolves.
+
+**Evidence:** worker suite 274 passed; ruff, `mypy --strict` and the holdout check are clean.
+Each fix was mutated back and the suite fails on it:
+- retry removed → the prune test fails
+- failed load re-raises → the keep-serving test fails
+- lock removed → the download-once test fails
+- `fully_trusted` tar filter → the hostile-archive test fails
+- the worker or CLI serving path built on a base `Embedder` → the wiring test fails
+- the CLI canary arm on a base `Embedder` → the full-loop test fails
+- the worker canary TTL changed → the wiring assertion fails
+- the `models_dir` check removed → the untrusted-URI test fails
+- eager S3 → the lazy-S3 test fails
+
+**What's next:** S3.1.
+
+**Open questions / gotchas:**
+- The load still runs under the resolver lock, so queries wait during a successful download and model load after a promotion. Finding 2 called that a related stall; it is not fixed here.
+- Review nits not done: raw errors are not wrapped in `ManifestError`, the artifact sha256 is not checked on download, staging dirs leak on a kill, and the BRIGHT diagnostic scripts still pair a base `Embedder`.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.4: serving follows the promoted embedder)
 
 **Timestamp:** 2026-12-15 23:23 EST
