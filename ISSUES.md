@@ -46,7 +46,8 @@
   worker) a lifting candidate is archived with `metrics.reason = "no_artifact_store"` instead of
   swapped in. The CLI records its absolute local checkpoint dir instead. The resolver accepts
   only `s3://<bucket>/artifacts/<uuid>.tar.gz` or an existing directory under
-  `HELIX_MODELS_DIR` (so `helix finetune --models-dir` and `helix eval` must agree), extracts with
+  the models dir (`HELIX_MODELS_DIR` on workers; on the CLI, `--models-dir` on `finetune`, `eval`
+  and `run`, which defaults to `HELIX_MODELS_DIR`, so pass the same root to all three), extracts with
   the `data` tar filter, and reads the `S3_*` settings only when it meets an `s3://` manifest.
 - **Traps found in review (PR 16):** caching the concrete collection opened two outages the
   alias never had. (1) `prune_candidates` deletes the displaced collection right after a swap,
