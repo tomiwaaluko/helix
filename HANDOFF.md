@@ -5,6 +5,36 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (miner fix: merge master)
+
+**Timestamp:** 2026-12-15 21:30 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+82af34c Merge remote-tracking branch 'origin/master' into fm/helix-miner-rows
+```
+```
+On branch fm/helix-miner-rows
+Your branch is ahead of 'origin/fm/helix-miner-rows' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** merge master (now with https://github.com/tomiwaaluko/helix/pull/11 and
+https://github.com/tomiwaaluko/helix/pull/12) into https://github.com/tomiwaaluko/helix/pull/13.
+Done.
+
+**What shipped:** merge commit only. `CHANGELOG.md` and `HANDOFF.md` conflicted at the top (both
+sides prepended entries); kept both, this branch's entries first. `ISSUES.md` merged cleanly. No
+code file conflicted. Worker suite on the merged tree: 244 passed; ruff and `mypy --strict` clean.
+
+**What's next:** unchanged. Once this lands, run the live check in the previous entry.
+
+**Open questions / gotchas:** none new.
+
+---
+
 ## 2026-12-15 — Devin → next session (miner fix: review follow-ups)
 
 **Timestamp:** 2026-12-15 20:56 EST
