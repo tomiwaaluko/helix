@@ -458,7 +458,11 @@ async def test_run_finetune_job_swaps_the_requested_alias(
 async def test_run_finetune_job_reports_why_a_lifting_candidate_was_archived(
     tmp_path: Any, span_logger: SpanLogger
 ) -> None:
-    gate = {"gate": {"passed": True}, "paired": {"sign_test_p": 0.01}, "deltas": [0.1]}
+    gate = {
+        "gate": {"passed": True, "hit_to_miss": [{"question_id": "q7", "signature": "ambiguous"}]},
+        "paired": {"sign_test_p": 0.01},
+        "deltas": [0.1],
+    }
     refused = PromoteResult(
         job_id=_JOB_A,
         status="archived",

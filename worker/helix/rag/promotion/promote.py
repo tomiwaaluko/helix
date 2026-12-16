@@ -12,7 +12,9 @@ After the trainer produces a checkpoint, this module runs the promotion loop:
 4. **Decision** — the paired gate (``GateConfig``) tests the per-question deltas at one
    level ``alpha``: at least ``min_n`` questions, the paired ``1 - alpha`` bootstrap CI's
    low end above ``min_effect``, and more improved than regressed questions with an exact
-   two-sided sign-test p below ``alpha``.  If all hold, the alias ``corpus.active`` is
+   two-sided sign-test p below ``alpha``, and, when a regression budget is set, no more
+   Hit->Miss questions than it allows (each labelled with its ``classify()`` failure
+   signature, overall and per signature).  If all hold, the alias ``corpus.active`` is
    atomically swapped to the candidate collection (promoted); otherwise the collection is
    left in place and the job is archived (``metrics["reason"]`` says why).
    A candidate with no ``checkpoint_uri`` serving can load is never swapped in
@@ -37,14 +39,22 @@ import random
 import statistics
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from os import PathLike
 from pathlib import Path
 from typing import Any
 
+from helix.eval.corpus import load_corpus
 from helix.eval.harness import Example
-from helix.rag.promotion.stats import flip_counts, paired_bootstrap_ci, sign_test_p
+from helix.rag.miner.signatures import SIGNATURES, classify
+from helix.rag.promotion.stats import (
+    flip_counts,
+    hit_to_miss_indices,
+    paired_bootstrap_ci,
+    sign_test_p,
+)
 from helix.runtime.sqlite_store import SqliteStore
 from helix.tools.qdrant_adapter import Point, QdrantAdapter
 
@@ -75,11 +85,17 @@ def _load_jsonl(path: str) -> list[dict[str, Any]]:
 class GateConfig:
     """The promotion rule's parameters. ``alpha`` is the single test level for both the
     sign test and the paired CI (two-sided ``1 - alpha``), so the CI cannot veto a sign
-    test that passes only because it is computed at a stricter level."""
+    test that passes only because it is computed at a stricter level.
+
+    ``max_hit_to_miss`` caps the canary questions that go from a hit to a miss overall, and
+    ``max_hit_to_miss_per_signature`` per ``classify()`` signature. Both are unset by default:
+    the recorded borderline canaries have 3-4 Hit->Miss questions each and must promote."""
 
     alpha: float = 0.10
     min_n: int = 30
     min_effect: float = 0.0
+    max_hit_to_miss: int | None = None
+    max_hit_to_miss_per_signature: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not 0.0 < self.alpha < 1.0:
@@ -89,20 +105,45 @@ class GateConfig:
         # Recall deltas lie in [-1, 1]; this also rejects nan and inf.
         if not -1.0 < self.min_effect < 1.0:
             raise ValueError(f"gate min_effect must be in (-1, 1), got {self.min_effect}")
+        if self.max_hit_to_miss is not None and self.max_hit_to_miss < 0:
+            raise ValueError(f"gate max_hit_to_miss must be >= 0, got {self.max_hit_to_miss}")
+        for signature, cap in self.max_hit_to_miss_per_signature.items():
+            if signature not in SIGNATURES or cap < 0:
+                raise ValueError(
+                    f"gate max_hit_to_miss_per_signature needs signatures from {SIGNATURES} "
+                    f"and caps >= 0, got {signature}={cap}"
+                )
 
     @classmethod
     def from_env(cls) -> GateConfig:
-        """Read ``HELIX_GATE_ALPHA``, ``HELIX_GATE_MIN_N``, ``HELIX_GATE_MIN_EFFECT``."""
-        kwargs: dict[str, Any] = {}
-        for name, cast in (("alpha", float), ("min_n", int), ("min_effect", float)):
+        """Read ``HELIX_GATE_ALPHA``, ``HELIX_GATE_MIN_N``, ``HELIX_GATE_MIN_EFFECT``,
+        ``HELIX_GATE_MAX_HIT_TO_MISS`` and ``HELIX_GATE_MAX_HIT_TO_MISS_<SIGNATURE>`` (e.g.
+        ``HELIX_GATE_MAX_HIT_TO_MISS_LEXICAL_ONLY``)."""
+
+        def read(name: str, cast: type[float] | type[int]) -> float | int | None:
             var = f"HELIX_GATE_{name.upper()}"
             raw = os.environ.get(var)
-            if raw is not None:
-                try:
-                    kwargs[name] = cast(raw)
-                except ValueError:
-                    raise ValueError(f"{var}={raw!r} is not a valid {cast.__name__}") from None
-        return cls(**kwargs)
+            if raw is None:
+                return None
+            try:
+                return cast(raw)
+            except ValueError:
+                raise ValueError(f"{var}={raw!r} is not a valid {cast.__name__}") from None
+
+        kwargs: dict[str, Any] = {}
+        for name, cast in (
+            ("alpha", float),
+            ("min_n", int),
+            ("min_effect", float),
+            ("max_hit_to_miss", int),
+        ):
+            if (value := read(name, cast)) is not None:
+                kwargs[name] = value
+        per_signature: dict[str, Any] = {}
+        for signature in SIGNATURES:
+            if (cap := read(f"max_hit_to_miss_{signature}", int)) is not None:
+                per_signature[signature] = cap
+        return cls(**kwargs, max_hit_to_miss_per_signature=per_signature)
 
 
 DEFAULT_GATE_CONFIG = GateConfig()
@@ -197,36 +238,82 @@ def _bootstrap_ci(
 
 
 def paired_gate(
-    before: list[float], after: list[float], config: PromoteConfig
+    before: list[float],
+    after: list[float],
+    config: PromoteConfig,
+    hit_to_miss: Sequence[Mapping[str, str]] = (),
 ) -> tuple[bool, dict[str, Any]]:
-    """Decide on the paired per-question scores; returns (passed, gate/paired/deltas metrics)."""
+    """Decide on the paired per-question scores; returns (passed, gate/paired/deltas metrics).
+
+    ``hit_to_miss`` holds the Hit->Miss questions as ``{"question_id", "signature"}``, in
+    canary order. The overall budget counts flips from the scores; a per-signature budget
+    needs every flip labelled.
+    """
     gate = config.gate
     deltas = [a - b for b, a in zip(before, after, strict=True)]
     ci = paired_bootstrap_ci(
         deltas, samples=config.bootstrap_samples, seed=config.seed, alpha=gate.alpha
     )
     flips = flip_counts(before, after)
+    if gate.max_hit_to_miss_per_signature and len(hit_to_miss) != flips["hit_to_miss"]:
+        raise ValueError(
+            f"a per-signature budget needs all {flips['hit_to_miss']} Hit->Miss questions "
+            f"labelled, got {len(hit_to_miss)}"
+        )
+    by_signature = Counter(flip["signature"] for flip in hit_to_miss)
     p = sign_test_p(flips["improved"], flips["regressed"])
     checks = {
         "min_n": len(deltas) >= gate.min_n,
         "ci_low_gt_min_effect": ci["ci_low"] > gate.min_effect,
         # Directional: a two-sided p < alpha from mostly *regressed* questions is no lift.
         "sign_test": flips["improved"] > flips["regressed"] and p < gate.alpha,
+        "regression_budget": (
+            gate.max_hit_to_miss is None or flips["hit_to_miss"] <= gate.max_hit_to_miss
+        )
+        and all(by_signature[s] <= cap for s, cap in gate.max_hit_to_miss_per_signature.items()),
     }
     passed = all(checks.values())
     return passed, {
         "gate": {
             "rule": "n >= min_n and paired (1 - alpha) CI low > min_effect "
-            "and improved > regressed with two-sided sign-test p < alpha",
+            "and improved > regressed with two-sided sign-test p < alpha "
+            "and Hit->Miss questions within max_hit_to_miss (overall and per signature; "
+            "unset means no budget)",
             "alpha": gate.alpha,
             "min_n": gate.min_n,
             "min_effect": gate.min_effect,
+            "max_hit_to_miss": gate.max_hit_to_miss,
+            "max_hit_to_miss_per_signature": dict(gate.max_hit_to_miss_per_signature),
+            "hit_to_miss": [dict(flip) for flip in hit_to_miss],
             "checks": checks,
             "passed": passed,
         },
         "paired": {**ci, "sign_test_p": p, **flips},
         "deltas": deltas,
     }
+
+
+def _label_hit_to_miss(
+    examples: list[Example],
+    flipped: list[int],
+    after_retrieved: list[list[str]],
+    corpus_path: str,
+) -> list[dict[str, str]]:
+    """Label each Hit->Miss question with the ``classify()`` signature of its after-arm miss."""
+    corpus = load_corpus(corpus_path)
+    labels: list[dict[str, str]] = []
+    for i in flipped:
+        ex, gold = examples[i], _gold_doc_ids(examples[i])
+        signature = classify(
+            query=str(ex.input.get("question", "")),
+            # One label per question: overlap with any gold passage counts.
+            gold_text=" ".join(corpus.get(doc_id, "") for doc_id in sorted(gold)),
+            retrieved_doc_ids=after_retrieved[i],
+            all_gold_doc_ids=gold,
+            missed_gold_doc_ids=gold,  # after-arm recall is 0: every gold doc was missed
+        )
+        labels.append({"question_id": ex.id, "signature": signature})
+    return labels
 
 
 def _make_default_index_fn(
@@ -326,7 +413,8 @@ async def promote_candidate(
 
     The ``active_alias`` (default ``corpus.active``) is swapped to the candidate collection
     only when the paired gate passes (``paired_gate``; a failure archives with
-    ``reason="canary_too_small"`` or ``"not_significant"``) and ``checkpoint_uri`` is set:
+    ``reason="canary_too_small"``, ``"regression_budget"`` or ``"not_significant"``, in that
+    order) and ``checkpoint_uri`` is set:
     it is where serving loads the candidate's query embedder (an ``s3://`` artifact, or a
     local checkpoint dir in CLI mode). ``None`` (no artifact store) archives with
     ``reason="no_artifact_store"``, since no worker could embed queries for the candidate's
@@ -360,16 +448,24 @@ async def promote_candidate(
 
     # Step 3: after recall — candidate collection with candidate embedder
     after_scores: list[float] = []
+    after_retrieved: list[list[str]] = []
     for ex in examples:
         gold = _gold_doc_ids(ex)
         retrieved = await _retrieve(str(ex.input.get("question", "")), coll, cfg.top_k)
+        after_retrieved.append(retrieved[: cfg.top_k])
         after_scores.append(_recall_at_k(retrieved, gold, cfg.top_k))
 
     before_ci = _bootstrap_ci(before_scores, samples=cfg.bootstrap_samples, seed=cfg.seed)
     after_ci = _bootstrap_ci(after_scores, samples=cfg.bootstrap_samples, seed=cfg.seed)
     delta = after_ci["mean"] - before_ci["mean"]
 
-    passed, gate_metrics = paired_gate(before_scores, after_scores, cfg)
+    flipped = hit_to_miss_indices(before_scores, after_scores)
+    hit_to_miss = (
+        await asyncio.to_thread(_label_hit_to_miss, examples, flipped, after_retrieved, corpus)
+        if flipped
+        else []
+    )
+    passed, gate_metrics = paired_gate(before_scores, after_scores, cfg, hit_to_miss)
     promoted = passed and checkpoint_uri is not None
     status = "promoted" if promoted else "archived"
 
@@ -383,8 +479,13 @@ async def promote_candidate(
         **gate_metrics,
     }
     if not passed:
+        checks = gate_metrics["gate"]["checks"]
         metrics["reason"] = (
-            "not_significant" if gate_metrics["gate"]["checks"]["min_n"] else "canary_too_small"
+            "canary_too_small"
+            if not checks["min_n"]
+            else "regression_budget"
+            if not checks["regression_budget"]
+            else "not_significant"
         )
     elif not promoted:
         metrics["reason"] = "no_artifact_store"

@@ -36,9 +36,11 @@
 - **S3 required to promote:** a worker without an artifact store (`S3_ENDPOINT` unset) archives
   every candidate that passes the gate, with `reason: no_artifact_store`. Only the CLI promotes
   from a local checkpoint dir.
-- **Not yet run for real:** S2.4 is tested with fake encoders and an embedded Qdrant only. It has
-  not run against the real embedding model, a live Qdrant server or MinIO, so the first real
-  promotion is also its first end-to-end check.
+- **Not yet run for real:** S2.4 (serving uses the promoted embedder) and S3.1 (the paired
+  gate) are merged but tested only with fake encoders, stubbed retrieval and an embedded Qdrant.
+  Neither has run against the real embedding model, a live Qdrant server or MinIO, so the first
+  real promotion is also their first end-to-end check. The S3.2 regression budget is in the same
+  state.
 
 ### The promotion gate promoted on any positive mean
 
@@ -67,7 +69,9 @@
 - **Watch for:** canaries under 30 questions always archive (`canary_too_small`). A sign test
   needs at least 5 questions that move, all in one direction, to reach p<0.10. Set
   `HELIX_GATE_*` on the finetune workers, not only for the CLI. A new key in the worker's
-  finetune output needs a field in `FinetuneTaskOutput`, or the orchestrator drops it.
+  finetune output needs a field in `FinetuneTaskOutput`, or the orchestrator drops it. Since
+  S3.2, `promote_candidate` reads `corpus_path` whenever a question flips Hit->Miss (to label
+  it), so a test with a fake corpus path fails with `FileNotFoundError`.
 
 ### A promotion swapped the alias to vectors that serving queried with the base model
 
