@@ -5,6 +5,53 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S3.3: review fixes on PR 19)
+
+**Timestamp:** 2026-12-16 14:33 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e0d39a1 Count failed-after-gate canary uses and harden the count's edges
+```
+```
+On branch fm/helix-canary-reuse
+Your branch is ahead of 'origin/fm/helix-canary-reuse' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings on https://github.com/tomiwaaluko/helix/pull/19. Done.
+
+**What shipped:**
+- **(1)** A `failed` finetune job now counts as a canary use when its linked embedding job's
+  last phase was `evaluating` (a failed task leaves the phase in place), so a failure after the
+  gate still counts. The store comment and ISSUES.md now list where the count runs low: no
+  linked embedding job, a redelivered task, concurrent creates.
+- **(2)** ISSUES.md notes that concurrent creates can share a count (separate statements, no
+  lock) and names the advisory-lock fix, not done since the count only warns.
+- **(3)** The REST-shape test decodes the body and checks both `canary_uses` and `CanaryUses`;
+  dropping `json:"-"` now fails it (run here).
+- **(4)** The worker treats any `canary_uses` that is not an int >= 1 as unknown (`None`) and logs
+  a warning, instead of failing the job or reading 0/negative as within budget.
+- **(5)** The hashing helper is now `file_sha256`, so `promote_candidate`'s `canary_sha256`
+  parameter no longer shadows it.
+- **(6)** The PR body's "Not run" line is corrected: CI ran the Postgres store test and
+  golangci-lint.
+
+**Evidence:** worker suite 322 passed; ruff, `mypy --strict`, the holdout check, gofmt, `go vet`
+and the Go unit tests are clean. Mutations dropping the `>= 1` or the bool check each fail the
+parse test. The Postgres store test (now also covering failed jobs at `evaluating` vs
+`training`) runs only in CI's `store` job.
+
+**What's next:** merge decision on PR 19 (owner).
+
+**Open questions / gotchas:**
+- A separate review session reported deleting a `.scratch/` folder in its own scratch worktree;
+  this slot's `.scratch/` (Go toolchain) is intact.
+
+---
+
 ## 2026-12-16 — Devin → next session (S3.3: canary reuse accounting)
 
 **Timestamp:** 2026-12-16 14:18 EST
