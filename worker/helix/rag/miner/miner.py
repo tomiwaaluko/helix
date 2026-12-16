@@ -298,31 +298,43 @@ async def mine_from_clickhouse(
       workflow spans (OTel integration active).
     - M7 retrieval fan-out populates the ``retrievals`` table.
 
-    Both queries read only the last ``window_days`` days and at most the newest
-    ``limit`` ``deep_research`` runs, joined to their retrievals on ``trace_id``.
+    Both queries read only the last ``window_days`` days. Each question is judged by its
+    newest non-failed ``deep_research`` run with retrievals, for at most ``limit`` questions,
+    joined to that run's retrievals on ``trace_id``.
     """
     if window_days <= 0 or limit <= 0:
         raise ValueError(f"window_days and limit must be positive, got {window_days}, {limit}")
     since = f"start_time > now() - INTERVAL {int(window_days)} DAY"
-    # The newest `limit` deep_research runs in the window: the question → trace side of the join.
+    # The question → trace side of the join: per question, its newest run that did not fail
+    # (a failed run's partial retrievals would fake a miss) and that has retrievals; at most
+    # `limit` questions. Retried attempts share a trace, so a later successful attempt counts.
     wf_sql = (
         "SELECT trace_id, attributes['question'] AS question FROM spans"
-        f" WHERE name = 'deep_research' AND {since} ORDER BY start_time DESC LIMIT {int(limit)}"
+        f" WHERE name = 'deep_research' AND status != 'error' AND {since}"
+        f" AND trace_id IN (SELECT trace_id FROM retrievals WHERE {since})"
+        f" ORDER BY start_time DESC LIMIT 1 BY question LIMIT {int(limit)}"
     )
     wf_rows = await _ch_query(ch_http_url, wf_sql)
+    if len(wf_rows) >= limit:
+        _log.warning(
+            "mine_from_clickhouse: hit limit=%d questions; older questions in the last %d days"
+            " were not mined",
+            limit,
+            window_days,
+        )
     question_to_trace: dict[str, str] = {}
     for row in wf_rows:
         q = row.get("question", "")
         t = row.get("trace_id", "")
         if q and t:
-            question_to_trace.setdefault(q, t)  # rows are newest first: the latest run wins
+            question_to_trace.setdefault(q, t)
 
     if not question_to_trace:
         _log.warning("mine_from_clickhouse: no workflow spans found in ClickHouse — returning []")
         return []
 
-    # Only retrievals of those runs' traces, which also keeps out a finetune job's own canary
-    # retrievals (they live in the finetune run's trace, under no deep_research span).
+    # Read only those runs' retrievals. (A finetune job's canary retrievals live in its own
+    # trace, under no deep_research span, so the question → trace lookup never reaches them.)
     ret_rows = await _ch_query(
         ch_http_url,
         "SELECT trace_id, span_id, query, results FROM retrievals"

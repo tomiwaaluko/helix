@@ -25,6 +25,22 @@
 
 ## Fine-tune loop
 
+### A failed or partial run could decide a miss, and the miner limit counted runs
+
+- **Date / session:** 2026-12-15, Devin (S2.3 review)
+- **Symptom:** a question whose newest run errored after one sub-query was mined as a miss
+  for gold docs that an older, successful run had retrieved: a false triplet. With more than
+  `limit` runs in the window, older train-question runs dropped out with no log, and the job
+  ended `no_failures`.
+- **Root cause:** the workflow query took the newest `deep_research` span rows with no status
+  filter. Its `LIMIT` counted every span row: repeat runs, retried attempts and unrelated
+  questions all used up slots.
+- **Fix:** `mine_from_clickhouse` keeps runs with `status != 'error'` that have retrievals, uses
+  `LIMIT 1 BY question` and then `LIMIT n`, and warns when it hits `n`.
+- **Guard:** in `tests/integration/test_clickhouse.py`, the failed-run, no-retrieval and
+  question-limit tests fail against the old query. The unit tests also assert the SQL.
+- **Watch for:** a miner change that picks runs without checking span status.
+
 ### ClickHouse URL credentials leaked into errors; the miner integration test could never pass
 
 - **Date / session:** 2026-12-15, Devin (S2.3)

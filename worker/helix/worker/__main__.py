@@ -244,6 +244,8 @@ async def _run_finetune_job(
 
     if not ch_http_url:
         raise RuntimeError("CLICKHOUSE_HTTP_URL must be set for production finetune jobs")
+    if mine_window_days <= 0:
+        raise ValueError(f"mine_window_days must be positive, got {mine_window_days}")
 
     # Phase 1: mine the labelled train questions' failures from ClickHouse.
     train_examples, corpus = await asyncio.to_thread(

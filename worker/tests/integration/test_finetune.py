@@ -100,25 +100,31 @@ def test_finetune_job_mines_seeded_traces_and_reaches_training(headers: dict[str
     from helix.eval.harness import load_dataset
     from helix.worker.data import DEFAULT_DATA_DIR, DataPaths
 
-    from .test_clickhouse import seed_trace
+    from .test_clickhouse import delete_traces, seed_trace
 
     data = DataPaths.resolve(os.environ.get("HELIX_DATA_DIR", DEFAULT_DATA_DIR))
     examples = load_dataset(data.split(_TRAIN_SPLIT))[:8]
     golds = [str(e.expected_output["supporting_facts"][0]["doc_id"]) for e in examples]
-    for i, ex in enumerate(examples):
+    traces = [
         seed_trace(str(ex.input["question"]), [golds[(i + 1) % len(golds)]])
+        for i, ex in enumerate(examples)
+    ]
+    try:
+        client = httpx.Client(base_url=ORCHESTRATOR_HTTP, timeout=10)
+        job_id = _create_job(client, headers)["id"]
 
-    client = httpx.Client(base_url=ORCHESTRATOR_HTTP, timeout=10)
-    job_id = _create_job(client, headers)["id"]
-
-    deadline = time.time() + 300
-    status = "missing"
-    while time.time() < deadline:
-        jobs = client.get("/api/v1/embedding-jobs", headers=headers).json()
-        status = next((j["status"] for j in jobs if j.get("finetune_job_id") == job_id), "missing")
-        if status in _REACHED_TRAINING or status in _TERMINAL:
-            break
-        time.sleep(2)
+        deadline = time.time() + 300
+        status = "missing"
+        while time.time() < deadline:
+            jobs = client.get("/api/v1/embedding-jobs", headers=headers).json()
+            status = next(
+                (j["status"] for j in jobs if j.get("finetune_job_id") == job_id), "missing"
+            )
+            if status in _REACHED_TRAINING or status in _TERMINAL:
+                break
+            time.sleep(2)
+    finally:
+        delete_traces(traces)  # wrong-on-purpose retrievals of real train questions
 
     assert status in _REACHED_TRAINING, f"job did not reach training within 300s; status={status}"
 

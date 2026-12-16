@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import pytest
 
 from helix.eval.harness import Example
 from helix.rag.miner.miner import mine_from_clickhouse
@@ -52,7 +54,7 @@ def _make_httpx_client(wf_rows: list[dict[str, Any]], ret_rows: list[dict[str, A
             "max_execution_time": "60",
         }
         call_count += 1
-        rows = ret_rows if "FROM retrievals" in content.decode() else wf_rows
+        rows = ret_rows if content.startswith(b"SELECT trace_id, span_id") else wf_rows
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
         resp.text = "\n".join(json.dumps(r) for r in rows)
@@ -192,7 +194,10 @@ async def test_mine_from_clickhouse_queries_are_bounded_and_auth_leaves_the_url(
         )
 
     wf_sql, ret_sql = sqls
-    assert "name = 'deep_research'" in wf_sql and "LIMIT 50" in wf_sql
+    # Per question, its newest non-failed run that has retrievals; the limit counts questions.
+    assert "name = 'deep_research' AND status != 'error'" in wf_sql
+    assert "trace_id IN (SELECT trace_id FROM retrievals WHERE" in wf_sql
+    assert "ORDER BY start_time DESC LIMIT 1 BY question LIMIT 50" in wf_sql
     assert "FROM retrievals" in ret_sql and "LIMIT 64 BY trace_id" in ret_sql
     # The retrieval side is joined to exactly the windowed, limited workflow runs.
     assert f"trace_id IN (SELECT trace_id FROM ({wf_sql.removesuffix(' FORMAT JSONEachRow')}))" in (
@@ -202,38 +207,19 @@ async def test_mine_from_clickhouse_queries_are_bounded_and_auth_leaves_the_url(
     assert all(str(u) == "http://localhost:8123" for u in urls)
     auth = ctor.call_args.kwargs["auth"]
     header = next(auth.auth_flow(httpx.Request("POST", "http://x"))).headers["Authorization"]
-    assert header == httpx.BasicAuth("helix", "s3cret")._auth_header
+    assert header == "Basic " + base64.b64encode(b"helix:s3cret").decode()
 
 
-async def test_mine_from_clickhouse_uses_the_newest_run_of_a_question() -> None:
-    """Workflow rows arrive newest first; an older run's miss is not mined."""
-    wf_rows = [
-        {"trace_id": "t-new", "question": _QUESTION},
-        {"trace_id": "t-old", "question": _QUESTION},
-    ]
-    ret_rows = [
-        {
-            "trace_id": "t-new",
-            "span_id": "s-new",
-            "query": _QUESTION,
-            "results": [{"passage_id": _GOLD_DOC, "score": 0.9, "rank": 1}],
-        },
-        {
-            "trace_id": "t-old",
-            "span_id": "s-old",
-            "query": _QUESTION,
-            "results": [{"passage_id": _WRONG_DOC, "score": 0.9, "rank": 1}],
-        },
-    ]
-    with patch(
-        "helix.rag.miner.miner.httpx.AsyncClient",
-        return_value=_make_httpx_client(wf_rows, ret_rows),
-    ):
-        cases = await mine_from_clickhouse(
-            [_EXAMPLE], None, _CORPUS, ch_http_url="http://localhost:8123"
+async def test_mine_from_clickhouse_logs_when_the_question_limit_is_hit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _make_httpx_client([{"trace_id": "t1", "question": _QUESTION}], [])
+    with patch("helix.rag.miner.miner.httpx.AsyncClient", return_value=client):
+        await mine_from_clickhouse(
+            [_EXAMPLE], None, _CORPUS, ch_http_url="http://localhost:8123", limit=1
         )
 
-    assert cases == []
+    assert "hit limit=1 questions" in caplog.text
 
 
 async def test_mined_cases_compose_into_triplets() -> None:
@@ -254,7 +240,7 @@ async def test_mined_cases_compose_into_triplets() -> None:
     ]
 
     async def _fake_ch(url: str, sql: str) -> list[dict[str, Any]]:
-        if "FROM retrievals" not in sql:
+        if not sql.startswith("SELECT trace_id, span_id"):
             return [{"trace_id": "t-prod", "question": _QUESTION}]
         miss = [{"passage_id": _WRONG_DOC, "score": 0.8, "rank": 1}]
         return [
