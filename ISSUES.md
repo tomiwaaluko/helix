@@ -53,11 +53,21 @@
   shows the conditions disagreeing: its 95% CI low is +0.010 but its sign-test p is 0.052. The
   sign-test condition is directional: a two-sided p<alpha from mostly regressed questions is no
   lift.
+- **Trap found in review (PR 17):** the worker sent `reason`, `gate`, `paired` and `deltas` in
+  its task output, but the orchestrator's `CompleteTask` unmarshalled into
+  `store.FinetuneTaskOutput`, which had no fields for them. It wrote only the two means to
+  `embedding_jobs.metrics`. Those fields now exist, and `CompleteTask` copies them through.
 - **Guard:** `tests/test_promotion_gate.py` runs the gate on the recorded B3/B4/B5 canaries and
   on each case where the conditions disagree. It also checks that the shared stats reproduce the
-  recorded analysis JSON exactly.
+  recorded analysis JSON exactly. In `test_promotion.py`, a 30-question canary that is
+  mean-positive but not significant must archive with `not_significant`; this fails under the
+  old mean rule. `test_cli.py` covers the CLI's `HELIX_GATE_*` wiring.
+  `TestCompleteTask_FinetuneOutput_KeepsTheGateDecisionInEmbeddingJobMetrics` covers the
+  orchestrator's copy.
 - **Watch for:** canaries under 30 questions always archive (`canary_too_small`). A sign test
-  needs at least 5 questions that move, all in one direction, to reach p<0.10.
+  needs at least 5 questions that move, all in one direction, to reach p<0.10. Set
+  `HELIX_GATE_*` on the finetune workers, not only for the CLI. A new key in the worker's
+  finetune output needs a field in `FinetuneTaskOutput`, or the orchestrator drops it.
 
 ### A promotion swapped the alias to vectors that serving queried with the base model
 

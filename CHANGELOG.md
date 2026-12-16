@@ -10,9 +10,10 @@
   and B5 canaries all still promote. Configure with `HELIX_GATE_ALPHA`, `HELIX_GATE_MIN_N` and
   `HELIX_GATE_MIN_EFFECT` (worker and CLI; a bad value fails at startup). `metrics` gains `gate`
   (rule, parameters, each check, verdict), `paired` (CI, bootstrap and sign-test p, flips) and
-  `deltas`, and the finetune worker's task output carries them with `reason` (the orchestrator
-  still copies only the before/after means into `embedding_jobs.metrics`). The bootstrap now
-  uses 10k resamples. The statistics moved to
+  `deltas`. The finetune worker's task output carries them with `reason`, and the orchestrator
+  now copies all four into `embedding_jobs.metrics` (it copied only the before/after means).
+  `finetune_jobs` has no metrics column, so the decision lives in the linked embedding job.
+  `HELIX_GATE_MIN_EFFECT` must lie in (-1, 1). The bootstrap now uses 10k resamples. The statistics moved to
   `helix.rag.promotion.stats`; `scripts/analyze_canary_flips.py` imports them and its output is
   unchanged.
 
