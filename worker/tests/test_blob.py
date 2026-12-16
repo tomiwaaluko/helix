@@ -6,6 +6,8 @@ import hashlib
 from datetime import datetime
 from typing import Any
 
+import pytest
+
 from helix.tools.blob import MAX_INLINE_BYTES, BlobStore, maybe_offload
 
 
@@ -102,3 +104,24 @@ async def test_maybe_offload_inlines_when_store_is_none() -> None:
 async def test_from_env_returns_none_without_endpoint(monkeypatch: Any) -> None:
     monkeypatch.delenv("S3_ENDPOINT", raising=False)
     assert BlobStore.from_env() is None
+
+
+@pytest.mark.parametrize("missing", ["S3_ACCESS_KEY", "S3_SECRET_KEY"])
+def test_from_env_requires_credentials_with_endpoint(monkeypatch: Any, missing: str) -> None:
+    monkeypatch.setenv("S3_ENDPOINT", "http://localhost:9100")
+    monkeypatch.setenv("S3_ACCESS_KEY", "a")
+    monkeypatch.setenv("S3_SECRET_KEY", "b")
+    monkeypatch.delenv(missing)
+    with pytest.raises(ValueError, match="S3_ACCESS_KEY or S3_SECRET_KEY"):
+        BlobStore.from_env()
+
+
+def test_from_env_treats_empty_values_as_unset(monkeypatch: Any) -> None:
+    env = {"S3_ENDPOINT": "http://localhost:9100", "S3_ACCESS_KEY": "a", "S3_SECRET_KEY": "b"}
+    env |= dict.fromkeys(("S3_BUCKET_BLOBS", "S3_REGION", "S3_ADDRESSING_STYLE"), "")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    store = BlobStore.from_env()
+    assert store is not None
+    assert store._bucket == "helix-blobs"
+    assert store._client.meta.region_name == "us-east-1"

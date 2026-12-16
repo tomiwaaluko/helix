@@ -43,6 +43,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	// A configured S3_ENDPOINT without credentials is a misconfiguration: fail fast.
+	presigner, err := helixminio.FromEnv()
+	if err != nil {
+		log.Error("minio presigner init failed", "err", err)
+		os.Exit(1)
+	}
+
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
@@ -73,10 +80,6 @@ func main() {
 		if err != nil {
 			log.Warn("clickhouse connect failed — trace endpoint disabled", "err", err)
 		} else {
-			presigner, err := helixminio.FromEnv()
-			if err != nil {
-				log.Warn("minio presigner init failed — blob URIs will not be presigned", "err", err)
-			}
 			sr := clickhouse.NewSpanReader(chConn)
 			h = h.WithTrace(sr, presigner)
 			log.Info("trace endpoint enabled", "clickhouse_url", cfg.ClickHouseURL)

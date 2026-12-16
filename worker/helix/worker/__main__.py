@@ -45,7 +45,7 @@ from helix.rag.retriever import HybridRetriever
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainResult, train_embedding
 from helix.rag.trainer.triplets import build_triplets
 from helix.runtime.remote_engine import RemoteEngine, emit_task_checkpoint
-from helix.tools.blob import BlobStore
+from helix.tools.blob import BlobStore, BlobStoreConfigError
 from helix.tools.bm25 import BM25Index
 from helix.tools.llm_cache import LLMCache
 from helix.tools.qdrant_adapter import QdrantAdapter
@@ -396,7 +396,7 @@ def main(
                 data=data,
             )
         )
-    except FileNotFoundError as exc:  # a missing data file at startup: one line, no traceback
+    except (FileNotFoundError, BlobStoreConfigError) as exc:  # startup misconfig: one line
         raise click.ClickException(str(exc)) from exc
 
 

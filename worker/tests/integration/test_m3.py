@@ -7,6 +7,7 @@ blob round-trip through MinIO including a presigned GET.
     HELIX_INTEGRATION=1 \
     REDIS_URL=redis://localhost:6379/0 \
     S3_ENDPOINT=http://localhost:9100 \
+    S3_ACCESS_KEY=helix S3_SECRET_KEY=helixhelix \
     python -m pytest tests/integration/test_m3.py -v
 """
 

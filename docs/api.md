@@ -94,7 +94,9 @@ Request bodies are capped at 1 MiB; a larger body gets `413 {"error":"request bo
 > **Implemented (M1–M5):** `POST`/`GET`/list/cancel/trace on `/api/v1/runs`. As of M4,
 > `GET /api/v1/runs/{run_id}` returns run fields plus a `tasks` array. As of M5,
 > `GET /api/v1/runs/{run_id}/trace` returns `{trace_id, spans:[...]}` from ClickHouse;
-> `s3://` blob attributes are rewritten to presigned HTTPS GET URLs (1h expiry); returns
+> blob attributes are rewritten to presigned HTTPS GET URLs (1h expiry) only when the key
+> ends in `_uri` and the value is `s3://<S3_BUCKET_BLOBS>/` with a key under `YYYY/MM/DD/`
+> or `artifacts/`; any other value, `s3://` or not, is returned as text. Returns
 > 503 when `CLICKHOUSE_URL` is not set. `web/openapi.yaml` (now includes `SpanRecord` +
 > `TraceResponse`) is the source for dashboard-generated types. SSE and `replay` not yet.
 

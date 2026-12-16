@@ -127,6 +127,12 @@ kubectl delete pvc -n helix -l app.kubernetes.io/instance=helix
 | `ingress.enabled` | `false` | Expose the orchestrator REST API via Ingress |
 | `ingress.host` | `helix.local` | Ingress host (set for your cluster) |
 
+The chart sets neither `S3_REGION` nor `S3_PUBLIC_ENDPOINT`. The orchestrator signs presigned
+URLs for `us-east-1` and for the in-cluster `S3_ENDPOINT` host, which is right for the bundled
+MinIO. For any other object store or region, or to make links reachable from browsers, the
+orchestrator needs both variables (and the workers need `S3_REGION`). The chart has no
+values hook for extra env yet, so that means editing the deployment templates.
+
 The production values file (`values-prod.yaml`) enables the orchestrator HPA (2–6 replicas)
 and PodDisruptionBudget. Ingress stays disabled by default — enable it and set
 `ingress.host` / `ingress.className` for your cluster's ingress controller.

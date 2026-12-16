@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -35,7 +36,7 @@ const readyTimeout = 2 * time.Second
 // presignExpiry is how long presigned blob/artifact GET URLs remain valid.
 const presignExpiry = time.Hour
 
-// attrPresigner rewrites s3:// URIs in span attributes to presigned GET URLs.
+// attrPresigner rewrites in-scope s3:// URIs in *_uri span attributes to presigned GET URLs.
 type attrPresigner interface {
 	PresignAttrs(attrs map[string]string, expiry time.Duration) (map[string]string, error)
 }
@@ -990,18 +991,22 @@ func (h *Handler) listEmbeddingJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 // presignArtifact rewrites a job's s3:// artifact_uri to a presigned HTTPS GET URL
-// in place. No-op when no presigner is configured or the URI is absent/non-s3.
+// in place. No-op when no presigner is configured or the URI is absent or not an
+// s3:// URI under artifacts/ (the presigner also enforces its bucket and key scope).
 // Best-effort: a presign failure leaves the original URI untouched.
 func (h *Handler) presignArtifact(ctx context.Context, job *store.EmbeddingJob) {
-	if h.presigner == nil || job.ArtifactURI == nil || !strings.HasPrefix(*job.ArtifactURI, "s3://") {
+	if h.presigner == nil || job.ArtifactURI == nil {
 		return
 	}
-	signed, err := h.presigner.PresignAttrs(map[string]string{"u": *job.ArtifactURI}, presignExpiry)
+	if u, err := url.Parse(*job.ArtifactURI); err != nil || u.Scheme != "s3" || !strings.HasPrefix(u.Path, "/artifacts/") {
+		return
+	}
+	signed, err := h.presigner.PresignAttrs(map[string]string{"artifact_uri": *job.ArtifactURI}, presignExpiry)
 	if err != nil {
 		h.logger.WarnContext(ctx, "presignArtifact failed (non-fatal)", "uri", *job.ArtifactURI, "error", err)
 		return
 	}
-	if u, ok := signed["u"]; ok {
+	if u, ok := signed["artifact_uri"]; ok {
 		job.ArtifactURI = &u
 	}
 }

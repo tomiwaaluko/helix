@@ -32,6 +32,10 @@ _DEFAULT_BUCKET = "helix-blobs"
 _BOOTSTRAP_BUCKETS = ("helix-blobs", "helix-datasets", "helix-evals")
 
 
+class BlobStoreConfigError(ValueError):
+    """``S3_ENDPOINT`` is set but the rest of the ``S3_*`` configuration is unusable."""
+
+
 class BlobStore:
     """Thin async wrapper over an S3-compatible object store (MinIO in dev)."""
 
@@ -41,24 +45,35 @@ class BlobStore:
 
     @classmethod
     def from_env(cls) -> BlobStore | None:
-        """Build a ``BlobStore`` from ``S3_*`` env vars, or ``None`` when unset."""
+        """Build a ``BlobStore`` from ``S3_*`` env vars, or ``None`` when unset.
+
+        Raises ``BlobStoreConfigError`` when ``S3_ENDPOINT`` is set but ``S3_ACCESS_KEY`` or
+        ``S3_SECRET_KEY`` is empty: there are no built-in credentials.
+        """
         endpoint = os.environ.get("S3_ENDPOINT")
         if not endpoint:
             return None
+        access_key = os.environ.get("S3_ACCESS_KEY")
+        secret_key = os.environ.get("S3_SECRET_KEY")
+        if not access_key or not secret_key:
+            raise BlobStoreConfigError(
+                "S3_ENDPOINT is set but S3_ACCESS_KEY or S3_SECRET_KEY is empty"
+            )
 
         import boto3
         from botocore.config import Config
 
-        addressing = os.environ.get("S3_ADDRESSING_STYLE", "path")
+        # `or`: an empty variable counts as unset, as in the Go presigner.
+        addressing = os.environ.get("S3_ADDRESSING_STYLE") or "path"
         client = boto3.client(
             "s3",
             endpoint_url=endpoint,
-            aws_access_key_id=os.environ.get("S3_ACCESS_KEY", "helix"),
-            aws_secret_access_key=os.environ.get("S3_SECRET_KEY", "helixhelix"),
-            region_name=os.environ.get("S3_REGION", "us-east-1"),
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name=os.environ.get("S3_REGION") or "us-east-1",
             config=Config(signature_version="s3v4", s3={"addressing_style": addressing}),
         )
-        bucket = os.environ.get("S3_BUCKET_BLOBS", _DEFAULT_BUCKET)
+        bucket = os.environ.get("S3_BUCKET_BLOBS") or _DEFAULT_BUCKET
         return cls(client, bucket=bucket)
 
     async def ensure_buckets(self, names: Iterable[str] | None = None) -> None:

@@ -5,6 +5,79 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S4.5a review fixes)
+
+**Timestamp:** 2026-12-15 19:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+332d031 Address PR review: document S3_REGION signing, name S3_PUBLIC_ENDPOINT in errors, one-line worker S3 error
+```
+```
+On branch fm/helix-scoped-presign
+Your branch is ahead of 'origin/fm/helix-scoped-presign' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix review findings 1-4 on https://github.com/tomiwaaluko/helix/pull/10. Done.
+Findings 5-6 needed no change (6 belongs to S4.6a).
+
+**What shipped:**
+- Docs (`docs/PROJECT.md` §13.1, `infra/helm/README.md`): the orchestrator now signs for
+  `S3_REGION` without asking MinIO; the chart sets neither `S3_REGION` nor `S3_PUBLIC_ENDPOINT`.
+  `S3_PUBLIC_ENDPOINT` must be `scheme://host[:port]`, and a proxy must keep `Host` and the path.
+- A bad `S3_PUBLIC_ENDPOINT` fails startup with an error that names it.
+- Worker: empty `S3_BUCKET_BLOBS`/`S3_REGION`/`S3_ADDRESSING_STYLE` count as unset (as Go's
+  `cmp.Or`); missing credentials raise `BlobStoreConfigError` (a `ValueError`), which `main()`
+  turns into one line with no traceback. A narrow subclass, not all `ValueError`s.
+
+**What's next:** unchanged (S2.2).
+
+**Open questions / gotchas:** none new.
+
+---
+
+## 2026-12-15 — Devin → next session (S4.5a: scoped presigning)
+
+**Timestamp:** 2026-12-15 19:02 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+60f06fa Scope presigning to blob and artifact keys; drop S3 credential fallbacks (S4.5a)
+```
+```
+On branch fm/helix-scoped-presign
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.5a of the implementation plan (must merge before or with S2.2). Done; PR
+against master.
+
+**What shipped:**
+- `PresignAttrs` signs only `*_uri` keys naming `s3://<S3_BUCKET_BLOBS>/YYYY/MM/DD/<name>` or
+  `.../artifacts/<name>`; everything else is text. `presignArtifact` also requires `artifacts/`
+  (and now passes the key `artifact_uri`, not `u`).
+- No S3 credential fallback in Go or Python: `S3_ENDPOINT` with empty credentials exits the
+  orchestrator (now checked right after config load) and the worker at startup.
+- `S3_PUBLIC_ENDPOINT` (Go) is the presign host; the client has a fixed region so presigning
+  makes no network call. `make test-integration` defaults the compose credentials.
+- Writers checked: `maybe_offload` → `prompt_uri`/`completion_uri` (dated keys) and
+  `put_artifact` → `artifact_uri` (`artifacts/`) are all still presigned.
+
+**What's next:** S2.2 (telemetry wiring) is unblocked by this.
+
+**Open questions / gotchas:**
+- Not done (out of scope): Helm does not set `S3_PUBLIC_ENDPOINT` or `S3_BUCKET_BLOBS`
+  (defaults match the worker); Python `BlobStore.presign_get` (tests only) ignores
+  `S3_PUBLIC_ENDPOINT`; the dashboard still only treats `*_url` attrs as loadable blobs
+  (HANDOFF M5 note), so presigned `prompt_uri` shows as a link-less value until S4.6a/dashboard work.
+- `make`, `golangci-lint` and web `node_modules` were not available here; the Go, Python and
+  holdout steps of `make test`/`make lint` were run by hand. CI covers golangci-lint and web.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.1 review fixes)
 
 **Timestamp:** 2026-12-15 18:45 EST

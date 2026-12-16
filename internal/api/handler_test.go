@@ -1358,7 +1358,9 @@ func TestGetEmbeddingJob_PresignsArtifactURI(t *testing.T) {
 		fn: func(attrs map[string]string, _ time.Duration) (map[string]string, error) {
 			out := map[string]string{}
 			for k, v := range attrs {
-				out[k] = "https://signed.example/" + v
+				if strings.HasSuffix(k, "_uri") { // the real presigner only signs *_uri keys
+					out[k] = "https://signed.example/" + v
+				}
 			}
 			return out, nil
 		},
@@ -1380,6 +1382,34 @@ func TestGetEmbeddingJob_PresignsArtifactURI(t *testing.T) {
 	}
 	if resp.ArtifactURI == nil || !strings.HasPrefix(*resp.ArtifactURI, "https://signed.example/") {
 		t.Errorf("want presigned artifact_uri, got %v", resp.ArtifactURI)
+	}
+}
+
+func TestGetEmbeddingJob_ArtifactURIOutsideArtifacts_NotPresigned(t *testing.T) {
+	uri := "s3://helix-blobs/2026/01/01/span-1.bin"
+	ej := &mockEmbeddingJobStorer{
+		getFn: func(_ context.Context, jobID string) (store.EmbeddingJob, error) {
+			return store.EmbeddingJob{ID: jobID, BaseModel: "m", Status: "promoted", ArtifactURI: &uri}, nil
+		},
+	}
+	ap := &mockPresigner{
+		fn: func(map[string]string, time.Duration) (map[string]string, error) {
+			t.Error("presigner must not be called for a URI outside artifacts/")
+			return nil, nil
+		},
+	}
+	h := api.NewHandler(&testutil.MockStore{}, &testutil.MockPublisher{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)), testToken)
+	router := h.WithEmbeddingJobs(ej).WithTrace(&mockSpanQuerier{}, ap).Router()
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, authed(httptest.NewRequest(http.MethodGet, "/api/v1/embedding-jobs/emb-001", nil)))
+	var resp store.EmbeddingJob
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if resp.ArtifactURI == nil || *resp.ArtifactURI != uri {
+		t.Errorf("want artifact_uri passed through as %q, got %v", uri, resp.ArtifactURI)
 	}
 }
 
