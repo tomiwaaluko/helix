@@ -48,7 +48,7 @@ from typing import Any
 
 from helix.eval.corpus import load_corpus
 from helix.eval.harness import Example
-from helix.rag.miner.signatures import SIGNATURES, classify
+from helix.rag.miner.signatures import classify
 from helix.rag.promotion.stats import (
     flip_counts,
     hit_to_miss_indices,
@@ -63,6 +63,11 @@ IndexFn = Callable[[str, str], Awaitable[None]]
 
 # (query_text, collection_name, top_k) -> list[doc_ids]
 RetrieveFn = Callable[[str, str, int], Awaitable[list[str]]]
+
+# A Hit->Miss question retrieved no gold doc after, so classify() can only label it with these
+# (multi_hop_miss needs a retrieved gold doc; ambiguous is unreachable): budgets accept only them.
+BUDGET_SIGNATURES = ("lexical_only", "semantic_mismatch")
+_BUDGET_ENV_PREFIX = "HELIX_GATE_MAX_HIT_TO_MISS_"
 
 _POINT_NAMESPACE = uuid.UUID("a4f0c8d2-6b1e-4e3a-9c7d-0e1f2a3b4c5d")
 ACTIVE_ALIAS = "corpus.active"
@@ -88,7 +93,8 @@ class GateConfig:
     test that passes only because it is computed at a stricter level.
 
     ``max_hit_to_miss`` caps the canary questions that go from a hit to a miss overall, and
-    ``max_hit_to_miss_per_signature`` per ``classify()`` signature. Both are unset by default:
+    ``max_hit_to_miss_per_signature`` per ``classify()`` signature (``BUDGET_SIGNATURES``: the
+    only labels a Hit->Miss question can get). Both are unset by default:
     the recorded borderline canaries have 3-4 Hit->Miss questions each and must promote."""
 
     alpha: float = 0.10
@@ -108,17 +114,19 @@ class GateConfig:
         if self.max_hit_to_miss is not None and self.max_hit_to_miss < 0:
             raise ValueError(f"gate max_hit_to_miss must be >= 0, got {self.max_hit_to_miss}")
         for signature, cap in self.max_hit_to_miss_per_signature.items():
-            if signature not in SIGNATURES or cap < 0:
+            if signature not in BUDGET_SIGNATURES or cap < 0:
                 raise ValueError(
-                    f"gate max_hit_to_miss_per_signature needs signatures from {SIGNATURES} "
+                    f"gate max_hit_to_miss_per_signature needs signatures from "
+                    f"{BUDGET_SIGNATURES} (the only labels a Hit->Miss question can get) "
                     f"and caps >= 0, got {signature}={cap}"
                 )
 
     @classmethod
     def from_env(cls) -> GateConfig:
         """Read ``HELIX_GATE_ALPHA``, ``HELIX_GATE_MIN_N``, ``HELIX_GATE_MIN_EFFECT``,
-        ``HELIX_GATE_MAX_HIT_TO_MISS`` and ``HELIX_GATE_MAX_HIT_TO_MISS_<SIGNATURE>`` (e.g.
-        ``HELIX_GATE_MAX_HIT_TO_MISS_LEXICAL_ONLY``)."""
+        ``HELIX_GATE_MAX_HIT_TO_MISS`` and ``HELIX_GATE_MAX_HIT_TO_MISS_<SIGNATURE>``
+        (``_LEXICAL_ONLY`` or ``_SEMANTIC_MISMATCH``). Any other ``_<SIGNATURE>`` raises, so a
+        misspelt budget fails at startup instead of leaving the gate without one."""
 
         def read(name: str, cast: type[float] | type[int]) -> float | int | None:
             var = f"HELIX_GATE_{name.upper()}"
@@ -140,9 +148,14 @@ class GateConfig:
             if (value := read(name, cast)) is not None:
                 kwargs[name] = value
         per_signature: dict[str, Any] = {}
-        for signature in SIGNATURES:
-            if (cap := read(f"max_hit_to_miss_{signature}", int)) is not None:
-                per_signature[signature] = cap
+        for var in sorted(v for v in os.environ if v.startswith(_BUDGET_ENV_PREFIX)):
+            signature = var.removeprefix(_BUDGET_ENV_PREFIX).lower()
+            if signature not in BUDGET_SIGNATURES:
+                raise ValueError(
+                    f"{var} names no budget signature: a Hit->Miss question is labelled only "
+                    f"{' or '.join(BUDGET_SIGNATURES)}"
+                )
+            per_signature[signature] = read(f"max_hit_to_miss_{signature}", int)
         return cls(**kwargs, max_hit_to_miss_per_signature=per_signature)
 
 
@@ -300,7 +313,9 @@ def _label_hit_to_miss(
     corpus_path: str,
 ) -> list[dict[str, str]]:
     """Label each Hit->Miss question with the ``classify()`` signature of its after-arm miss."""
-    corpus = load_corpus(corpus_path)
+    corpus = load_corpus(
+        corpus_path, {doc_id for i in flipped for doc_id in _gold_doc_ids(examples[i])}
+    )
     labels: list[dict[str, str]] = []
     for i in flipped:
         ex, gold = examples[i], _gold_doc_ids(examples[i])
@@ -308,6 +323,8 @@ def _label_hit_to_miss(
             query=str(ex.input.get("question", "")),
             # One label per question: overlap with any gold passage counts.
             gold_text=" ".join(corpus.get(doc_id, "") for doc_id in sorted(gold)),
+            # Holds no gold doc here, so it cannot change the label; passed so the call stays
+            # truthful if classify() starts using the ranking.
             retrieved_doc_ids=after_retrieved[i],
             all_gold_doc_ids=gold,
             missed_gold_doc_ids=gold,  # after-arm recall is 0: every gold doc was missed

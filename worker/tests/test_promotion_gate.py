@@ -205,6 +205,8 @@ def test_five_hit_to_miss_on_one_signature_archive_under_a_budget_of_two() -> No
     other = GateConfig(max_hit_to_miss_per_signature={"semantic_mismatch": 2})
     assert paired_gate(before, after, PromoteConfig(gate=other), flips)[0]
     assert paired_gate(before, after, PromoteConfig(), flips)[0]
+    at_cap = GateConfig(max_hit_to_miss_per_signature={"lexical_only": 5})
+    assert paired_gate(before, after, PromoteConfig(gate=at_cap), flips)[0]
 
 
 def test_a_per_signature_budget_refuses_unlabelled_hit_to_miss_questions() -> None:
@@ -228,5 +230,18 @@ def test_gate_config_reads_and_validates_the_regression_budget(
     monkeypatch.setenv("HELIX_GATE_MAX_HIT_TO_MISS", "two")
     with pytest.raises(ValueError, match="HELIX_GATE_MAX_HIT_TO_MISS='two' is not a valid int"):
         GateConfig.from_env()
-    with pytest.raises(ValueError, match="signatures"):
-        GateConfig(max_hit_to_miss_per_signature={"lexical": 1})
+    with pytest.raises(ValueError, match="caps >= 0"):
+        GateConfig(max_hit_to_miss_per_signature={"lexical_only": -1})
+
+
+@pytest.mark.parametrize("suffix", ["LEXICAL", "MULTI_HOP_MISS", "AMBIGUOUS"])
+def test_a_budget_on_a_signature_no_hit_to_miss_question_can_get_fails_at_startup(
+    monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    """A typo, or a signature classify() never gives a question with no gold retrieved, would
+    otherwise leave the gate silently without the budget the operator set."""
+    monkeypatch.setenv(f"HELIX_GATE_MAX_HIT_TO_MISS_{suffix}", "0")
+    with pytest.raises(ValueError, match=f"HELIX_GATE_MAX_HIT_TO_MISS_{suffix} names no budget"):
+        GateConfig.from_env()
+    with pytest.raises(ValueError, match="only labels a Hit->Miss question can get"):
+        GateConfig(max_hit_to_miss_per_signature={suffix.lower(): 0})

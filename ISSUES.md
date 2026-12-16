@@ -70,8 +70,11 @@
   needs at least 5 questions that move, all in one direction, to reach p<0.10. Set
   `HELIX_GATE_*` on the finetune workers, not only for the CLI. A new key in the worker's
   finetune output needs a field in `FinetuneTaskOutput`, or the orchestrator drops it. Since
-  S3.2, `promote_candidate` reads `corpus_path` whenever a question flips Hit->Miss (to label
-  it), so a test with a fake corpus path fails with `FileNotFoundError`.
+  S3.2, `promote_candidate` reads `corpus_path` whenever a question flips Hit->Miss (keeping only
+  the flipped questions' gold passages, to label them), so a test with a fake corpus path fails
+  with `FileNotFoundError`. Budgets exist only for `lexical_only` and `semantic_mismatch`: a
+  question with no gold retrieved can get no other label, so a `multi_hop_miss` budget would
+  never fire. A misspelt `HELIX_GATE_MAX_HIT_TO_MISS_*` name fails at startup.
 
 ### A promotion swapped the alias to vectors that serving queried with the base model
 

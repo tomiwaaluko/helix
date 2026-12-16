@@ -296,7 +296,7 @@ async def test_promote_candidate_archives_over_the_regression_budget_without_a_s
     try:
         result = await _promote(adapter, budget)
         job = await store.get_embedding_job("job-6")
-        assert (await _promote(_StubAdapter(), PromoteConfig())).status == "promoted"
+        default = await _promote(_StubAdapter(), PromoteConfig())
     finally:
         await store.__aexit__(None, None, None)
 
@@ -308,6 +308,8 @@ async def test_promote_candidate_archives_over_the_regression_budget_without_a_s
     assert adapter.aliases == {}
     assert job is not None and job.status == "archived"
     assert job.metrics is not None and job.metrics["gate"]["hit_to_miss"] == flips
+    assert default.status == "promoted"  # no budget by default, and the flips still recorded
+    assert default.metrics["gate"]["hit_to_miss"] == flips
 
 
 async def test_promote_candidate_archived_when_tied(tmp_path: Path) -> None:

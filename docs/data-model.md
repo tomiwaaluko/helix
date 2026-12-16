@@ -251,7 +251,8 @@ the promotion gate is S3.1, its regression budget S3.2):
 
 `deltas` holds each canary question's after − before recall@10, in canary order.
 `gate.hit_to_miss` lists the canary questions that found gold before and none after, each with
-the `classify()` failure signature of its after-arm miss; the regression budget counts them.
+the `classify()` failure signature of its after-arm miss (`lexical_only` or `semantic_mismatch`:
+no gold doc was retrieved, so the other two cannot occur); the regression budget counts them.
 `reason` (`canary_too_small`, `regression_budget`, `not_significant` or `no_artifact_store`)
 is present when a candidate was archived for one. A job that ended before the canary (`no_failures`, `no_triplets`) has only
 the two means, at 0. The CLI's SQLite store keeps the full per-arm CIs (`mean`, `std`, `ci_low`,
