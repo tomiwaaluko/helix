@@ -5,6 +5,41 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (collector ClickHouse writers)
+
+**Timestamp:** 2026-12-15 20:18 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+b038c25 Fix collector writers dropping every retrieval and LLM-call row
+```
+```
+On branch fm/helix-collector-writers
+nothing to commit, working tree clean
+```
+
+**Current task:** Fix the two collector writer failures found in the S2.2 live run
+(https://github.com/tomiwaaluko/helix/pull/11 body). Done; PR against master.
+
+**What shipped:**
+- `RetrievalRow` has `gold_passage_id`/`recall_at_k`; `LlmCallRow.CostUSD` is `decimal.Decimal`;
+  `ListLlmCalls` selects `toFloat64(cost_usd)` (the read path failed too). No schema change.
+- ClickHouse integration tests fail on any writer error log and poll for async inserts
+  (`TestBatchWriter_RoundTrip` was flaky for that reason); new `clickhouse` CI job runs them.
+- Checked: spans and eval writers/readers already matched the schema (round trips pass).
+
+**What's next:** unchanged (S2.2 / PR 11 can now show `/retrievals` and `/llm-calls` rows).
+
+**Open questions / gotchas:**
+- Reproduced on a throwaway `clickhouse-server:24.3` container with its own user (compose's
+  default user still refuses host clients until PR 11 lands): integration tests plus the real
+  collector binary fed by an OTel SDK client. Not run: orchestrator REST/dashboard against it
+  (needs Postgres), and the Python miner's read of `retrievals`.
+- `make` and Go were not on PATH here; Go 1.25.0 and golangci-lint v2.15.0 were fetched to a
+  temp dir and the Go steps of `make test`/`make lint` run by hand.
+
+---
+
 ## 2026-12-15 — Devin → next session (S4.5a review fixes)
 
 **Timestamp:** 2026-12-15 19:20 EST
