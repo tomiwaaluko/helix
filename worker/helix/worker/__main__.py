@@ -19,6 +19,7 @@ import io
 import logging
 import os
 import shutil
+import signal
 import sys
 import tarfile
 import traceback
@@ -416,6 +417,8 @@ async def _run(
     span_logger = SpanLogger()
     # No-op when unset; export failures (collector down) are dropped off the event loop.
     configure_otel(os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    # SIGTERM takes the Ctrl-C path: the engine drains and the exit hook flushes spans.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     # M3 infra: Redis (exactly-once + rate limit) and MinIO (blob offload).
     # All three are no-ops when their env vars are unset.

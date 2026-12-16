@@ -241,8 +241,11 @@ class RemoteEngine:
         span_attrs = meta.span_attrs()
         if isinstance(question := input_data.get("question"), str):
             span_attrs["question"] = question  # the labelled miner joins on it
+        workflow_span = OtelSpanExporter(
+            envelope.workflow_name, span_attrs, trace_id=envelope.trace_id
+        )
         try:
-            with OtelSpanExporter(envelope.workflow_name, span_attrs, trace_id=envelope.trace_id):
+            with workflow_span:
                 result = await handler(**input_data)
             duration_ms = int(time.monotonic() * 1000) - start_ms
             output_json = json.dumps(
@@ -255,7 +258,7 @@ class RemoteEngine:
                 status="succeeded",
                 output=output_json,
                 error="",
-                span_id=span_id,
+                span_id=workflow_span.span_id or span_id,
                 duration_ms=duration_ms,
             )
         except Exception as exc:  # noqa: BLE001
@@ -269,7 +272,7 @@ class RemoteEngine:
                 status="failed",
                 output=b"{}",
                 error=str(exc),
-                span_id=span_id,
+                span_id=workflow_span.span_id or span_id,
                 duration_ms=duration_ms,
             )
         finally:

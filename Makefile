@@ -108,6 +108,7 @@ test: web-test
 test-integration:
 	cd worker && HELIX_INTEGRATION=1 \
 	  S3_ACCESS_KEY=$${S3_ACCESS_KEY:-helix} S3_SECRET_KEY=$${S3_SECRET_KEY:-helixhelix} \
+	  CLICKHOUSE_HTTP_URL=$${CLICKHOUSE_HTTP_URL:-http://helix:helix@localhost:8123} \
 	  python3.12 -m pytest tests/integration/ -x -q -v
 	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://helix:helix@localhost:9000/default} \
 	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \

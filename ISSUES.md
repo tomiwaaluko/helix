@@ -238,8 +238,13 @@
   span whose remote parent carries the envelope's 32-hex `trace_id`. `OtelSpanExporter` makes
   its span current, so retrieval and LLM spans (including `asyncio.gather` children) nest under
   it. The parent span id is invented, so the dashboard shows the workflow span as the root.
+  Exit flushes through `_shutdown_bounded` (3 s) instead of the SDK's exit hook, which retried a
+  down collector for ~30 s, so Ctrl-C on `make worker` without `make collector` hung; SIGTERM is
+  routed to the Ctrl-C path so a pod stop flushes the last batch.
 - **Guard:** `tests/test_remote_engine_otel.py` (in-memory exporter: one trace, envelope
-  trace_id, children parented to the workflow span, task attributes on every span).
+  trace_id, children parented to the workflow span, task attributes on every span; error status
+  and context restored on failure; worker start calls `configure_otel` and sets the SIGTERM
+  handler; bounded exit flush).
 - **Watch for:** spans with a new random trace_id per span (something stopped attaching the
   context), or a run whose `trace_id` is not 32 lowercase hex (the workflow then starts a fresh
   trace that the trace endpoint cannot find).
@@ -278,9 +283,10 @@
 - **Root cause:** with no `CLICKHOUSE_USER`/`CLICKHOUSE_PASSWORD`, the image writes
   `users.d/default-user.xml` limiting `default` to `127.0.0.1`/`::1` inside the container, and
   no `helix` user exists although the Makefile's URL used `helix:helix`.
-- **Fix:** compose sets `CLICKHOUSE_USER=helix`, `CLICKHOUSE_PASSWORD=helix`; `make orchestrator`
-  and `make test-integration` use `clickhouse://helix:helix@localhost:9000/default`, as
-  `make collector` already did. An existing volume keeps working: the user is config, not data.
+- **Fix:** compose sets `CLICKHOUSE_USER=helix`, `CLICKHOUSE_PASSWORD=helix` (the image then
+  removes `default`); `make orchestrator` and `make test-integration` use
+  `clickhouse://helix:helix@localhost:9000/default`, as `make collector` already did, and the
+  Python integration leg gets `CLICKHOUSE_HTTP_URL=http://helix:helix@localhost:8123`. An existing volume keeps working: the user is config, not data.
 - **Guard:** none (the live stack is not in CI).
 - **Watch for:** `Authentication failed` from ClickHouse after editing compose or the URLs.
 

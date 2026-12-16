@@ -22,15 +22,19 @@ from __future__ import annotations
 
 __all__ = ["OtelSpanExporter", "configure_otel"]
 
+import atexit
 import logging
 import random
 import re
+import threading
 from types import TracebackType
 from typing import Any
 
 _log = logging.getLogger(__name__)
 
 _TRACE_ID_RE = re.compile(r"[0-9a-f]{32}")
+# Exit waits this long for the last span batch (the SDK hook retries a down collector ~30 s).
+_EXIT_FLUSH_SECONDS = 3.0
 
 # Set to True once configure_otel() wires up a real provider.
 _configured: bool = False
@@ -66,9 +70,10 @@ def configure_otel(endpoint: str | None) -> None:
 
         resource = Resource.create({"service.name": "helix-worker"})
         exporter = OTLPSpanExporter(endpoint=endpoint, insecure=True)
-        provider = TracerProvider(resource=resource)
+        provider = TracerProvider(resource=resource, shutdown_on_exit=False)
         provider.add_span_processor(BatchSpanProcessor(exporter))
         otel_trace.set_tracer_provider(provider)
+        atexit.register(_shutdown_bounded, provider)
         _configured = True
         _log.info("OTel configured endpoint=%s", endpoint)
     except ImportError:
@@ -78,6 +83,13 @@ def configure_otel(endpoint: str | None) -> None:
         )
 
 
+def _shutdown_bounded(provider: Any, timeout_s: float = _EXIT_FLUSH_SECONDS) -> None:
+    """Flush pending spans at exit, giving up after *timeout_s* (the thread is a daemon)."""
+    flusher = threading.Thread(target=provider.shutdown, name="otel-exit-flush", daemon=True)
+    flusher.start()
+    flusher.join(timeout_s)
+
+
 def _remote_parent(trace_id: str) -> Any:
     """An OTel context whose remote parent carries *trace_id*, or None unless it is W3C hex.
 
@@ -85,6 +97,8 @@ def _remote_parent(trace_id: str) -> Any:
     no upstream span exists, so the dashboard shows the workflow span as the root.
     """
     if not _TRACE_ID_RE.fullmatch(trace_id) or int(trace_id, 16) == 0:
+        if trace_id:  # the trace endpoint will not find this task's spans
+            _log.warning("trace_id %r is not W3C hex; task spans start a new trace", trace_id)
         return None
     from opentelemetry import trace as otel_trace  # type: ignore[import-untyped]
 
@@ -121,6 +135,13 @@ class OtelSpanExporter:
         self._trace_id = trace_id
         self._span: Any = None
         self._token: Any = None
+
+    @property
+    def span_id(self) -> str:
+        """The recorded span's 16-hex id, or "" when nothing is recorded."""
+        return (
+            format(self._span.get_span_context().span_id, "016x") if self._span is not None else ""
+        )
 
     def __enter__(self) -> OtelSpanExporter:
         if not _configured:
