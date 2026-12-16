@@ -243,6 +243,13 @@ _CH_HTTP_URL_ENV = "CLICKHOUSE_HTTP_URL"
 _CH_MAX_EXECUTION_S = 60
 # A deep_research run makes one retrieval per sub-query; this only caps a runaway trace.
 _MAX_RETRIEVALS_PER_TRACE = 64
+# ~40 KB of quoted trace ids per retrieval query, well under ClickHouse's 256 KiB max_query_size.
+_TRACE_IDS_PER_QUERY = 1000
+
+
+def _ch_string(value: str) -> str:
+    """A ClickHouse single-quoted string literal."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
 async def _ch_query(http_url: str, sql: str) -> list[dict[str, Any]]:
@@ -333,14 +340,19 @@ async def mine_from_clickhouse(
         _log.warning("mine_from_clickhouse: no workflow spans found in ClickHouse — returning []")
         return []
 
-    # Read only those runs' retrievals. (A finetune job's canary retrievals live in its own
-    # trace, under no deep_research span, so the question → trace lookup never reaches them.)
-    ret_rows = await _ch_query(
-        ch_http_url,
-        "SELECT trace_id, span_id, query, results FROM retrievals"
-        f" WHERE {since} AND trace_id IN (SELECT trace_id FROM ({wf_sql}))"
-        f" LIMIT {_MAX_RETRIEVALS_PER_TRACE} BY trace_id",
-    )
+    # Read the retrievals of exactly the runs chosen above: re-running the selection here
+    # would swap in a run that landed in between and drop the chosen one. (A finetune job's
+    # canary retrievals live in its own trace, under no deep_research span, so never here.)
+    traces = list(question_to_trace.values())
+    ret_rows: list[dict[str, Any]] = []
+    for i in range(0, len(traces), _TRACE_IDS_PER_QUERY):
+        ids = ", ".join(_ch_string(t) for t in traces[i : i + _TRACE_IDS_PER_QUERY])
+        ret_rows += await _ch_query(
+            ch_http_url,
+            "SELECT trace_id, span_id, query, results FROM retrievals"
+            f" WHERE {since} AND trace_id IN ({ids})"
+            f" LIMIT {_MAX_RETRIEVALS_PER_TRACE} BY trace_id",
+        )
     retrieval_by_trace: dict[str, list[dict[str, Any]]] = {}
     for row in ret_rows:
         # Named Array(Tuple(passage_id, score, rank)) → JSONEachRow objects (ClickHouse >= 22.6):

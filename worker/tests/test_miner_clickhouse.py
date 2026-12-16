@@ -199,10 +199,8 @@ async def test_mine_from_clickhouse_queries_are_bounded_and_auth_leaves_the_url(
     assert "trace_id IN (SELECT trace_id FROM retrievals WHERE" in wf_sql
     assert "ORDER BY start_time DESC LIMIT 1 BY question LIMIT 50" in wf_sql
     assert "FROM retrievals" in ret_sql and "LIMIT 64 BY trace_id" in ret_sql
-    # The retrieval side is joined to exactly the windowed, limited workflow runs.
-    assert f"trace_id IN (SELECT trace_id FROM ({wf_sql.removesuffix(' FORMAT JSONEachRow')}))" in (
-        ret_sql
-    )
+    # The retrieval side reads exactly the runs the workflow query returned.
+    assert "trace_id IN ('t1')" in ret_sql
     assert all("INTERVAL 7 DAY" in sql for sql in sqls)
     assert all(str(u) == "http://localhost:8123" for u in urls)
     auth = ctor.call_args.kwargs["auth"]
@@ -220,6 +218,54 @@ async def test_mine_from_clickhouse_logs_when_the_question_limit_is_hit(
         )
 
     assert "hit limit=1 questions" in caplog.text
+
+
+async def test_a_run_landing_between_the_two_queries_does_not_drop_the_chosen_run() -> None:
+    """Retrievals are read for the traces the first query chose, not a fresh selection."""
+    miss = [{"passage_id": _WRONG_DOC, "score": 0.8, "rank": 1}]
+    hit = [{"passage_id": _GOLD_DOC, "score": 0.8, "rank": 1}]
+    retrievals = {
+        "t-old": {"trace_id": "t-old", "span_id": "s-old", "query": _QUESTION, "results": miss},
+        "t-new": {"trace_id": "t-new", "span_id": "s-new", "query": _QUESTION, "results": hit},
+    }
+
+    async def _fake_ch(url: str, sql: str) -> list[dict[str, Any]]:
+        if not sql.startswith("SELECT trace_id, span_id"):
+            return [{"trace_id": "t-old", "question": _QUESTION}]  # t-new lands right after
+        if "FROM spans" in sql:  # a re-run selection now picks the newer run
+            return [retrievals["t-new"]]
+        return [r for t, r in retrievals.items() if f"'{t}'" in sql]
+
+    with patch("helix.rag.miner.miner._ch_query", _fake_ch):
+        cases = await mine_from_clickhouse(
+            [_EXAMPLE], None, _CORPUS, ch_http_url="http://localhost:8123"
+        )
+
+    assert [c.span_id for c in cases] == ["s-old"]
+
+
+async def test_retrieval_trace_ids_are_quoted_and_batched() -> None:
+    sqls: list[str] = []
+    examples = [
+        Example(id=f"ex_{i}", input={"question": f"q{i}"}, expected_output={}, metadata={})
+        for i in range(3)
+    ]
+
+    async def _fake_ch(url: str, sql: str) -> list[dict[str, Any]]:
+        sqls.append(sql)
+        if sql.startswith("SELECT trace_id, span_id"):
+            return []
+        return [{"trace_id": t, "question": f"q{i}"} for i, t in enumerate(["a", "b", "c'd"])]
+
+    with (
+        patch("helix.rag.miner.miner._ch_query", _fake_ch),
+        patch("helix.rag.miner.miner._TRACE_IDS_PER_QUERY", 2),
+    ):
+        await mine_from_clickhouse(examples, None, _CORPUS, ch_http_url="http://localhost:8123")
+
+    assert len(sqls) == 3  # one workflow query, then 2 + 1 trace ids
+    assert "trace_id IN ('a', 'b')" in sqls[1]
+    assert "trace_id IN ('c\\'d')" in sqls[2]
 
 
 async def test_mined_cases_compose_into_triplets() -> None:
