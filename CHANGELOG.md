@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Fix: the dashboard only links http(s) URLs (S4.6a).** A new `safeHref` helper
+  (`web/lib/utils.ts`) passes a value through only when it parses as an absolute `http:` or
+  `https:` URL. The embedding-jobs `artifact_uri` cell links only through it, so a
+  `javascript:`, `data:` or unsigned `s3://` value shows as plain text. The trace view now offers
+  "Load payload" for the `*_uri` attributes the orchestrator presigns (`prompt_uri`,
+  `completion_uri`), not only `*_url`, behind the same allow-list; it also accepts `http:`
+  presigned URLs from the local MinIO. Web only; no backend, proto or schema change.
+
 - **Add: canary reuse accounting in the promotion gate (S3.3).** Each judged candidate leaks a
   little of the canary into the next choice, so a pass on a much-reused canary is less
   trustworthy. `metrics.gate` now records `canary_uses` (this job included), `max_canary_uses`

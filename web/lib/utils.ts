@@ -21,3 +21,14 @@ export function formatTimestamp(iso: string): string {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
+
+/** Return u only when it is an absolute http(s) URL, else null, so untrusted values never become javascript:/data: links. */
+export function safeHref(u: string | null | undefined): string | null {
+  if (!u) return null;
+  try {
+    const { protocol } = new URL(u);
+    return protocol === "https:" || protocol === "http:" ? u : null;
+  } catch {
+    return null;
+  }
+}

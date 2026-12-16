@@ -54,4 +54,22 @@ describe("EmbeddingJobTable", () => {
     renderWithClient(<EmbeddingJobTable />);
     expect(await screen.findByText(/Failed to load embedding jobs/)).toBeInTheDocument();
   });
+
+  it("links an https artifact_uri", async () => {
+    const uri = "https://minio.example.com/helix-blobs/artifacts/job.tar?X-Amz-Signature=1";
+    mockFetch.mockResolvedValue([{ ...JOB, artifact_uri: uri }]);
+    renderWithClient(<EmbeddingJobTable />);
+    const link = await screen.findByRole("link", { name: "download" });
+    expect(link).toHaveAttribute("href", uri);
+  });
+
+  it.each(["javascript:alert(1)", "s3://helix-blobs/artifacts/job.tar"])(
+    "renders a non-http artifact_uri %s as plain text",
+    async (uri) => {
+      mockFetch.mockResolvedValue([{ ...JOB, artifact_uri: uri }]);
+      renderWithClient(<EmbeddingJobTable />);
+      expect(await screen.findByText(uri)).toBeInTheDocument();
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    },
+  );
 });
