@@ -5,6 +5,45 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (embedder fix: review follow-ups)
+
+**Timestamp:** 2026-12-15 22:18 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+4e60397 Raise the transformers ceiling to <5.17, where the Nomic API was removed
+```
+```
+On branch fm/helix-embedder-load
+Your branch is ahead of 'origin/fm/helix-embedder-load' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** apply review findings 1 and 2 on https://github.com/tomiwaaluko/helix/pull/15.
+Done.
+
+**What shipped:**
+- The ceiling is now `transformers<5.17`, not `<5`. I checked the wheels:
+  `get_extended_attention_mask` is still in 5.16.1 and missing from 5.17.0. `<5` pinned the
+  unmaintained 4.x line, which has advisories fixed only on 5.x. A fresh install now resolves
+  transformers 5.16.1 with sentence-transformers 6.3.0.
+- Version wording corrected in `worker/pyproject.toml`, the guard test comment, ISSUES.md
+  (heading, root cause, fix, watch-for), `docs/tech-stack.md` and CHANGELOG.
+- Re-verified in a fresh venv (GPU used, RTX 5070): the default model embeds (768-dim, same
+  leading values as on 4.57.6), and a one-epoch `train_embedding` on 4 triplets trains on CUDA,
+  saves and reloads. Worker suite 245 passed; ruff, `mypy --strict` and the holdout check are
+  clean. The guard still fails on 5.27.1.
+
+**What's next:** unchanged from the entry below.
+
+**Open questions / gotchas:** review nits 3 and 4 are left for follow-ups: pin the remote code
+revision (`revision=`/`code_revision=`), and `docs/tech-stack.md` mentions a uv lockfile the
+repo does not have.
+
+---
+
 ## 2026-12-15 — Devin → next session (default embedder loads on a fresh install)
 
 **Timestamp:** 2026-12-15 21:58 EST
