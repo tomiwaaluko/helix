@@ -5,6 +5,45 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (S2.4: CLI --models-dir reaches the resolvers)
+
+**Timestamp:** 2026-12-15 23:55 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+654f7f6 Let the CLI load a promoted checkpoint from the --models-dir it wrote to
+```
+```
+On branch fm/helix-serving-embedder
+Your branch is ahead of 'origin/fm/helix-serving-embedder' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** the Codex bot's P2 on https://github.com/tomiwaaluko/helix/pull/16. Done.
+
+**What shipped:** confirmed the bug. `helix finetune --models-dir X` (without `HELIX_MODELS_DIR`)
+stamped manifests under X, but every CLI resolver trusted only `HELIX_MODELS_DIR` or
+`data/models`. The next finetune's mining (refusals counted as skipped examples, so the job ended
+`no_failures`) and `eval`/`run` refused the checkpoint. `_finetune` now passes its `--models-dir`
+to the mining retriever and the canary resolver, and `eval`/`run` take the same shared
+`--models-dir` option (default `HELIX_MODELS_DIR`, then `data/models`). Workers are unchanged:
+they trust only `data.models`.
+
+**Evidence:** `test_cli_loads_a_promoted_checkpoint_from_its_models_dir` fails on the previous
+commit (no option on `run`). It also fails when only the mining resolver ignores the option
+(`no_failures`, one skipped example) or only the canary resolver does (wrong root). Worker suite
+275 passed; ruff, `mypy --strict` and the holdout check are clean.
+
+**What's next:** S3.1.
+
+**Open questions / gotchas:** the mining eval counts a `ManifestError` as a "provider error"
+skip (`tolerate_failures=True`), so a refused checkpoint shows up as skipped examples, not as a
+crash.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.4: review fixes on PR 16)
 
 **Timestamp:** 2026-12-15 23:44 EST
