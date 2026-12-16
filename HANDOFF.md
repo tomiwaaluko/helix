@@ -5,6 +5,29 @@
 
 ---
 
+## 2026-12-15 — Devin → next session (PR 12: merge master)
+
+**Timestamp:** 2026-12-15 21:30 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+4980e17 Merge remote-tracking branch 'origin/master' into fm/helix-collector-writers
+```
+```
+On branch fm/helix-collector-writers
+Your branch is ahead of 'origin/fm/helix-collector-writers' by 2 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+Merged master (S2.2) into https://github.com/tomiwaaluko/helix/pull/12. Only notes files
+conflicted (`CHANGELOG.md`, `HANDOFF.md`, `ISSUES.md`); both sides kept. The S2.2 "Collector drops
+every retrieval and LLM-call row (found, not fixed)" ISSUES entry was a duplicate of this PR's
+entry and is replaced by it. Next and open questions: unchanged from the entries below.
+
+---
+
 ## 2026-12-15 — Devin → next session (S2.2 review fixes)
 
 **Timestamp:** 2026-12-15 20:40 EST
