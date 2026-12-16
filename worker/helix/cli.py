@@ -753,7 +753,7 @@ def finetune(
         paired, verdict = result.metrics["paired"], result.metrics["gate"]
         click.echo(
             f"  gate {'passed' if verdict['passed'] else 'failed'}: "
-            f"paired {1 - verdict['alpha']:.0%} CI "
+            f"paired {(1 - verdict['alpha']) * 100:g}% CI "
             f"[{paired['ci_low']:+.4f}, {paired['ci_high']:+.4f}], "
             f"sign-test p={paired['sign_test_p']:.4g} "
             f"({paired['improved']} improved, {paired['regressed']} regressed)"

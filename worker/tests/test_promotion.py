@@ -202,6 +202,42 @@ async def test_promote_candidate_archived_when_candidate_worse(
     assert "corpus.active" not in adapter.aliases
 
 
+async def test_promote_candidate_archives_a_mean_positive_but_non_significant_lift() -> None:
+    """30 questions: 6 Miss->Hit, 4 Hit->Miss. The old mean-only rule would have swapped."""
+    canary = [
+        Example(
+            id=f"q{i}",
+            input={"question": f"q{i}"},
+            expected_output={"supporting_facts": [{"doc_id": f"g{i}"}]},
+        )
+        for i in range(30)
+    ]
+    coll = candidate_collection("job-5")
+    adapter = _StubAdapter()
+
+    async def _retrieve(query: str, collection: str, k: int) -> list[str]:
+        i = int(query[1:])
+        hit = i < 6 if collection == coll else 6 <= i < 10
+        return [f"g{i}"] if hit else [_NEG_ID]
+
+    result = await promote_candidate(
+        "ckpt",
+        "corpus.jsonl",
+        canary,
+        "job-5",
+        checkpoint_uri="ckpt",
+        adapter=adapter,  # type: ignore[arg-type]
+        index_fn=_make_index_fn(),
+        retrieve_fn=_retrieve,
+    )
+
+    assert result.metrics["delta_mean"] > 0
+    assert result.metrics["paired"]["sign_test_p"] == pytest.approx(0.753906, abs=1e-6)
+    assert result.status == "archived"
+    assert result.metrics["reason"] == "not_significant"
+    assert adapter.aliases == {}
+
+
 async def test_promote_candidate_archived_when_tied(tmp_path: Path) -> None:
     """Equal recall → archive (not promoted) — no alias swap without strict lift."""
     coll = candidate_collection("job-1")

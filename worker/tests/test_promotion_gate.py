@@ -114,8 +114,21 @@ def test_gate_config_reads_and_validates_the_environment(monkeypatch: pytest.Mon
     monkeypatch.setenv("HELIX_GATE_ALPHA", "5")
     with pytest.raises(ValueError, match="alpha"):
         GateConfig.from_env()
+    monkeypatch.setenv("HELIX_GATE_ALPHA", "abc")
+    with pytest.raises(ValueError, match="HELIX_GATE_ALPHA='abc' is not a valid float"):
+        GateConfig.from_env()
     with pytest.raises(ValueError, match="min_n"):
         GateConfig(min_n=0)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "1", "-1"])
+def test_gate_config_rejects_an_impossible_min_effect(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    """A recall delta lies in [-1, 1]: such a bar would archive every candidate silently."""
+    monkeypatch.setenv("HELIX_GATE_MIN_EFFECT", bad)
+    with pytest.raises(ValueError, match="min_effect"):
+        GateConfig.from_env()
 
 
 @pytest.mark.parametrize("name", ["b3", "b4", "b5"])

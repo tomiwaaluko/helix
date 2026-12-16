@@ -86,16 +86,23 @@ class GateConfig:
             raise ValueError(f"gate alpha must be in (0, 1), got {self.alpha}")
         if self.min_n < 1:
             raise ValueError(f"gate min_n must be >= 1, got {self.min_n}")
+        # Recall deltas lie in [-1, 1]; this also rejects nan and inf.
+        if not -1.0 < self.min_effect < 1.0:
+            raise ValueError(f"gate min_effect must be in (-1, 1), got {self.min_effect}")
 
     @classmethod
     def from_env(cls) -> GateConfig:
         """Read ``HELIX_GATE_ALPHA``, ``HELIX_GATE_MIN_N``, ``HELIX_GATE_MIN_EFFECT``."""
-        env = os.environ
-        return cls(
-            alpha=float(env.get("HELIX_GATE_ALPHA", cls.alpha)),
-            min_n=int(env.get("HELIX_GATE_MIN_N", cls.min_n)),
-            min_effect=float(env.get("HELIX_GATE_MIN_EFFECT", cls.min_effect)),
-        )
+        kwargs: dict[str, Any] = {}
+        for name, cast in (("alpha", float), ("min_n", int), ("min_effect", float)):
+            var = f"HELIX_GATE_{name.upper()}"
+            raw = os.environ.get(var)
+            if raw is not None:
+                try:
+                    kwargs[name] = cast(raw)
+                except ValueError:
+                    raise ValueError(f"{var}={raw!r} is not a valid {cast.__name__}") from None
+        return cls(**kwargs)
 
 
 DEFAULT_GATE_CONFIG = GateConfig()
