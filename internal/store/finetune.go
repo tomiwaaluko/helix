@@ -27,6 +27,10 @@ type FinetuneJob struct {
 	Error        string    `json:"error,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+	// CanaryUses is set by CreateFinetuneJob only and goes into the task input, not the REST
+	// shape: how many jobs on this eval_split, this one included, have judged or may still
+	// judge a candidate on it.
+	CanaryUses int `json:"-"`
 }
 
 // FinetuneJobInput holds the parameters for creating a new finetune job.
@@ -103,7 +107,20 @@ func (s *PostgresFinetuneJobStore) CreateFinetuneJob(ctx context.Context, in Fin
 		alias = "corpus.active"
 	}
 
-	var j FinetuneJob
+	// Counts every earlier job on the split except those that ended before the gate. In-flight
+	// jobs count, so jobs queued together see each other; one never finalized (cancelled,
+	// undispatched, dead worker) keeps counting. Two created at the same instant can share a
+	// count. Warn-only, so erring high is the safe side.
+	var prior int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM finetune_jobs
+		 WHERE eval_split = $1 AND status NOT IN ('failed', 'no_failures', 'no_triplets')`,
+		in.EvalSplit,
+	).Scan(&prior); err != nil {
+		return FinetuneJob{}, fmt.Errorf("finetune store: count canary uses: %w", err)
+	}
+
+	j := FinetuneJob{CanaryUses: prior + 1}
 	err := s.pool.QueryRow(ctx,
 		`INSERT INTO finetune_jobs (train_split, eval_split, corpus_alias)
 		 VALUES ($1, $2, $3)

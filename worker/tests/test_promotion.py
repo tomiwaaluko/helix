@@ -6,7 +6,9 @@ stubbed so the tests run without Docker, the 0.5 GB model, or gradient descent.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from helix.rag.promotion.promote import (
     PromoteConfig,
     PromoteResult,
     _bootstrap_ci,
+    canary_sha256,
     candidate_collection,
     promote_candidate,
 )
@@ -310,6 +313,88 @@ async def test_promote_candidate_archives_over_the_regression_budget_without_a_s
     assert job.metrics is not None and job.metrics["gate"]["hit_to_miss"] == flips
     assert default.status == "promoted"  # no budget by default, and the flips still recorded
     assert default.metrics["gate"]["hit_to_miss"] == flips
+
+
+@pytest.mark.parametrize(
+    ("candidate_ids", "status"),
+    [([_GOLD_ID], "promoted"), ([_NEG_ID], "archived")],
+)
+async def test_canary_reuse_is_recorded_and_warned_but_never_changes_the_decision(
+    corpus: str, caplog: pytest.LogCaptureFixture, candidate_ids: list[str], status: str
+) -> None:
+    """Past max_canary_uses (default 5) the gate warns; promote/archive is the same at 5 and 6."""
+    coll = candidate_collection("job-r")
+    runs: dict[int, tuple[Any, dict[str, str]]] = {}
+    for uses in (5, 6):
+        adapter = _StubAdapter()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="helix.rag.promotion.promote"):
+            result = await promote_candidate(
+                "ckpt",
+                corpus,
+                _CANARY,
+                "job-r",
+                checkpoint_uri="ckpt",
+                adapter=adapter,  # type: ignore[arg-type]
+                index_fn=_make_index_fn(),
+                retrieve_fn=_make_retrieve_fn([_NEG_ID], candidate_ids, coll),
+                canary_uses=uses,
+                canary_sha256="ab12",
+            )
+        warned = [r.getMessage() for r in caplog.records if "max_canary_uses" in r.getMessage()]
+        gate = result.metrics["gate"]
+        assert gate["canary_uses"] == uses
+        assert gate["max_canary_uses"] == 5
+        assert gate["canary_reuse_exceeded"] is (uses > 5)
+        assert gate["canary_sha256"] == "ab12"
+        assert bool(warned) is (uses > 5)
+        assert result.status == status
+        runs[uses] = (result, adapter.aliases)
+
+    (at_limit, at_aliases), (over, over_aliases) = runs[5], runs[6]
+    assert over.status == at_limit.status
+    assert over.metrics.get("reason") == at_limit.metrics.get("reason")
+    assert over.metrics["gate"]["checks"] == at_limit.metrics["gate"]["checks"]
+    assert over.metrics["gate"]["passed"] == at_limit.metrics["gate"]["passed"]
+    assert over_aliases == at_aliases
+
+
+async def test_an_unknown_canary_use_count_records_no_verdict_on_reuse() -> None:
+    """An orchestrator that predates the count sends none: reuse is unknown, not 'within'."""
+    coll = candidate_collection("job-u")
+    result = await promote_candidate(
+        "ckpt",
+        "corpus.jsonl",
+        _CANARY,
+        "job-u",
+        checkpoint_uri="ckpt",
+        adapter=_StubAdapter(),  # type: ignore[arg-type]
+        index_fn=_make_index_fn(),
+        retrieve_fn=_make_retrieve_fn([_NEG_ID], [_GOLD_ID], coll),
+    )
+    assert result.metrics["gate"]["canary_uses"] is None
+    assert result.metrics["gate"]["canary_reuse_exceeded"] is None
+
+
+def test_canary_sha256_hashes_the_file_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "eval.jsonl"
+    path.write_bytes(b'{"id": "q1"}\n')
+    assert canary_sha256(path) == hashlib.sha256(b'{"id": "q1"}\n').hexdigest()
+
+
+async def test_store_counts_canary_uses_by_the_judged_file_sha256(tmp_path: Path) -> None:
+    store = await _make_store(tmp_path)
+    try:
+        for job_id, sha in (("j-a1", "aa"), ("j-a2", "aa"), ("j-b", "bb")):
+            await store.create_embedding_job(DEFAULT_BASE_MODEL, {}, job_id=job_id)
+            await store.update_embedding_job(job_id, metrics={"gate": {"canary_sha256": sha}})
+        # A job that never reached the gate carries no metrics and is not a use.
+        await store.create_embedding_job(DEFAULT_BASE_MODEL, {}, job_id="j-mining")
+        assert await store.count_canary_uses("aa") == 2
+        assert await store.count_canary_uses("bb") == 1
+        assert await store.count_canary_uses("cc") == 0
+    finally:
+        await store.__aexit__(None, None, None)
 
 
 async def test_promote_candidate_archived_when_tied(tmp_path: Path) -> None:

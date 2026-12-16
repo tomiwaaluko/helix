@@ -520,6 +520,16 @@ class SqliteStore:
         await self._db.execute(f"UPDATE embedding_jobs SET {', '.join(sets)} WHERE id = ?", params)
         await self._db.commit()
 
+    async def count_canary_uses(self, canary_sha256: str) -> int:
+        """Jobs whose gate judged a candidate on the canary file with this sha256."""
+        async with self._db.execute(
+            "SELECT COUNT(*) FROM embedding_jobs "
+            "WHERE json_extract(metrics, '$.gate.canary_sha256') = ?",
+            (canary_sha256,),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row[0]) if row is not None else 0
+
     async def get_embedding_job(self, job_id: str) -> EmbeddingJobRow | None:
         async with self._db.execute("SELECT * FROM embedding_jobs WHERE id = ?", (job_id,)) as cur:
             row = await cur.fetchone()

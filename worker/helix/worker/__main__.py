@@ -42,6 +42,7 @@ from helix.rag.promotion.promote import (
     GateConfig,
     PromoteConfig,
     PromoteResult,
+    canary_sha256,
     candidate_collection,
     promote_candidate,
     prune_candidates,
@@ -178,12 +179,15 @@ async def _promote_job(
     redis: Redis | None,
     span_logger: SpanLogger,
     gate: GateConfig,
+    canary_uses: int | None = None,
 ) -> PromoteResult:
     """Canary-evaluate and maybe promote. The canary models live only in this frame."""
     from helix.cli import _build_candidate_embedder, _build_reranker, _build_resolver
 
     qdrant_url = os.environ.get("QDRANT_URL", "http://localhost:6333")
-    eval_examples = await asyncio.to_thread(load_dataset, eval_path)
+    eval_examples, eval_sha256 = await asyncio.to_thread(
+        lambda: (load_dataset(eval_path), canary_sha256(eval_path))
+    )
     adapter = QdrantAdapter(url=qdrant_url, collection_alias=corpus_alias, span_logger=span_logger)
     async with adapter:
         # The "before" arm is what serving gets: the alias target's own embedder. TTL 0, so
@@ -218,6 +222,8 @@ async def _promote_job(
                 index_fn=index_fn,
                 retrieve_fn=retrieve_fn,
                 active_alias=corpus_alias,
+                canary_uses=canary_uses,
+                canary_sha256=eval_sha256,
             )
             try:
                 await prune_candidates(adapter, alias=corpus_alias)
@@ -246,11 +252,14 @@ async def _run_finetune_job(
     redis: Redis | None = None,
     span_logger: SpanLogger,
     gate: GateConfig = DEFAULT_GATE_CONFIG,
+    canary_uses: int | None = None,
 ) -> dict[str, Any]:
     """Run the mine → train → promote pipeline for a production finetune job.
 
     Returns a dict compatible with FinetuneTaskOutput (Go store) so the gRPC
-    CompleteTask hook can update finetune_jobs in Postgres.
+    CompleteTask hook can update finetune_jobs in Postgres. ``canary_uses`` is the
+    orchestrator's count of jobs on ``eval_split`` (this one included); ``None`` from an
+    orchestrator that predates it.
     """
     # job_id is task input and names the dir rmtree'd below: only a UUID may reach a path.
     job_id = str(uuid.UUID(job_id))
@@ -339,6 +348,7 @@ async def _run_finetune_job(
                 redis=redis,
                 span_logger=span_logger,
                 gate=gate,
+                canary_uses=canary_uses,
             )
         except BaseException as exc:
             # The traceback pins _promote_job's frame and with it the canary models.
@@ -498,6 +508,7 @@ async def _run(
 
     async def handle_finetune_job(**kwargs: object) -> object:
         kw = dict(kwargs)
+        canary_uses = kw.get("canary_uses")
         return await _run_finetune_job(
             job_id=str(kw.get("job_id", "")),
             train_split=str(kw.get("train_split", "")),
@@ -509,6 +520,7 @@ async def _run(
             redis=redis,
             span_logger=span_logger,
             gate=gate,
+            canary_uses=None if canary_uses is None else int(str(canary_uses)),
         )
 
     async with RemoteEngine(

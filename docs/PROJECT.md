@@ -588,7 +588,9 @@ questions (default 30), the paired `1 - alpha` bootstrap CI's low end above `min
 (default 0.0), and more improved than regressed questions with an exact two-sided
 sign-test p < `alpha`, and no more Hit->Miss questions than the optional regression budget
 allows, overall and per failure signature (`lexical_only`, `semantic_mismatch`; unset by default; `GateConfig`, `HELIX_GATE_*`);
-otherwise archive. The
+otherwise archive. The gate records how many candidates the canary has judged
+(`canary_uses`) and the canary file's sha256, and warns past `max_canary_uses` (default 5)
+without changing the decision. The
 `embedding_jobs` row records `promoted` or `archived` with the gate decision
 (`metrics.gate`, with the Hit->Miss questions and their signatures), the paired CI, p-values and flips (`metrics.paired`), the per-question
 deltas and any archive reason, regardless of outcome. The worker path stores only the means

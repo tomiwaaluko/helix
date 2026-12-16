@@ -855,11 +855,12 @@ func (h *Handler) createFinetuneJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Build task input JSON and create a run/task.
-	inputBytes, _ := json.Marshal(map[string]string{
+	inputBytes, _ := json.Marshal(map[string]any{
 		"job_id":       job.ID,
 		"train_split":  body.TrainSplit,
 		"eval_split":   body.EvalSplit,
 		"corpus_alias": body.CorpusAlias,
+		"canary_uses":  job.CanaryUses, // the worker's gate warns past its max_canary_uses
 	})
 
 	run, task, err := h.store.CreateRun(r.Context(), store.CreateRunInput{

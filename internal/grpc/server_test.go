@@ -183,7 +183,8 @@ func (f *fakeEmbeddingJobs) UpdateEmbeddingJobPhase(context.Context, string, str
 }
 
 func TestCompleteTask_FinetuneOutput_KeepsTheGateDecisionInEmbeddingJobMetrics(t *testing.T) {
-	gate := `"gate":{"passed":false,"checks":{"regression_budget":false},"hit_to_miss":[{"question_id":"q7","signature":"lexical_only"}]},"paired":{"sign_test_p":0.01},"deltas":[0.2,-0.1]`
+	gate := `"gate":{"passed":false,"checks":{"regression_budget":false},"hit_to_miss":[{"question_id":"q7","signature":"lexical_only"}],` +
+		`"canary_uses":6,"max_canary_uses":5,"canary_reuse_exceeded":true,"canary_sha256":"ab12"},"paired":{"sign_test_p":0.01},"deltas":[0.2,-0.1]`
 	tests := []struct {
 		name   string
 		output string

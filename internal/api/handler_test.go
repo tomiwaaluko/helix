@@ -1214,6 +1214,37 @@ func TestCreateFinetuneJob_HappyPath_Returns201(t *testing.T) {
 	}
 }
 
+func TestCreateFinetuneJob_SendsTheCanaryUseCountToTheWorker(t *testing.T) {
+	pub := &testutil.MockPublisher{}
+	h := api.NewHandler(&testutil.MockStore{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
+		WithFinetuneJobs(&mockFinetuneJobStorer{
+			createFn: func(_ context.Context, in store.FinetuneJobInput) (store.FinetuneJob, error) {
+				return store.FinetuneJob{ID: "job-006", Status: "pending", EvalSplit: in.EvalSplit, CanaryUses: 6}, nil
+			},
+		}).Router()
+	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/finetune-jobs",
+		strings.NewReader(`{"train_split":"train","eval_split":"eval"}`)))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("want 201, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(pub.Published) != 1 {
+		t.Fatalf("want 1 published envelope, got %d", len(pub.Published))
+	}
+	var input map[string]any
+	if err := json.Unmarshal(pub.Published[0].GetInputJson(), &input); err != nil {
+		t.Fatalf("task input is not JSON: %v", err)
+	}
+	if input["canary_uses"] != float64(6) {
+		t.Errorf("task input canary_uses = %v, want 6", input["canary_uses"])
+	}
+	if strings.Contains(w.Body.String(), "canary_uses") {
+		t.Errorf("the REST response shape must not change: %s", w.Body.String())
+	}
+}
+
 func TestListFinetuneJobs_Returns503_WhenNotConfigured(t *testing.T) {
 	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
 	r := authed(httptest.NewRequest(http.MethodGet, "/api/v1/finetune-jobs", nil))
