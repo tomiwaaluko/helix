@@ -73,9 +73,10 @@ After all pods are running:
 ## Accessing services
 
 Every Service is `ClusterIP` — private to the cluster network. Port-forwarding is
-the supported access path; enabling the bundled Ingress is non-local exposure and
-stays unsupported until the queued Host-validation work and auth (OIDC or basic
-auth, still deferred) land.
+the supported access path. The dashboard now validates `Host` against a loopback
+allowlist plus `HELIX_TRUSTED_HOSTS` (see the README's "Access and exposure"
+note), but enabling the bundled Ingress remains unsupported non-local exposure
+until auth (OIDC or basic auth, still deferred) lands.
 
 Port-forward the REST API:
 

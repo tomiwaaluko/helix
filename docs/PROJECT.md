@@ -657,7 +657,8 @@ Next.js 14 App Router. Pages: `/runs`, `/runs/[id]`, `/runs/[id]/trace`, `/evals
 `/evals/[id]`, `/retrievals`, `/llm-calls`, `/finetune-jobs`, `/embeddings`. Data
 flows through a **server-side BFF proxy** (`web/app/api/**`) that attaches the bearer
 token, so it never reaches the browser and the orchestrator needs no CORS. Types are
-generated from `web/openapi.yaml`. `web/middleware.ts` guards every mutating BFF
+generated from `web/openapi.yaml`. `web/middleware.ts` first rejects untrusted `Host`
+names on every request (see the README's "Access and exposure" note), then guards every mutating BFF
 method: a present `Origin` must match the `Host` header (host and port; a reverse proxy
 must preserve `Host`), `Sec-Fetch-Site:
 cross-site` is rejected, and a present `Content-Type` must be `application/json`

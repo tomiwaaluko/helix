@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **Host validation on the dashboard (S4.6c).** `web/middleware.ts` now gates every
+  request on the `Host` header before the CSRF guard: the hostname must be a
+  loopback name (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, any port) or a
+  comma-separated entry in `HELIX_TRUSTED_HOSTS`, else 403 JSON. This is the
+  DNS-rebinding defense queued since S4.6b: a rebound attacker origin sends
+  `Host: <attacker name>`, which the allowlist rejects on reads and writes alike.
+  `kubectl port-forward`, SSH tunnels and `localhost` keep working because ports
+  are not checked; LAN IPs and custom names need an explicit `HELIX_TRUSTED_HOSTS`
+  entry. Non-local exposure stays unsupported until auth lands (OIDC/ingress basic
+  auth still deferred). Web only; no backend, proto or schema change.
+  `next` and `eslint-config-next` move from 14.2.5 to 14.2.35 because 14.2.5
+  let a request with `x-middleware-subrequest` skip the middleware
+  (CVE-2025-29927).
+
 - **Private-network-only defaults (S4.6b).** Compose now publishes every port on
   `127.0.0.1`, `next dev`/`next start` bind `127.0.0.1`, and the orchestrator and
   collector listen on the new `BIND_ADDR` env (default `127.0.0.1`; the Helm chart sets
