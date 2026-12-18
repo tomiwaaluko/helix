@@ -5,6 +5,56 @@
 
 ---
 
+## 2026-12-17 — Devin → next session (S4.6b: private-network-only defaults)
+
+**Timestamp:** 2026-12-17 22:09 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+3f4a3a5 Bind dev listeners and published ports to loopback (S4.6b)
+```
+```
+On branch fm/helix-dashboard-private-network
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.6b private-network-only reconcile (post-PR-21). Done; branch
+`fm/helix-dashboard-private-network` ready for the pipeline.
+
+**What shipped:**
+- `infra/compose/docker-compose.yml` — every published port now binds `127.0.0.1`
+  (was `0.0.0.0`); header comment says not to republish on shared/public interfaces.
+- `web/package.json` — `next dev`/`next start` get `-H 127.0.0.1` (Next binds all
+  interfaces when no hostname is passed).
+- `internal/config` — new `BIND_ADDR` env → `Config.BindAddr`, default `127.0.0.1`;
+  `cmd/orchestrator` gRPC+HTTP and `cmd/collector` OTLP listeners bind via
+  `net.JoinHostPort`. `internal/config/config_test.go` covers default + override.
+- `infra/helm` — orchestrator + collector deployments set `BIND_ADDR=0.0.0.0` (pods
+  must listen on the pod interface or ClusterIP Services can't reach them).
+- Docs: README "Access and exposure" note, `docs/PROJECT.md` §13.1/§13.2, helm
+  README "Accessing services" — supported path is `localhost` /
+  `kubectl port-forward`; non-local exposure is unsupported until the queued
+  Host-validation work lands; OIDC and ingress basic auth stay deferred.
+
+**Evidence:** `npm run dev` verified listening on `127.0.0.1:3000` (`ss -tln`);
+compose YAML parses; prettier clean on `web/package.json`. **No Go toolchain,
+Docker, or Helm in this env** — `go build`/`go test`, `compose config`, and
+`helm template` were not run locally; CI gates cover them. Diffs reviewed by hand:
+only `config.Load()` builds `Config`, `fmt` removal from collector is safe (no
+other uses), `strconv` added/used in orchestrator.
+
+**What's next:** pipeline/PR, then merge decision (owner). Queued item
+`helix-dashboard-host-validation` stays separate and is the gate for non-local
+exposure.
+
+**Open questions / gotchas:**
+- `make orchestrator`/`make collector` now bind loopback — a dev wanting LAN
+  access to the REST/gRPC/OTLP listeners must set `BIND_ADDR=0.0.0.0` explicitly.
+- `BIND_ADDR` is a host/IP only; ports stay `GRPC_PORT`/`HTTP_PORT`/`OTLP_GRPC_PORT`.
+- Live infra was not touched; only repo defaults and docs.
+
+---
+
 ## 2026-12-16 — Devin → next session (S4.6b: BFF CSRF guard)
 
 **Timestamp:** 2026-12-16 17:44 EST
