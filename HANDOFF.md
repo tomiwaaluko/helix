@@ -5,6 +5,61 @@
 
 ---
 
+## 2026-12-17 — Devin → next session (S4.6c: dashboard Host validation)
+
+**Timestamp:** 2026-12-17 22:40 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+7624988 Validate dashboard Host against a loopback allowlist (S4.6c)
+```
+```
+On branch fm/helix-dashboard-host-validation
+nothing to commit, working tree clean
+```
+
+**Current task:** `helix-dashboard-host-validation` — the queued gate for non-local
+exposure. Done; branch `fm/helix-dashboard-host-validation` ready for the pipeline.
+
+**What shipped:**
+- `web/middleware.ts` — a Host gate now runs before the CSRF guard on every matched
+  request (matcher widened `/api/:path*` → `/:path*`, so pages are covered too).
+  The `Host` hostname must be loopback — `localhost`, `*.localhost`, `127.0.0.0/8`,
+  `[::1]`, any port — or match a comma-separated `HELIX_TRUSTED_HOSTS` entry; else
+  403 JSON. Hostnames normalize through `new URL("http://"+host)` (collapses
+  `127.1`/`0x7f000001`, drops trailing dot); the 127/8 test is a numeric
+  dotted-quad so `127.evil.com` cannot bypass it.
+- `web/__tests__/middleware.test.ts` — new "host gate" describe (22 cases: trusted
+  loopback forms incl. port-forward ports, rebound/lookalike/LAN rejects, empty and
+  unparseable Host, `HELIX_TRUSTED_HOSTS` via `vi.stubEnv`). CSRF describe stubs
+  `HELIX_TRUSTED_HOSTS` so its `helix.example.com`/`192.168.1.20` cases stay CSRF
+  tests rather than host-gate tests.
+- Docs: README "Access and exposure" (allowlist + `HELIX_TRUSTED_HOSTS` + unchanged
+  exposure boundary) and `infra/helm/README.md`; CHANGELOG entry. Non-local
+  exposure stays unsupported until auth lands (OIDC/ingress basic auth deferred).
+
+**Evidence:** `web` vitest 117/117, `next lint`, `tsc --noEmit`, `prettier --check`,
+`next build` all clean. Live `next dev`/`next start` smoke: `localhost`,
+`127.0.0.1`, `*.localhost`, `localhost:8080` pass (500 onward to the absent
+orchestrator); `evil.example`, `127.evil.com`, `192.168.1.20`, `[::ffff:127.0.0.1]`
+get 403 on GET, pages and POST; `HELIX_TRUSTED_HOSTS=helix.example.com` honored at
+runtime in **both** dev and start (edge middleware's `process.env` reads the server
+process env — no `next.config` `env:` needed).
+
+**What's next:** pipeline/PR, then merge decision (owner). With this landed the
+stated blockers on non-local exposure are down to auth — OIDC/ingress basic auth
+remain deferred and unbuilt.
+
+**Open questions / gotchas:**
+- `0.0.0.0` and `[::ffff:127.0.0.1]` Hosts are rejected by default (strict; allow
+  via `HELIX_TRUSTED_HOSTS` if ever needed).
+- Testing middleware env vars in vitest needs `vi.stubEnv` — the code reads
+  `process.env` per request deliberately, so stubs work without module reloads.
+- Local verification killed stale `next-server` processes by port (`lsof -ti:3000`);
+  `pkill -f "next start"` can match the invoking shell's own command line.
+
+---
+
 ## 2026-12-17 — Devin → next session (S4.6b: private-network-only defaults)
 
 **Timestamp:** 2026-12-17 22:09 EST
