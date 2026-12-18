@@ -851,15 +851,8 @@ Go services: `make build`, `make orchestrator`, `make collector`, `make worker`.
 > it on the orchestrator too when the bucket is in any other region, or links fail the
 > signature check.
 >
-> **Exposure (S4.6b):** every repository default is local or private-network only.
-> Compose publishes each port on `127.0.0.1`; `next dev`/`next start` bind
-> `127.0.0.1`; the orchestrator and collector listen on `BIND_ADDR` (default
-> `127.0.0.1` — the Helm chart sets `0.0.0.0` inside pods so ClusterIP Services can
-> reach them). The supported access path is `localhost` on a dev host, or
-> `kubectl port-forward` in a cluster. The dashboard has no user-facing auth —
-> the network boundary is the only protection — so non-local exposure is
-> unsupported until Host validation lands; OIDC and ingress basic auth remain
-> deferred until remote user access is needed.
+> Every default is local or private-network only. The supported access path and the
+> limits on non-local exposure are in the README's "Access and exposure" note.
 
 ### 13.2 Production (Kubernetes + Helm)
 
@@ -883,9 +876,8 @@ helm install helix infra/helm/helix -n helix --create-namespace \
 Optional, off by default: orchestrator **HorizontalPodAutoscaler**
 (`autoscaling/v2`), **PodDisruptionBudget** (`policy/v1`), and **Ingress**
 (`networking.k8s.io/v1`). `values-prod.yaml` enables HPA (2–6 replicas) + PDB; Ingress
-stays disabled until you set `ingress.host`/`ingress.className` — enabling it is
-non-local exposure and waits on the queued Host-validation work plus auth (see
-§13.1). Pods set `BIND_ADDR=0.0.0.0` so the ClusterIP Services can reach them. A
+stays disabled (enabling it is unsupported for now; see `infra/helm/README.md`,
+"Accessing services"). A
 `helm-lint` GitHub workflow runs `helm lint` + `helm template` (default and prod
 values) on any `infra/helm/**` change.
 

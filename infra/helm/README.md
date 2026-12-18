@@ -139,8 +139,7 @@ orchestrator needs both variables (and the workers need `S3_REGION`). The chart 
 values hook for extra env yet, so that means editing the deployment templates.
 
 The production values file (`values-prod.yaml`) enables the orchestrator HPA (2–6 replicas)
-and PodDisruptionBudget. Ingress stays disabled by default — enable it and set
-`ingress.host` / `ingress.className` for your cluster's ingress controller.
+and PodDisruptionBudget. It leaves Ingress disabled (see [Accessing services](#accessing-services)).
 
 For the full list see `infra/helm/helix/values.yaml`. Production overrides
 (higher replicas, resource requests/limits, storageClassName) are in

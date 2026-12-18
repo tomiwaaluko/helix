@@ -134,7 +134,7 @@ qdrant:
 
 # ---------------------------------------------------------------------------
 # Ingress (optional; routes external traffic to the orchestrator REST API).
-# Disabled by default — enable and set host/className for your cluster.
+# Disabled by default; see infra/helm/README.md "Accessing services" before enabling.
 # ---------------------------------------------------------------------------
 ingress:
   enabled: false
