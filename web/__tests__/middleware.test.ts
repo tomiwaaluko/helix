@@ -6,7 +6,11 @@ import { middleware } from "@/middleware";
 const BASE = "http://localhost:3000";
 
 function req(path: string, init?: RequestInit): NextRequest {
-  return new NextRequest(new Request(`${BASE}${path}`, init));
+  const headers = new Headers(init?.headers);
+  if (!headers.has("host")) {
+    headers.set("host", new URL(BASE).host);
+  }
+  return new NextRequest(new Request(`${BASE}${path}`, { ...init, headers }));
 }
 
 describe("middleware CSRF guard", () => {
@@ -19,6 +23,28 @@ describe("middleware CSRF guard", () => {
       }),
     );
     expect(res.status).toBe(200);
+  });
+
+  it.each([
+    ["127.0.0.1:3000", "http://127.0.0.1:3000"],
+    ["192.168.1.20:3000", "http://192.168.1.20:3000"],
+    ["helix.example.com", "https://helix.example.com"],
+    ["helix.example.com:443", "https://helix.example.com"],
+  ])("passes when the browser reached the server as %s", (host, origin) => {
+    const res = middleware(
+      req("/api/runs/abc/cancel", { method: "POST", headers: { host, origin } }),
+    );
+    expect(res.status).toBe(200);
+  });
+
+  it("rejects an Origin naming the bind address when Host differs", () => {
+    const res = middleware(
+      req("/api/runs/abc/cancel", {
+        method: "POST",
+        headers: { host: "helix.example.com", origin: BASE },
+      }),
+    );
+    expect(res.status).toBe(403);
   });
 
   it("passes a mutating request with no Origin (non-browser client)", () => {
@@ -74,11 +100,11 @@ describe("middleware CSRF guard", () => {
     expect(res.status).toBe(403);
   });
 
-  it("rejects a scheme-mismatched Origin", () => {
+  it("rejects a port-mismatched Origin", () => {
     const res = middleware(
       req("/api/finetune-jobs", {
         method: "POST",
-        headers: { origin: "https://localhost:3000", "content-type": "application/json" },
+        headers: { origin: "http://localhost:4000", "content-type": "application/json" },
         body: "{}",
       }),
     );

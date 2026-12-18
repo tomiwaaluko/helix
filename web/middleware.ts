@@ -3,9 +3,11 @@ import { type NextRequest, NextResponse } from "next/server";
 // CSRF guard for the dashboard BFF (app/api/**). Safe methods pass untouched; mutating
 // methods must be same-origin and JSON:
 //
-// - A present Origin header must equal this request's own origin. Browsers always send
-//   Origin on cross-site POST/PUT/PATCH/DELETE, so a mismatched or unparseable value
-//   (including "null") means the request came from another site — 403.
+// - A present Origin header must name the same host and port as the Host header. Browsers
+//   always send Origin on cross-site POST/PUT/PATCH/DELETE, so a mismatched or unparseable
+//   value (including "null") means the request came from another site — 403. req.nextUrl
+//   is the server's bind address and the scheme behind a TLS proxy is unknown, so neither
+//   is compared; a proxy in front of the dashboard must preserve Host.
 // - Sec-Fetch-Site: cross-site is rejected the same way; it is a forbidden header, so
 //   scripts cannot forge it. Requests with no Origin at all pass, which preserves
 //   non-browser clients (curl, scripts, tests) that send neither header.
@@ -29,7 +31,8 @@ export function middleware(req: NextRequest): NextResponse {
   if (origin !== null) {
     let sameOrigin = false;
     try {
-      sameOrigin = new URL(origin).origin === req.nextUrl.origin;
+      const { protocol, host } = new URL(origin);
+      sameOrigin = new URL(`${protocol}//${req.headers.get("host") ?? ""}`).host === host;
     } catch {
       // Unparseable or "null" origin.
     }

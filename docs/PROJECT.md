@@ -658,10 +658,17 @@ Next.js 14 App Router. Pages: `/runs`, `/runs/[id]`, `/runs/[id]/trace`, `/evals
 flows through a **server-side BFF proxy** (`web/app/api/**`) that attaches the bearer
 token, so it never reaches the browser and the orchestrator needs no CORS. Types are
 generated from `web/openapi.yaml`. `web/middleware.ts` guards every mutating BFF
-method: a present `Origin` must match the request's own origin, `Sec-Fetch-Site:
+method: a present `Origin` must match the `Host` header (host and port; a reverse proxy
+must preserve `Host`), `Sec-Fetch-Site:
 cross-site` is rejected, and a present `Content-Type` must be `application/json`
 (rejects carry a JSON `{"error": ...}` body; 403 and 415 respectively). Requests with
-no `Origin` pass, preserving non-browser clients.
+no `Origin` pass, preserving non-browser clients. Scripts that send a body must label it
+as JSON (`curl -d` alone sends urlencoded and gets 415):
+
+```sh
+curl -X POST http://localhost:3000/api/finetune-jobs \
+  -H 'Content-Type: application/json' -d '{}'
+```
 
 ---
 

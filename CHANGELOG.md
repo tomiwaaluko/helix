@@ -1,7 +1,7 @@
 ## Unreleased
 
 - **CSRF guard on the dashboard BFF (S4.6b).** New `web/middleware.ts` covers every
-  mutating `/api/*` method: a present `Origin` must equal the request's own origin and
+  mutating `/api/*` method: a present `Origin` must match the `Host` header (host and port) and
   `Sec-Fetch-Site: cross-site` is rejected (403 JSON); a present `Content-Type` must be
   `application/json` (415 JSON), which a cross-site form or simple request can never
   send. Requests with no `Origin` pass, preserving non-browser clients; safe methods are
