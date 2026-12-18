@@ -10,6 +10,9 @@
   are not checked; LAN IPs and custom names need an explicit `HELIX_TRUSTED_HOSTS`
   entry. Non-local exposure stays unsupported until auth lands (OIDC/ingress basic
   auth still deferred). Web only; no backend, proto or schema change.
+  `next` and `eslint-config-next` move from 14.2.5 to 14.2.35 because 14.2.5
+  let a request with `x-middleware-subrequest` skip the middleware
+  (CVE-2025-29927).
 
 - **Private-network-only defaults (S4.6b).** Compose now publishes every port on
   `127.0.0.1`, `next dev`/`next start` bind `127.0.0.1`, and the orchestrator and

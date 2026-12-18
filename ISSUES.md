@@ -23,6 +23,21 @@
 
 ---
 
+## Dashboard
+
+### A request header skipped the whole Next.js middleware
+
+- **Date / session:** 2026-12-17, Claude Code
+- **Symptom:** `x-middleware-subrequest: middleware` bypassed the Host gate and CSRF guard in
+  `web/middleware.ts`; unit tests that call `middleware()` directly still passed.
+- **Root cause:** CVE-2025-29927 in `next` 14.2.5 (fixed in 14.2.25).
+- **Fix:** `next` and `eslint-config-next` pinned to 14.2.35; lockfile regenerated.
+- **Guard:** none in CI.
+- **Watch for:** middleware is only checked end to end against a running server; send that header
+  with an untrusted `Host` to `next start` and expect 403.
+
+---
+
 ## Fine-tune loop
 
 ### Before deploying S2.4 (serving uses the promoted embedder): rollout checklist
