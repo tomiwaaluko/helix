@@ -6,7 +6,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -64,7 +63,7 @@ func main() {
 	lcw.Start(ctx)
 
 	// 4. Register the OTLP TraceService on a gRPC server.
-	grpcAddr := fmt.Sprintf(":%d", otlpPort)
+	grpcAddr := net.JoinHostPort(envOrDefault("BIND_ADDR", "127.0.0.1"), strconv.Itoa(otlpPort))
 	lis, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		log.Error("grpc listen failed", "addr", grpcAddr, "err", err)

@@ -850,6 +850,9 @@ Go services: `make build`, `make orchestrator`, `make collector`, `make worker`.
 > also read by the orchestrator, which signs URLs for that region without asking MinIO: set
 > it on the orchestrator too when the bucket is in any other region, or links fail the
 > signature check.
+>
+> Every default is local or private-network only. The supported access path and the
+> limits on non-local exposure are in the README's "Access and exposure" note.
 
 ### 13.2 Production (Kubernetes + Helm)
 
@@ -873,9 +876,10 @@ helm install helix infra/helm/helix -n helix --create-namespace \
 Optional, off by default: orchestrator **HorizontalPodAutoscaler**
 (`autoscaling/v2`), **PodDisruptionBudget** (`policy/v1`), and **Ingress**
 (`networking.k8s.io/v1`). `values-prod.yaml` enables HPA (2–6 replicas) + PDB; Ingress
-stays disabled until you set `ingress.host`/`ingress.className`. A `helm-lint` GitHub
-workflow runs `helm lint` + `helm template` (default and prod values) on any
-`infra/helm/**` change.
+stays disabled (enabling it is unsupported for now; see `infra/helm/README.md`,
+"Accessing services"). A
+`helm-lint` GitHub workflow runs `helm lint` + `helm template` (default and prod
+values) on any `infra/helm/**` change.
 
 Full values reference, first-time setup, and upgrade/rollback instructions:
 `infra/helm/README.md`.

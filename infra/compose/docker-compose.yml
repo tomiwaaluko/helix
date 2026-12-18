@@ -6,12 +6,17 @@
 # Port note: ClickHouse binds host 9000 (native protocol). MinIO's API default is
 # also 9000, so MinIO's API is remapped to host 9100 (console 9101) to avoid the
 # collision. S3_ENDPOINT therefore defaults to http://localhost:9100.
+#
+# Every published port is bound to 127.0.0.1: the dev stack is reachable only from
+# this host. The datastore credentials below are dev defaults, so do not republish
+# these ports on a shared or public interface (S4.6b — see README "Access and
+# exposure").
 services:
   qdrant:
     image: qdrant/qdrant:v1.12.0
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - qdrant_storage:/qdrant/storage
     healthcheck:
@@ -27,7 +32,7 @@ services:
       POSTGRES_USER: helix
       POSTGRES_PASSWORD: helix
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -40,8 +45,8 @@ services:
     image: nats:2.10-alpine
     command: ["--jetstream", "--store_dir=/data", "--http_port=8222"]
     ports:
-      - "4222:4222"
-      - "8222:8222"
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
     volumes:
       - nats_data:/data
     healthcheck:
@@ -58,8 +63,8 @@ services:
       CLICKHOUSE_USER: helix
       CLICKHOUSE_PASSWORD: helix
     ports:
-      - "8123:8123"
-      - "9000:9000"
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
     healthcheck:
@@ -71,7 +76,7 @@ services:
   redis:
     image: redis:7
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -85,8 +90,8 @@ services:
       MINIO_ROOT_USER: helix
       MINIO_ROOT_PASSWORD: helixhelix # MinIO requires >= 8 chars
     ports:
-      - "9100:9000" # API  — host 9100 to avoid ClickHouse's host 9000 (native)
-      - "9101:9001" # console
+      - "127.0.0.1:9100:9000" # API  — host 9100 to avoid ClickHouse's host 9000 (native)
+      - "127.0.0.1:9101:9001" # console
     volumes:
       - minio_data:/data
     healthcheck:
