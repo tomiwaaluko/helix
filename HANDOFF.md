@@ -5,6 +5,55 @@
 
 ---
 
+## 2026-12-16 — Devin → next session (S4.6b: BFF CSRF guard)
+
+**Timestamp:** 2026-12-16 17:44 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+65c09f8 Guard mutating BFF requests against CSRF (S4.6b)
+```
+```
+On branch fm/helix-bff-csrf
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.6b (BFF CSRF protection). Done; branch `fm/helix-bff-csrf` ready for the pipeline.
+
+**What shipped:**
+- `web/middleware.ts` — Next.js middleware matched on `/api/:path*`. Mutating methods
+  (POST/PUT/PATCH/DELETE) must carry an `Origin` matching the `Host` header when one is present, must not
+  be `Sec-Fetch-Site: cross-site`, and any present `Content-Type` must be
+  `application/json`. Rejects are JSON `{"error": ...}` — 403 for origin/fetch-site,
+  415 for media type. Safe methods pass untouched.
+- Requests with **no** `Origin` pass, which preserves non-browser clients (curl,
+  scripts); browsers always send `Origin` on cross-site mutating requests and can never
+  send `application/json` cross-site without a CORS preflight the BFF does not grant.
+- `web/__tests__/middleware.test.ts` — 13 cases: same-origin/JSON/bodyless POSTs pass,
+  foreign/suffix-spoofed/port-mismatched/`null` origins 403, `cross-site` fetch-site
+  403, urlencoded/`text/plain` 415, foreign-Origin GET unguarded.
+- `docs/PROJECT.md` §9.3 and `CHANGELOG.md` document the behavior. No auth deployment,
+  no infra change — auth remains the bearer token server-side in `lib/orchestrator.ts`.
+
+**Evidence:** web vitest 89 passed (13 new); `next lint`, `tsc --noEmit`,
+`prettier --check` and `next build` clean (build registers `ƒ Middleware`). Web only,
+so the Go/Python gates were not rerun.
+
+**What's next:** the pipeline/PR for this slice, then the merge decision (owner).
+S4.6b's auth portion (if the plan calls for it) remains open.
+
+**Open questions / gotchas:**
+- The guard compares `Origin` with `Host`, not `req.nextUrl` (the server's bind address).
+  A reverse proxy must preserve `Host`; `X-Forwarded-*` is not trusted and the scheme is
+  not compared.
+- Scripts sending a body need `-H 'Content-Type: application/json'` (see `docs/PROJECT.md`).
+- Bodyless mutating requests (e.g. `POST /api/runs/:id/cancel`) send no `Content-Type`
+  and pass by design; the JSON check only fires when a `Content-Type` header is present.
+- Clients that send a non-JSON `Content-Type` to a mutating BFF route now get 415
+  instead of reaching the orchestrator, which would have failed the same body anyway.
+
+---
+
 ## 2026-12-16 — Devin → next session (S4.6a: dashboard href allow-list)
 
 **Timestamp:** 2026-12-16 15:33 EST

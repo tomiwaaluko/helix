@@ -607,7 +607,7 @@ What is physically on disk (counts from the tracked tree):
 | Go (`cmd/`, `internal/`) | 31 source + 9 test | Orchestrator, collector, stores, ClickHouse writers/readers, gRPC, REST, MinIO presigner |
 | Python (`worker/helix/`) | 43 source | SDK, runtime, tools, rag/{miner,trainer,promotion}, eval, workflows, worker entrypoint |
 | Python tests | 35 files | Including `worker/tests/integration/` (ClickHouse, finetune, M3, remote_engine) |
-| Web (`web/`) | 58 TS/TSX + 13 test files | Next.js app, BFF routes, components |
+| Web (`web/`) | 49 TS/TSX + 14 test files | Next.js app, BFF routes, components |
 | Migrations | 4 | 3 Postgres + 1 ClickHouse |
 | Proto | 2 | `types.proto`, `orchestrator.proto` |
 
@@ -657,7 +657,18 @@ Next.js 14 App Router. Pages: `/runs`, `/runs/[id]`, `/runs/[id]/trace`, `/evals
 `/evals/[id]`, `/retrievals`, `/llm-calls`, `/finetune-jobs`, `/embeddings`. Data
 flows through a **server-side BFF proxy** (`web/app/api/**`) that attaches the bearer
 token, so it never reaches the browser and the orchestrator needs no CORS. Types are
-generated from `web/openapi.yaml`.
+generated from `web/openapi.yaml`. `web/middleware.ts` guards every mutating BFF
+method: a present `Origin` must match the `Host` header (host and port; a reverse proxy
+must preserve `Host`), `Sec-Fetch-Site:
+cross-site` is rejected, and a present `Content-Type` must be `application/json`
+(rejects carry a JSON `{"error": ...}` body; 403 and 415 respectively). Requests with
+no `Origin` pass, preserving non-browser clients. Scripts that send a body must label it
+as JSON (`curl -d` alone sends urlencoded and gets 415):
+
+```sh
+curl -X POST http://localhost:3000/api/finetune-jobs \
+  -H 'Content-Type: application/json' -d '{}'
+```
 
 ---
 
