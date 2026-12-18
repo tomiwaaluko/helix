@@ -136,10 +136,14 @@ Opens the Next.js dashboard at `http://localhost:3000`. Pages: runs, traces, eva
 > publishes ports on `127.0.0.1` only; `make web` binds the dashboard to `127.0.0.1`;
 > `make orchestrator`/`make collector` listen on `BIND_ADDR` (default `127.0.0.1`).
 > On Kubernetes every Service is `ClusterIP` and Ingress stays disabled —
-> `kubectl port-forward` is the supported access path. The dashboard has no
-> user-facing auth yet, so non-local exposure is unsupported until Host
-> validation lands; OIDC and ingress basic auth are deferred until remote user
-> access is needed.
+> `kubectl port-forward` is the supported access path. The dashboard also
+> validates the `Host` header on every request as DNS-rebinding defense: only
+> loopback names (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, any port) and
+> names listed in `HELIX_TRUSTED_HOSTS` (comma-separated hostnames, set on the
+> `web` process) are served; anything else gets 403. The dashboard still has no
+> user-facing auth, so non-local exposure is unsupported even with a trusted
+> name; OIDC and ingress basic auth are deferred until remote user access is
+> needed.
 
 ---
 

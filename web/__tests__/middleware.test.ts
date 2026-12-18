@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 import { middleware } from "@/middleware";
@@ -13,7 +13,87 @@ function req(path: string, init?: RequestInit): NextRequest {
   return new NextRequest(new Request(`${BASE}${path}`, { ...init, headers }));
 }
 
+describe("middleware host gate", () => {
+  beforeEach(() => {
+    vi.stubEnv("HELIX_TRUSTED_HOSTS", "");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    "localhost:3000",
+    "LOCALHOST:3000",
+    "localhost.:3000", // trailing-dot form
+    "app.localhost:3000", // *.localhost always resolves to loopback (RFC 6761)
+    "127.0.0.1:3000",
+    "127.0.0.2:3000", // all of 127.0.0.0/8 is loopback
+    "127.1:3000", // non-canonical spelling normalizes to 127.0.0.1
+    "[::1]:3000",
+  ])("allows the loopback Host %s", (host) => {
+    expect(middleware(req("/api/runs", { headers: { host } })).status).toBe(200);
+  });
+
+  it("allows any port on a trusted name (kubectl port-forward)", () => {
+    expect(middleware(req("/api/runs", { headers: { host: "localhost:8080" } })).status).toBe(200);
+  });
+
+  it("allows a page path with a loopback Host", () => {
+    expect(middleware(req("/runs")).status).toBe(200);
+  });
+
+  it.each([
+    "evil.example:3000", // DNS rebinding: attacker name rebound to this machine
+    "localhost.evil.example:3000", // suffix lookalike
+    "evil-localhost:3000",
+    "127.evil.com:3000", // numeric prefix, but a DNS name — not an IP literal
+    "192.168.1.20:3000", // LAN names need explicit config
+    "0.0.0.0:3000",
+    "[::ffff:127.0.0.1]:3000", // v4-mapped loopback is not trusted by default
+  ])("rejects the untrusted Host %s", async (host) => {
+    const res = middleware(req("/api/runs", { headers: { host } }));
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining("untrusted host") });
+  });
+
+  it("rejects a rebound Host on a page path too", () => {
+    expect(middleware(req("/runs", { headers: { host: "evil.example" } })).status).toBe(403);
+  });
+
+  it("rejects a rebound Host on a mutating request", () => {
+    const res = middleware(
+      req("/api/runs/abc/cancel", { method: "POST", headers: { host: "evil.example" } }),
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it.each(["", "localhost:abc"])("rejects an absent or unparseable Host %s", (host) => {
+    expect(middleware(req("/api/runs", { headers: { host } })).status).toBe(403);
+  });
+
+  it("allows names listed in HELIX_TRUSTED_HOSTS, on any port", () => {
+    vi.stubEnv("HELIX_TRUSTED_HOSTS", "helix.example.com, 192.168.1.20");
+    for (const host of ["helix.example.com", "helix.example.com:8443", "192.168.1.20:3000"]) {
+      expect(middleware(req("/api/runs", { headers: { host } })).status).toBe(200);
+    }
+  });
+
+  it("still rejects hosts not listed in HELIX_TRUSTED_HOSTS", () => {
+    vi.stubEnv("HELIX_TRUSTED_HOSTS", "helix.example.com");
+    expect(middleware(req("/api/runs", { headers: { host: "other.example.com" } })).status).toBe(
+      403,
+    );
+  });
+});
+
 describe("middleware CSRF guard", () => {
+  beforeEach(() => {
+    vi.stubEnv("HELIX_TRUSTED_HOSTS", "helix.example.com, 192.168.1.20");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it("passes a same-origin JSON POST", () => {
     const res = middleware(
       req("/api/finetune-jobs", {
