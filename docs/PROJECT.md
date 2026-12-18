@@ -607,7 +607,7 @@ What is physically on disk (counts from the tracked tree):
 | Go (`cmd/`, `internal/`) | 31 source + 9 test | Orchestrator, collector, stores, ClickHouse writers/readers, gRPC, REST, MinIO presigner |
 | Python (`worker/helix/`) | 43 source | SDK, runtime, tools, rag/{miner,trainer,promotion}, eval, workflows, worker entrypoint |
 | Python tests | 35 files | Including `worker/tests/integration/` (ClickHouse, finetune, M3, remote_engine) |
-| Web (`web/`) | 58 TS/TSX + 13 test files | Next.js app, BFF routes, components |
+| Web (`web/`) | 49 TS/TSX + 14 test files | Next.js app, BFF routes, components |
 | Migrations | 4 | 3 Postgres + 1 ClickHouse |
 | Proto | 2 | `types.proto`, `orchestrator.proto` |
 
