@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -121,7 +122,7 @@ func main() {
 	}
 
 	// Start gRPC server
-	grpcAddr := fmt.Sprintf(":%d", cfg.GRPCPort)
+	grpcAddr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.GRPCPort))
 	lis, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		log.Error("grpc listen failed", "addr", grpcAddr, "err", err)
@@ -139,7 +140,7 @@ func main() {
 	helixv1.RegisterOrchestratorServer(grpcSrv, grpcHandler)
 
 	// Start HTTP server
-	httpAddr := fmt.Sprintf(":%d", cfg.HTTPPort)
+	httpAddr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.HTTPPort))
 	httpSrv := &http.Server{
 		Addr:              httpAddr,
 		Handler:           h.Router(),

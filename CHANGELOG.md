@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Private-network-only defaults (S4.6b).** Compose now publishes every port on
+  `127.0.0.1`, `next dev`/`next start` bind `127.0.0.1`, and the orchestrator and
+  collector listen on the new `BIND_ADDR` env (default `127.0.0.1`; the Helm chart sets
+  `0.0.0.0` in pods so ClusterIP Services still reach them). Docs record the supported
+  local access path (`localhost`, `kubectl port-forward`) and the constraint that
+  non-local exposure waits on Host validation; OIDC and ingress basic auth stay
+  deferred.
+
 - **CSRF guard on the dashboard BFF (S4.6b).** New `web/middleware.ts` covers every
   mutating `/api/*` method: a present `Origin` must match the `Host` header (host and port) and
   `Sec-Fetch-Site: cross-site` is rejected (403 JSON); a present `Content-Type` must be

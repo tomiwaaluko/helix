@@ -12,6 +12,7 @@ import (
 type Config struct {
 	DatabaseURL   string
 	NATSURL       string
+	BindAddr      string
 	GRPCPort      int
 	HTTPPort      int
 	APIToken      string
@@ -22,6 +23,7 @@ type Config struct {
 // Environment variables:
 //   - DATABASE_URL  (default: postgres://helix:helix@localhost:5432/helix?sslmode=disable)
 //   - NATS_URL      (default: nats://localhost:4222)
+//   - BIND_ADDR     (default: 127.0.0.1; Helm sets 0.0.0.0 for in-cluster Service access)
 //   - GRPC_PORT     (default: 50051)
 //   - HTTP_PORT     (default: 8080)
 //   - HELIX_API_TOKEN (required)
@@ -29,6 +31,7 @@ func Load() (Config, error) {
 	cfg := Config{
 		DatabaseURL: envOrDefault("DATABASE_URL", "postgres://helix:helix@localhost:5432/helix?sslmode=disable"),
 		NATSURL:     envOrDefault("NATS_URL", "nats://localhost:4222"),
+		BindAddr:    envOrDefault("BIND_ADDR", "127.0.0.1"),
 		GRPCPort:    50051,
 		HTTPPort:    8080,
 	}

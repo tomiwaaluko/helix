@@ -132,6 +132,15 @@ make web
 
 Opens the Next.js dashboard at `http://localhost:3000`. Pages: runs, traces, evals, retrievals, LLM calls, finetune jobs, embeddings.
 
+> **Access and exposure:** every repository default is local or private. `make dev`
+> publishes ports on `127.0.0.1` only; `make web` binds the dashboard to `127.0.0.1`;
+> `make orchestrator`/`make collector` listen on `BIND_ADDR` (default `127.0.0.1`).
+> On Kubernetes every Service is `ClusterIP` and Ingress stays disabled —
+> `kubectl port-forward` is the supported access path. The dashboard has no
+> user-facing auth yet, so non-local exposure is unsupported until Host
+> validation lands; OIDC and ingress basic auth are deferred until remote user
+> access is needed.
+
 ---
 
 ## Running Go services

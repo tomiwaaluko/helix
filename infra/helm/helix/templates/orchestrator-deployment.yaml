@@ -29,6 +29,10 @@ spec:
               containerPort: {{ .Values.orchestrator.grpcPort }}
               protocol: TCP
           env:
+            # Pods must listen on the pod interface or the ClusterIP Service
+            # cannot reach them; the binary default is 127.0.0.1.
+            - name: BIND_ADDR
+              value: "0.0.0.0"
             - name: HTTP_PORT
               value: {{ .Values.orchestrator.port | quote }}
             - name: GRPC_PORT

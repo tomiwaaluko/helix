@@ -72,6 +72,11 @@ After all pods are running:
 
 ## Accessing services
 
+Every Service is `ClusterIP` — private to the cluster network. Port-forwarding is
+the supported access path; enabling the bundled Ingress is non-local exposure and
+stays unsupported until the queued Host-validation work and auth (OIDC or basic
+auth, still deferred) land.
+
 Port-forward the REST API:
 
 ```bash
