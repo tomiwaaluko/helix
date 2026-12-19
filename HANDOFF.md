@@ -5,6 +5,54 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 Code) → next session (S1.4 review fixes: late checkpoints, embedding finalizer)
+
+**Timestamp:** 2026-12-19 19:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8fac35d fix: guard late checkpoints and the embedding finalizer against cancel (S1.4 review)
+```
+```
+On branch t3/s14-cancel-state
+nothing to commit, working tree clean
+```
+
+**Current task:** independent review of S1.4 (head 6467406). Follow-up commit on the same branch;
+local only, not pushed.
+
+**What shipped:**
+- `UpsertCheckpoint` takes the run lock, then the task lock (`lockRunAndTask`, shared with
+  `CompleteTask` and `UpdateEmbeddingJobPhase`) and writes only while both are live. A late
+  checkpoint returns nil and changes nothing, so the `Checkpoint` RPC still acks with the same empty
+  response and neither the stored payload nor `updated_at` moves. No proto or worker change.
+- `UpdateEmbeddingJobOutcome` refuses a row that is `failed` with `metrics.reason = 'cancelled'`,
+  tested inside the UPDATE (re-checked after a lock wait). The old guard read the finetune job from
+  the statement snapshot and ignored a terminal finetune job whose embedding job was cancelled.
+- Dashboard: the cancel error and the last known run stay on screen when the refetch fails; a
+  one-line "couldn't refresh" note appears; a run that never loaded still shows the load failure.
+- Docs: a cancel 500 is ambiguous if the commit acknowledgement is lost (refetch or retry; cancel is
+  idempotent); a late checkpoint is acknowledged and ignored. `ISSUES.md` entry extended.
+- Tests: lock holder rolls back and closes at cleanup, async store calls are bounded (10s),
+  `snapshot` now includes the checkpoint row; dropped two redundant cases (`AcceptedOnceThenSuperseded`,
+  `CountsCanaryUses`) and the duplicate handler "repeat cancel" row. Kept the competing lock-order and
+  atomic-rollback cases.
+
+**Evidence:** store integration (real Postgres 15, throwaway schemas, none left) and
+`cmd/orchestrator` pass; the race, checkpoint and finalizer tests pass `-count=4`. The new tests
+failed before the fix (late checkpoint rewrote state and timestamp; finalizer promoted a cancelled
+embedding job). Swapping the lock order in `lockRunAndTask` still fails with `deadlock detected`.
+`go test ./cmd/... ./internal/... ./gen/...` green, `go vet` clean with and without
+`-tags integration`, `make fmt` no diff, web lint/prettier/tsc/vitest (126)/build green.
+
+**What's next:** unchanged from the previous entry (S1.5, S5.3).
+
+**Open questions / gotchas:**
+- `golangci-lint`, `mypy` and `pytest` are still not installed on this host; run `make lint` and
+  `make test` where they are.
+- Windows host: test binaries are intermittently blocked by an application-control policy; rerun
+  the package (ISSUES.md "Windows host").
+
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4: cancel correctness, store + API + dashboard)
 
 **Timestamp:** 2026-12-19 18:20 EST
