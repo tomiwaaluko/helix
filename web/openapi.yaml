@@ -51,6 +51,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected failure loading the run (not a missing run).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /runs/{run_id}/trace:
     get:
       operationId: getTrace
@@ -74,6 +80,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected failure loading the run or its spans (not a missing run).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           description: Trace service not configured (CLICKHOUSE_URL not set).
           content:
@@ -83,7 +95,10 @@ paths:
   /runs/{run_id}/cancel:
     post:
       operationId: cancelRun
-      summary: Cancel a run. Idempotent.
+      summary: >-
+        Cancel a run, its unfinished tasks, and its linked finetune and embedding jobs.
+        Repeating the request on an already cancelled run returns the same 200 and changes nothing.
+        A run that already succeeded or failed cannot be cancelled and returns 409.
       parameters:
         - in: path
           name: run_id
@@ -97,6 +112,24 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CancelResponse"
+        "404":
+          description: Run not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Run already succeeded or failed; nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected failure; nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /retrievals:
     get:
       operationId: listRetrievals
@@ -267,6 +300,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected failure loading the job (not a missing job).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           description: Finetune service not configured.
           content:
@@ -311,6 +350,12 @@ paths:
                 $ref: "#/components/schemas/EmbeddingJob"
         "404":
           description: Job not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected failure loading the job (not a missing job).
           content:
             application/json:
               schema:

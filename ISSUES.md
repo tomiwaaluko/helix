@@ -266,6 +266,23 @@
 
 ## Environment & tooling
 
+### Windows host: `go test` binaries are intermittently blocked, and golang-migrate rejects `file://C:\...`
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** `fork/exec ...\x.test.exe: An Application Control policy has blocked this file.`
+  for some packages on some runs, including packages with no change; a retry often passes.
+  Separately, `store_integration_test.go` failed with `invalid port ":\\Users\\..." after host`.
+- **Root cause:** the block comes from the host's application-control policy on the freshly built
+  test executable (cause not diagnosed; changing `GOTMPDIR` did not change the outcome). It is an
+  environment property, not a repo bug. The migration source URL was built from an absolute
+  Windows path (`file://C:\...`), which is not a valid URL.
+- **Fix:** the store test helper uses the relative source `file://../../migrations` (the same
+  form `cmd/orchestrator/main.go` uses), which works on every OS. For the policy block: retry the
+  package until it runs. `go build` and `go vet` were not blocked in this session.
+- **Guard:** none; the relative URL is covered by every store integration test.
+- **Watch for:** a test run that fails with `Application Control` is not a test failure. Rerun it
+  before reading anything into it.
+
 ### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
 
 - **Date / session:** 2026-12-15, Devin
@@ -427,6 +444,68 @@
 ---
 
 ## Pipeline / design traps
+
+### Cancel did not hold: a late result revived a cancelled run, and cancel and complete deadlocked
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** `CompleteTask` on a task whose run was `cancelled`, `failed` or `succeeded` returned
+  `accepted` and flipped the run to `succeeded`; a `dead` task was completed too. `POST .../cancel`
+  returned 200 for an unknown run and for a finished one, and flipped a succeeded run to
+  `cancelled`. Run concurrently, cancel and complete deadlocked (`40P01`).
+- **Root cause:** `CancelRun` updated the run, then its tasks, unconditionally and without checking
+  rows. `CompleteTask` checked only the task's status, and locked the task before the run, the
+  reverse of `CancelRun`'s order. Nothing touched `finetune_jobs` or `embedding_jobs`, so a
+  cancelled job stayed `pending` and its embedding row kept advancing.
+- **Fix:** `internal/store/pg.go`. One lock order everywhere: run, then tasks, then
+  `finetune_jobs`, then `embedding_jobs` (`FOR NO KEY UPDATE`). `CancelRun` is idempotent and
+  returns `ErrNotFound` / `ErrAlreadyTerminal`; it cancels only pending/ready/running tasks, and
+  follows the stored `finetune_jobs.run_id` / `embedding_jobs.finetune_job_id` links.
+  `CompleteTask` rejects a terminal task or run before writing an attempt. The handler maps the
+  sentinels to 404 and 409.
+- **Guard:** `internal/store/cancel_integration_test.go` (real Postgres): both race outcomes queued
+  behind a held run lock, a 40-iteration concurrent stress, repeat-cancel snapshot equality,
+  terminal-sibling preservation, rollback when a linked update fails. Swapping `CompleteTask` back
+  to task-then-run makes the cancel-wins and stress tests fail with `deadlock detected`.
+- **Watch for:** a new code path that locks a `tasks` row before its `runs` row, or that writes
+  `runs`/`tasks`/`embedding_jobs` status without taking the run lock first. Worker-side
+  interruption is still missing (S5.3): a cancelled task keeps running until it reports.
+
+### A phase checkpoint queued behind a cancel overwrote it (READ COMMITTED re-check skips joined rows)
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** after a cancel committed, a checkpoint that had started just before it moved the
+  embedding job from `failed` (reason `cancelled`) back to `evaluating`. It also moved an
+  `archived` job back to `mining`.
+- **Root cause:** `UpdateEmbeddingJobPhase` was one `UPDATE embedding_jobs ... FROM tasks JOIN runs
+  ...` with the guard `t.status NOT IN (...)`. When that UPDATE waits on the embedding row lock held
+  by an in-flight cancel, Postgres re-evaluates only the updated row's own columns once the lock is
+  released; the joined `tasks` row keeps its pre-cancel snapshot value, so the guard still passes.
+- **Fix:** `internal/store/embedding.go`. The phase update is a transaction that locks the run and
+  task first (the shared lock order), checks both are live, and only advances an embedding job whose
+  own status is still in flight. `UpdateEmbeddingJobOutcome` and `FinalizeFinetuneJob` also refuse a
+  cancelled job.
+- **Guard:** `TestLateCheckpoint_QueuedBehindACancelCannotOverwriteIt` and
+  `TestLateCheckpoint_DoesNotRewindATerminalEmbeddingJob` fail against the old single statement
+  (verified by restoring it).
+- **Watch for:** any "UPDATE ... FROM <other table> WHERE other.status ..." used as a state guard
+  under READ COMMITTED. The guard is not re-checked for the joined table; lock the row you guard on.
+
+### Every lookup failure was a 404; a malformed ID was a 500 once errors were told apart
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** `GET /runs/{id}`, `/runs/{id}/trace`, `/finetune-jobs/{id}` and `/embedding-jobs/{id}`
+  returned 404 for a dead database. After splitting not-found from failure, `GET /runs/not-a-uuid`
+  would have become a 500: Postgres rejects the ID with `22P02` (`invalid input syntax for type
+  uuid`) instead of returning no rows.
+- **Root cause:** the handlers treated any store error as "not found"; the store returned plain
+  strings, so nothing could tell the two apart.
+- **Fix:** `store.ErrNotFound`, wrapped by `GetRun`, `GetFinetuneJob`, `GetEmbeddingJob`, `CancelRun`
+  and `CompleteTask`. `isNoRow` treats `pgx.ErrNoRows` and SQLSTATE `22P02` as "no such row". Handlers
+  return 404 only for `ErrNotFound`.
+- **Guard:** `TestLookups_DistinguishNotFoundFromFailure` (store, real Postgres: unknown UUID,
+  non-UUID, empty string, closed pool) and the `*LookupErrors` handler table tests.
+- **Watch for:** a new by-ID lookup that returns `fmt.Errorf("... not found")` instead of wrapping
+  `ErrNotFound`: it would now be a 500.
 
 ### Trace view never offered presigned `*_uri` blobs; artifact link took any scheme
 

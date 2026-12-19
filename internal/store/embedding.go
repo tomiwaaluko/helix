@@ -3,11 +3,9 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -125,8 +123,8 @@ func (s *PostgresEmbeddingJobStore) GetEmbeddingJob(ctx context.Context, jobID s
 		&tripletsCount, &metrics, &artifactURI, &j.CreatedAt, &promotedAt,
 	)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return EmbeddingJob{}, fmt.Errorf("embedding store: job %q not found", jobID)
+		if isNoRow(err) {
+			return EmbeddingJob{}, fmt.Errorf("embedding store: job %q: %w", jobID, ErrNotFound)
 		}
 		return EmbeddingJob{}, fmt.Errorf("embedding store: get job: %w", err)
 	}
@@ -222,7 +220,9 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 		       config         = $5,
 		       artifact_uri   = COALESCE($6, artifact_uri),
 		       promoted_at    = %s
-		WHERE  finetune_job_id = $1`, promotedExpr)
+		WHERE  finetune_job_id = $1
+		  AND  NOT EXISTS (SELECT 1 FROM finetune_jobs fj
+		                   WHERE fj.id = embedding_jobs.finetune_job_id AND fj.status = 'cancelled')`, promotedExpr)
 
 	_, err := s.pool.Exec(ctx, query,
 		finetuneJobID,
@@ -239,21 +239,51 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 }
 
 func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error {
-	_, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("embedding store: begin phase tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
+
+	// Same lock order as CancelRun and CompleteTask: run, then task, then the embedding job. The
+	// phase applies only while both are live, so a checkpoint queued behind a cancel sees the
+	// cancelled state once it gets the lock instead of overwriting it.
+	var runID string
+	if err = tx.QueryRow(ctx, `SELECT run_id FROM tasks WHERE id = $1`, taskID).Scan(&runID); err != nil {
+		if isNoRow(err) {
+			return nil
+		}
+		return fmt.Errorf("embedding store: read task: %w", err)
+	}
+	var runStatus RunStatus
+	if err = tx.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1 FOR NO KEY UPDATE`, runID).Scan(&runStatus); err != nil {
+		return fmt.Errorf("embedding store: lock run: %w", err)
+	}
+	var taskStatus TaskStatus
+	if err = tx.QueryRow(ctx, `SELECT status FROM tasks WHERE id = $1 FOR NO KEY UPDATE`, taskID).Scan(&taskStatus); err != nil {
+		return fmt.Errorf("embedding store: lock task: %w", err)
+	}
+	if runStatus != RunStatusPending && runStatus != RunStatusRunning {
+		return nil
+	}
+	switch taskStatus {
+	case TaskStatusSucceeded, TaskStatusFailed, TaskStatusCancelled, TaskStatusDead:
+		return nil
+	}
+
+	if _, err = tx.Exec(ctx, `
 		UPDATE embedding_jobs ej
 		SET    status = $2
-		FROM   tasks   t
-		JOIN   runs    r  ON r.id   = t.run_id
-		JOIN   workflows w ON w.id  = r.workflow_id
-		JOIN   finetune_jobs fj ON fj.run_id = r.id
-		WHERE  t.id   = $1
-		  AND  w.name = 'finetune_job'
-		  AND  t.status NOT IN ('cancelled', 'succeeded', 'failed')
-		  AND  ej.finetune_job_id = fj.id`,
-		taskID, phase,
-	)
-	if err != nil {
+		FROM   finetune_jobs fj
+		WHERE  fj.run_id = $1
+		  AND  ej.finetune_job_id = fj.id
+		  AND  ej.status IN `+embeddingJobActive,
+		runID, phase,
+	); err != nil {
 		return fmt.Errorf("embedding store: update phase: %w", err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return fmt.Errorf("embedding store: commit phase tx: %w", err)
 	}
 	return nil
 }

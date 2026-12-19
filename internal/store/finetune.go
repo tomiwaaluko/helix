@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -102,6 +101,11 @@ func (s *PostgresFinetuneJobStore) Close() {
 }
 
 func (s *PostgresFinetuneJobStore) CreateFinetuneJob(ctx context.Context, in FinetuneJobInput) (FinetuneJob, error) {
+	return createFinetuneJob(ctx, s.pool, in)
+}
+
+// createFinetuneJob counts the eval split's canary uses and inserts the job, on a pool or in a transaction.
+func createFinetuneJob(ctx context.Context, q queryer, in FinetuneJobInput) (FinetuneJob, error) {
 	alias := in.CorpusAlias
 	if alias == "" {
 		alias = "corpus.active"
@@ -114,7 +118,7 @@ func (s *PostgresFinetuneJobStore) CreateFinetuneJob(ctx context.Context, in Fin
 	// when two jobs are created at the same instant (separate statements, no lock), when a
 	// redelivered task judges twice, and for a failed job with no linked embedding job.
 	var prior int
-	if err := s.pool.QueryRow(ctx,
+	if err := q.QueryRow(ctx,
 		`SELECT count(*) FROM finetune_jobs fj
 		 WHERE fj.eval_split = $1
 		   AND (fj.status NOT IN ('failed', 'no_failures', 'no_triplets')
@@ -127,7 +131,7 @@ func (s *PostgresFinetuneJobStore) CreateFinetuneJob(ctx context.Context, in Fin
 	}
 
 	j := FinetuneJob{CanaryUses: prior + 1}
-	err := s.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`INSERT INTO finetune_jobs (train_split, eval_split, corpus_alias)
 		 VALUES ($1, $2, $3)
 		 RETURNING id, status, train_split, eval_split, corpus_alias, created_at, updated_at`,
@@ -167,8 +171,8 @@ func (s *PostgresFinetuneJobStore) GetFinetuneJob(ctx context.Context, jobID str
 		&outcome, &errStr, &j.CreatedAt, &j.UpdatedAt,
 	)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return FinetuneJob{}, fmt.Errorf("finetune store: job %q not found", jobID)
+		if isNoRow(err) {
+			return FinetuneJob{}, fmt.Errorf("finetune store: job %q: %w", jobID, ErrNotFound)
 		}
 		return FinetuneJob{}, fmt.Errorf("finetune store: get job: %w", err)
 	}
@@ -252,7 +256,8 @@ func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(
 			JOIN   workflows w ON w.id  = r.workflow_id
 			WHERE  t.id   = $1
 			  AND  w.name = 'finetune_job'
-			  AND  fj.run_id = r.id`,
+			  AND  fj.run_id = r.id
+			  AND  fj.status <> 'cancelled'`,
 			taskID,
 		)
 		if err != nil {
@@ -294,7 +299,8 @@ func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(
 		JOIN   workflows w ON w.id  = r.workflow_id
 		WHERE  t.id   = $1
 		  AND  w.name = 'finetune_job'
-		  AND  fj.run_id = r.id`,
+		  AND  fj.run_id = r.id
+		  AND  fj.status <> 'cancelled'`,
 		taskID,
 		finalStatus,
 		out.Failures,
@@ -308,4 +314,83 @@ func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(
 		return fmt.Errorf("finetune store: finalize job: %w", err)
 	}
 	return nil
+}
+
+// FinetuneSubmitInput describes one finetune job to create, link and make dispatchable.
+type FinetuneSubmitInput struct {
+	FinetuneJobInput
+	SubmittedBy string
+	// EmbeddingBaseModel, when set, also creates the linked embedding_jobs row (status queued).
+	EmbeddingBaseModel string
+	// TaskInput builds the root task's input once the job's ID and canary-use count are known.
+	TaskInput func(FinetuneJob) ([]byte, error)
+}
+
+// FinetuneSubmission is a committed finetune job with its run and root task.
+type FinetuneSubmission struct {
+	Job  FinetuneJob
+	Run  Run
+	Task Task
+}
+
+// SubmitFinetuneJob creates a finetune job, its run and root task, and (when configured) its
+// embedding job in one transaction, with finetune_jobs.run_id and embedding_jobs.finetune_job_id
+// set. Either all of it exists afterwards or none of it does, so a caller dispatches the task only
+// after this returns, and a later cancel always finds the stored linkage.
+func (s *PostgresFinetuneJobStore) SubmitFinetuneJob(ctx context.Context, in FinetuneSubmitInput) (FinetuneSubmission, error) {
+	if in.TaskInput == nil {
+		return FinetuneSubmission{}, errors.New("finetune store: submit: TaskInput is required")
+	}
+	workflowID, err := ensureWorkflow(ctx, s.pool, "finetune_job")
+	if err != nil {
+		return FinetuneSubmission{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return FinetuneSubmission{}, fmt.Errorf("finetune store: begin submit tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
+
+	job, err := createFinetuneJob(ctx, tx, in.FinetuneJobInput)
+	if err != nil {
+		return FinetuneSubmission{}, err
+	}
+	input, err := in.TaskInput(job)
+	if err != nil {
+		return FinetuneSubmission{}, fmt.Errorf("finetune store: build task input: %w", err)
+	}
+	run, task, err := insertRun(ctx, tx, workflowID, CreateRunInput{
+		WorkflowName: "finetune_job", Input: input, SubmittedBy: in.SubmittedBy,
+	})
+	if err != nil {
+		return FinetuneSubmission{}, err
+	}
+
+	tag, err := tx.Exec(ctx,
+		`UPDATE finetune_jobs SET run_id = $1, updated_at = now() WHERE id = $2`,
+		run.ID, job.ID,
+	)
+	if err != nil {
+		return FinetuneSubmission{}, fmt.Errorf("finetune store: link run: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return FinetuneSubmission{}, fmt.Errorf("finetune store: link run: updated %d rows, want 1", tag.RowsAffected())
+	}
+	job.RunID = run.ID
+
+	if in.EmbeddingBaseModel != "" {
+		if _, err = tx.Exec(ctx,
+			`INSERT INTO embedding_jobs (base_model, finetune_job_id, config, status)
+			 VALUES ($1, $2, '{}', 'queued')`,
+			in.EmbeddingBaseModel, job.ID,
+		); err != nil {
+			return FinetuneSubmission{}, fmt.Errorf("finetune store: create embedding job: %w", err)
+		}
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return FinetuneSubmission{}, fmt.Errorf("finetune store: commit submit tx: %w", err)
+	}
+	return FinetuneSubmission{Job: job, Run: run, Task: task}, nil
 }

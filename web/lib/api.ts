@@ -31,10 +31,27 @@ export function fetchRun(id: string): Promise<RunDetail> {
   return getJSON<RunDetail>(`/api/runs/${encodeURIComponent(id)}`);
 }
 
+/** A cancel the orchestrator refused. `status` is the HTTP status (404, 409, 500, ...). */
+export class CancelError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "CancelError";
+  }
+}
+
+function cancelFailureMessage(status: number): string {
+  if (status === 404) return "Run not found.";
+  if (status === 409) return "This run already finished, so it can't be cancelled.";
+  return `Cancel failed (${status}).`;
+}
+
 export async function cancelRun(id: string): Promise<void> {
   const res = await fetch(`/api/runs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
   if (!res.ok) {
-    throw new Error(`cancel failed (${res.status})`);
+    throw new CancelError(res.status, cancelFailureMessage(res.status));
   }
 }
 

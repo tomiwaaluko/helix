@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -31,10 +32,16 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (Store, error) {
 	return &postgresStore{pool: pool}, nil
 }
 
-// EnsureWorkflow upserts a workflow by name (version=1) and returns its UUID.
-func (s *postgresStore) EnsureWorkflow(ctx context.Context, name string) (string, error) {
+// queryer is the slice of pgxpool.Pool and pgx.Tx that the shared helpers need.
+type queryer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// ensureWorkflow upserts a workflow by name (version=1) and returns its UUID.
+func ensureWorkflow(ctx context.Context, q queryer, name string) (string, error) {
 	spec := []byte(`{"nodes":[]}`)
-	_, err := s.pool.Exec(ctx,
+	_, err := q.Exec(ctx,
 		`INSERT INTO workflows (name, version, spec, registered_by)
 		 VALUES ($1, 1, $2::jsonb, 'orchestrator')
 		 ON CONFLICT (name, version) DO NOTHING`,
@@ -45,7 +52,7 @@ func (s *postgresStore) EnsureWorkflow(ctx context.Context, name string) (string
 	}
 
 	var id string
-	err = s.pool.QueryRow(ctx,
+	err = q.QueryRow(ctx,
 		`SELECT id FROM workflows WHERE name = $1 AND version = 1`,
 		name,
 	).Scan(&id)
@@ -55,13 +62,13 @@ func (s *postgresStore) EnsureWorkflow(ctx context.Context, name string) (string
 	return id, nil
 }
 
-// CreateRun creates a new run + root task and immediately marks the run as running.
-func (s *postgresStore) CreateRun(ctx context.Context, in CreateRunInput) (Run, Task, error) {
-	workflowID, err := s.EnsureWorkflow(ctx, in.WorkflowName)
-	if err != nil {
-		return Run{}, Task{}, err
-	}
+// EnsureWorkflow upserts a workflow by name (version=1) and returns its UUID.
+func (s *postgresStore) EnsureWorkflow(ctx context.Context, name string) (string, error) {
+	return ensureWorkflow(ctx, s.pool, name)
+}
 
+// insertRun inserts a run and its root task and marks the run running, inside the caller's transaction.
+func insertRun(ctx context.Context, tx pgx.Tx, workflowID string, in CreateRunInput) (Run, Task, error) {
 	traceID := in.TraceID
 	if traceID == "" {
 		var b [16]byte
@@ -69,23 +76,13 @@ func (s *postgresStore) CreateRun(ctx context.Context, in CreateRunInput) (Run, 
 		traceID = hex.EncodeToString(b[:])
 	}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Run{}, Task{}, fmt.Errorf("store: begin CreateRun tx: %w", err)
-	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
-		}
-	}()
-
 	var run Run
 	run.WorkflowID = workflowID
 	run.TraceID = traceID
 	run.Input = in.Input
 	run.SubmittedBy = in.SubmittedBy
 
-	err = tx.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`INSERT INTO runs (workflow_id, input, submitted_by, trace_id)
 		 VALUES ($1, $2::jsonb, $3, $4)
 		 RETURNING id, status, submitted_at`,
@@ -110,20 +107,37 @@ func (s *postgresStore) CreateRun(ctx context.Context, in CreateRunInput) (Run, 
 		return Run{}, Task{}, fmt.Errorf("store: insert root task: %w", err)
 	}
 
-	_, err = tx.Exec(ctx,
+	if _, err = tx.Exec(ctx,
 		`UPDATE runs SET status = 'running', started_at = now() WHERE id = $1`,
 		run.ID,
-	)
-	if err != nil {
+	); err != nil {
 		return Run{}, Task{}, fmt.Errorf("store: set run running: %w", err)
 	}
 	run.Status = RunStatusRunning
+	run.TaskIDs = []string{task.ID}
+	return run, task, nil
+}
 
+// CreateRun creates a new run + root task and immediately marks the run as running.
+func (s *postgresStore) CreateRun(ctx context.Context, in CreateRunInput) (Run, Task, error) {
+	workflowID, err := s.EnsureWorkflow(ctx, in.WorkflowName)
+	if err != nil {
+		return Run{}, Task{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Run{}, Task{}, fmt.Errorf("store: begin CreateRun tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
+
+	run, task, err := insertRun(ctx, tx, workflowID, in)
+	if err != nil {
+		return Run{}, Task{}, err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return Run{}, Task{}, fmt.Errorf("store: commit CreateRun tx: %w", err)
 	}
-
-	run.TaskIDs = []string{task.ID}
 	return run, task, nil
 }
 
@@ -142,8 +156,8 @@ func (s *postgresStore) GetRun(ctx context.Context, runID string) (Run, error) {
 		&run.SubmittedAt, &run.SubmittedBy, &run.TraceID,
 	)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Run{}, fmt.Errorf("store: run %q not found", runID)
+		if isNoRow(err) {
+			return Run{}, fmt.Errorf("store: run %q: %w", runID, ErrNotFound)
 		}
 		return Run{}, fmt.Errorf("store: get run %q: %w", runID, err)
 	}
@@ -243,32 +257,90 @@ func (s *postgresStore) ListRuns(ctx context.Context, status string) ([]Run, err
 	return runs, nil
 }
 
-// CancelRun cancels a run and all its tasks.
+// Lock order for every transaction that changes run state: the run row, then its task rows, then
+// finetune_jobs, then embedding_jobs. CancelRun, CompleteTask and UpdateEmbeddingJobPhase all
+// follow it. A transaction that locks a task before its run deadlocks against a concurrent cancel,
+// which is how CompleteTask used to behave.
+const (
+	// finetuneJobTerminal lists the finetune_jobs.status values that never change again.
+	finetuneJobTerminal = `('promoted','archived','no_failures','no_triplets','done','failed','cancelled')`
+	// embeddingJobActive lists the embedding_jobs.status values of a job still in flight.
+	embeddingJobActive = `('queued','mining','training','evaluating')`
+)
+
+// CancelRun cancels a run, its unfinished tasks, and the finetune and embedding jobs linked to it,
+// in one transaction. Repeating it on a cancelled run changes nothing and returns nil. It returns
+// ErrNotFound for an unknown run and ErrAlreadyTerminal for one that already succeeded or failed.
 func (s *postgresStore) CancelRun(ctx context.Context, runID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin CancelRun tx: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
-		}
-	}()
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
 
-	_, err = tx.Exec(ctx,
-		`UPDATE runs SET status = 'cancelled' WHERE id = $1`,
+	var status RunStatus
+	err = tx.QueryRow(ctx,
+		`SELECT status FROM runs WHERE id = $1 FOR NO KEY UPDATE`,
 		runID,
-	)
+	).Scan(&status)
 	if err != nil {
+		if isNoRow(err) {
+			return fmt.Errorf("store: cancel run %q: %w", runID, ErrNotFound)
+		}
+		return fmt.Errorf("store: lock run %q: %w", runID, err)
+	}
+	switch status {
+	case RunStatusCancelled:
+		return nil
+	case RunStatusSucceeded, RunStatusFailed:
+		return fmt.Errorf("store: cancel run %q: %w (%s)", runID, ErrAlreadyTerminal, status)
+	}
+
+	if _, err = tx.Exec(ctx,
+		`SELECT 1 FROM tasks WHERE run_id = $1 ORDER BY id FOR NO KEY UPDATE`,
+		runID,
+	); err != nil {
+		return fmt.Errorf("store: lock tasks for run %q: %w", runID, err)
+	}
+
+	// Succeeded, failed and dead tasks keep their status and attempt history.
+	if _, err = tx.Exec(ctx,
+		`UPDATE tasks SET status = 'cancelled'
+		 WHERE run_id = $1 AND status IN ('pending','ready','running')`,
+		runID,
+	); err != nil {
+		return fmt.Errorf("store: cancel tasks for run %q: %w", runID, err)
+	}
+
+	if _, err = tx.Exec(ctx,
+		`UPDATE runs SET status = 'cancelled', finished_at = COALESCE(finished_at, now()) WHERE id = $1`,
+		runID,
+	); err != nil {
 		return fmt.Errorf("store: cancel run %q: %w", runID, err)
 	}
 
-	_, err = tx.Exec(ctx,
-		`UPDATE tasks SET status = 'cancelled' WHERE run_id = $1`,
+	if _, err = tx.Exec(ctx,
+		`UPDATE finetune_jobs SET status = 'cancelled', updated_at = now()
+		 WHERE run_id = $1 AND status NOT IN `+finetuneJobTerminal,
 		runID,
-	)
-	if err != nil {
-		return fmt.Errorf("store: cancel tasks for run %q: %w", runID, err)
+	); err != nil {
+		return fmt.Errorf("store: cancel finetune job for run %q: %w", runID, err)
+	}
+
+	// The embedding_job_status enum has no 'cancelled' and this change adds no migration, so a
+	// cancelled job is 'failed' with metrics.reason = 'cancelled'. Metrics already recorded stay.
+	if _, err = tx.Exec(ctx,
+		`UPDATE embedding_jobs ej
+		 SET    status  = 'failed',
+		        metrics = CASE WHEN jsonb_typeof(ej.metrics) = 'object' THEN ej.metrics ELSE '{}'::jsonb END
+		                  || jsonb_build_object('reason', 'cancelled')
+		 FROM   finetune_jobs fj
+		 WHERE  fj.run_id = $1
+		   AND  ej.finetune_job_id = fj.id
+		   AND  ej.status IN `+embeddingJobActive,
+		runID,
+	); err != nil {
+		return fmt.Errorf("store: cancel embedding job for run %q: %w", runID, err)
 	}
 
 	if err = tx.Commit(ctx); err != nil {
@@ -330,35 +402,49 @@ func (s *postgresStore) IsWorkerDraining(ctx context.Context, workerID string) (
 	return status == "draining", nil
 }
 
-// CompleteTask records a task attempt result, advances task/run status, and returns a disposition.
+// CompleteTask records a task attempt result, advances task/run status, and returns a disposition:
+// "accepted", or "superseded" when the task or its run already reached a terminal state (a late
+// result after a cancel, a duplicate delivery). A superseded result writes nothing.
 func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", fmt.Errorf("store: begin CompleteTask tx: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
-		}
-	}()
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
 
-	// Lock task row and check for duplicate completion.
-	var currentStatus TaskStatus
-	err = tx.QueryRow(ctx,
-		`SELECT status FROM tasks WHERE id = $1 FOR UPDATE`,
-		result.TaskID,
-	).Scan(&currentStatus)
+	// tasks.run_id never changes, so reading it unlocked is safe, and it lets this transaction take
+	// the run lock before the task lock, the order CancelRun uses.
+	var runID string
+	err = tx.QueryRow(ctx, `SELECT run_id FROM tasks WHERE id = $1`, result.TaskID).Scan(&runID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", fmt.Errorf("store: task %q not found", result.TaskID)
+		if isNoRow(err) {
+			return "", fmt.Errorf("store: task %q: %w", result.TaskID, ErrNotFound)
 		}
+		return "", fmt.Errorf("store: read task %q: %w", result.TaskID, err)
+	}
+
+	var runStatus RunStatus
+	if err = tx.QueryRow(ctx,
+		`SELECT status FROM runs WHERE id = $1 FOR NO KEY UPDATE`,
+		runID,
+	).Scan(&runStatus); err != nil {
+		return "", fmt.Errorf("store: lock run %q: %w", runID, err)
+	}
+
+	var taskStatus TaskStatus
+	if err = tx.QueryRow(ctx,
+		`SELECT status FROM tasks WHERE id = $1 FOR NO KEY UPDATE`,
+		result.TaskID,
+	).Scan(&taskStatus); err != nil {
 		return "", fmt.Errorf("store: lock task %q: %w", result.TaskID, err)
 	}
 
-	if currentStatus == TaskStatusSucceeded || currentStatus == TaskStatusFailed || currentStatus == TaskStatusCancelled {
-		if err = tx.Rollback(ctx); err != nil {
-			return "", fmt.Errorf("store: rollback superseded: %w", err)
-		}
+	switch runStatus {
+	case RunStatusSucceeded, RunStatusFailed, RunStatusCancelled:
+		return "superseded", nil
+	}
+	switch taskStatus {
+	case TaskStatusSucceeded, TaskStatusFailed, TaskStatusCancelled, TaskStatusDead:
 		return "superseded", nil
 	}
 
@@ -388,16 +474,6 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 	)
 	if err != nil {
 		return "", fmt.Errorf("store: update task status: %w", err)
-	}
-
-	// Get the run_id for the task so we can update the run.
-	var runID string
-	err = tx.QueryRow(ctx,
-		`SELECT run_id FROM tasks WHERE id = $1`,
-		result.TaskID,
-	).Scan(&runID)
-	if err != nil {
-		return "", fmt.Errorf("store: get run_id for task %q: %w", result.TaskID, err)
 	}
 
 	switch result.Status {

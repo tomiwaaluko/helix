@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
 	"github.com/tomiwaaluko/helix/internal/api"
 	"github.com/tomiwaaluko/helix/internal/clickhouse"
 	"github.com/tomiwaaluko/helix/internal/store"
@@ -439,55 +441,82 @@ func TestGetRun_ListTasksError_Returns500(t *testing.T) {
 	}
 }
 
-func TestGetRun_StoreError_Returns404(t *testing.T) {
-	ms := &testutil.MockStore{
-		GetRunFn: func(_ context.Context, _ string) (store.Run, error) {
-			return store.Run{}, fmt.Errorf("not found")
-		},
+// lookupErrors drives the 404-versus-500 split every by-ID lookup shares: only an error that
+// wraps store.ErrNotFound is a 404; any other failure (a dead database, a bug) is a generic 500
+// that does not echo the error.
+var lookupErrors = []struct {
+	name       string
+	err        error
+	wantStatus int
+	wantBody   string
+}{
+	{"genuine not found", fmt.Errorf("store: run %q: %w", "x", store.ErrNotFound), http.StatusNotFound, "not found"},
+	{"database outage", fmt.Errorf("store: get run: %w", errors.New("connection refused to db.internal:5432")), http.StatusInternalServerError, "failed to"},
+	{"plain error that merely says not found", errors.New("not found"), http.StatusInternalServerError, "failed to"},
+}
+
+func checkLookupResponse(t *testing.T, w *httptest.ResponseRecorder, wantStatus int, wantBody string) {
+	t.Helper()
+	if w.Code != wantStatus {
+		t.Fatalf("want %d, got %d: %s", wantStatus, w.Code, w.Body.String())
 	}
-	h := newHandler(ms, &testutil.MockPublisher{})
-	r := authed(httptest.NewRequest(http.MethodGet, "/api/v1/runs/missing", nil))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("want 404, got %d", w.Code)
+	if !strings.Contains(w.Body.String(), wantBody) {
+		t.Errorf("body %q does not contain %q", w.Body.String(), wantBody)
+	}
+	if strings.Contains(w.Body.String(), "db.internal") {
+		t.Errorf("body leaks the underlying error: %s", w.Body.String())
+	}
+}
+
+func TestGetRun_LookupErrors(t *testing.T) {
+	for _, tc := range lookupErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := &testutil.MockStore{
+				GetRunFn: func(_ context.Context, _ string) (store.Run, error) { return store.Run{}, tc.err },
+			}
+			w := httptest.NewRecorder()
+			newHandler(ms, &testutil.MockPublisher{}).ServeHTTP(w, authed(httptest.NewRequest(http.MethodGet, "/api/v1/runs/missing", nil)))
+			checkLookupResponse(t, w, tc.wantStatus, tc.wantBody)
+		})
 	}
 }
 
 // ── POST /api/v1/runs/{run_id}/cancel ─────────────────────────────────────────
 
-func TestCancelRun_Returns200(t *testing.T) {
-	cancelled := ""
-	ms := &testutil.MockStore{
-		CancelRunFn: func(_ context.Context, runID string) error {
-			cancelled = runID
-			return nil
-		},
+func TestCancelRun_Outcomes(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantBody   string
+	}{
+		{"first cancel", nil, http.StatusOK, `{"run_id":"run-xyz","status":"cancelled"}`},
+		{"repeat cancel is the same 200", nil, http.StatusOK, `{"run_id":"run-xyz","status":"cancelled"}`},
+		{"unknown run", fmt.Errorf("store: cancel run: %w", store.ErrNotFound), http.StatusNotFound, `{"error":"run not found"}`},
+		{"succeeded or failed run", fmt.Errorf("store: cancel run: %w (succeeded)", store.ErrAlreadyTerminal), http.StatusConflict, `{"error":"run already finished"}`},
+		{"unexpected error", errors.New("pq: could not serialize access at db.internal:5432"), http.StatusInternalServerError, `{"error":"failed to cancel run"}`},
 	}
-	h := newHandler(ms, &testutil.MockPublisher{})
-	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-xyz/cancel", nil))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("want 200, got %d", w.Code)
-	}
-	if cancelled != "run-xyz" {
-		t.Errorf("want CancelRun called with run-xyz, got %q", cancelled)
-	}
-}
-
-func TestCancelRun_StoreError_Returns500(t *testing.T) {
-	ms := &testutil.MockStore{
-		CancelRunFn: func(_ context.Context, _ string) error {
-			return fmt.Errorf("db error")
-		},
-	}
-	h := newHandler(ms, &testutil.MockPublisher{})
-	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-xyz/cancel", nil))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("want 500, got %d", w.Code)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var cancelled []string
+			ms := &testutil.MockStore{
+				CancelRunFn: func(_ context.Context, runID string) error {
+					cancelled = append(cancelled, runID)
+					return tc.err
+				},
+			}
+			w := httptest.NewRecorder()
+			newHandler(ms, &testutil.MockPublisher{}).ServeHTTP(w, authed(httptest.NewRequest(http.MethodPost, "/api/v1/runs/run-xyz/cancel", nil)))
+			if w.Code != tc.wantStatus {
+				t.Fatalf("want %d, got %d: %s", tc.wantStatus, w.Code, w.Body.String())
+			}
+			if got := strings.TrimSpace(w.Body.String()); got != tc.wantBody {
+				t.Errorf("body = %s, want %s", got, tc.wantBody)
+			}
+			if len(cancelled) != 1 || cancelled[0] != "run-xyz" {
+				t.Errorf("CancelRun calls = %v, want [run-xyz]", cancelled)
+			}
+		})
 	}
 }
 
@@ -504,18 +533,16 @@ func TestGetTrace_NoClickHouse_Returns503(t *testing.T) {
 	}
 }
 
-func TestGetTrace_RunNotFound_Returns404(t *testing.T) {
-	ms := &testutil.MockStore{
-		GetRunFn: func(_ context.Context, _ string) (store.Run, error) {
-			return store.Run{}, fmt.Errorf("not found")
-		},
-	}
-	h := newTraceHandler(ms, &mockSpanQuerier{}, nil)
-	r := authed(httptest.NewRequest(http.MethodGet, "/api/v1/runs/missing/trace", nil))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("want 404, got %d", w.Code)
+func TestGetTrace_LookupErrors(t *testing.T) {
+	for _, tc := range lookupErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := &testutil.MockStore{
+				GetRunFn: func(_ context.Context, _ string) (store.Run, error) { return store.Run{}, tc.err },
+			}
+			w := httptest.NewRecorder()
+			newTraceHandler(ms, &mockSpanQuerier{}, nil).ServeHTTP(w, authed(httptest.NewRequest(http.MethodGet, "/api/v1/runs/missing/trace", nil)))
+			checkLookupResponse(t, w, tc.wantStatus, tc.wantBody)
+		})
 	}
 }
 
@@ -1096,25 +1123,30 @@ func TestListLlmCalls_PassesRunIdParam(t *testing.T) {
 // ── finetune-jobs endpoints ───────────────────────────────────────────────────
 
 type mockFinetuneJobStorer struct {
-	createFn func(ctx context.Context, in store.FinetuneJobInput) (store.FinetuneJob, error)
-	setRunFn func(ctx context.Context, jobID, runID string) error
-	getFn    func(ctx context.Context, jobID string) (store.FinetuneJob, error)
-	listFn   func(ctx context.Context) ([]store.FinetuneJob, error)
+	submitFn  func(ctx context.Context, in store.FinetuneSubmitInput) (store.FinetuneSubmission, error)
+	getFn     func(ctx context.Context, jobID string) (store.FinetuneJob, error)
+	listFn    func(ctx context.Context) ([]store.FinetuneJob, error)
+	submitted []store.FinetuneSubmitInput
 }
 
-func (m *mockFinetuneJobStorer) CreateFinetuneJob(ctx context.Context, in store.FinetuneJobInput) (store.FinetuneJob, error) {
-	if m.createFn != nil {
-		return m.createFn(ctx, in)
+// SubmitFinetuneJob records the input and, unless submitFn overrides it, behaves like a committed
+// submission: it builds the task input from the new job exactly as the store does.
+func (m *mockFinetuneJobStorer) SubmitFinetuneJob(ctx context.Context, in store.FinetuneSubmitInput) (store.FinetuneSubmission, error) {
+	m.submitted = append(m.submitted, in)
+	if m.submitFn != nil {
+		return m.submitFn(ctx, in)
 	}
-	return store.FinetuneJob{ID: "job-001", Status: "pending",
-		TrainSplit: in.TrainSplit, EvalSplit: in.EvalSplit, CorpusAlias: in.CorpusAlias}, nil
-}
-
-func (m *mockFinetuneJobStorer) SetFinetuneJobRun(ctx context.Context, jobID, runID string) error {
-	if m.setRunFn != nil {
-		return m.setRunFn(ctx, jobID, runID)
+	job := store.FinetuneJob{ID: "job-001", RunID: "run-id", Status: "pending",
+		TrainSplit: in.TrainSplit, EvalSplit: in.EvalSplit, CorpusAlias: in.CorpusAlias, CanaryUses: 1}
+	input, err := in.TaskInput(job)
+	if err != nil {
+		return store.FinetuneSubmission{}, err
 	}
-	return nil
+	return store.FinetuneSubmission{
+		Job:  job,
+		Run:  store.Run{ID: "run-id", TraceID: "trace-id", Status: store.RunStatusRunning},
+		Task: store.Task{ID: "task-id", RunID: "run-id", NodeID: "root", Input: input},
+	}, nil
 }
 
 func (m *mockFinetuneJobStorer) GetFinetuneJob(ctx context.Context, jobID string) (store.FinetuneJob, error) {
@@ -1172,13 +1204,8 @@ func TestCreateFinetuneJob_Returns400_WhenSplitIsNotAName(t *testing.T) {
 		{"trailing newline", "train\n", "eval"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			created := false
-			h := newFinetuneHandler(&mockFinetuneJobStorer{
-				createFn: func(context.Context, store.FinetuneJobInput) (store.FinetuneJob, error) {
-					created = true
-					return store.FinetuneJob{}, nil
-				},
-			})
+			fj := &mockFinetuneJobStorer{}
+			h := newFinetuneHandler(fj)
 			b, _ := json.Marshal(map[string]string{"train_split": tc.train, "eval_split": tc.eval})
 			r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/finetune-jobs", bytes.NewReader(b)))
 			r.Header.Set("Content-Type", "application/json")
@@ -1187,7 +1214,7 @@ func TestCreateFinetuneJob_Returns400_WhenSplitIsNotAName(t *testing.T) {
 			if w.Code != http.StatusBadRequest {
 				t.Fatalf("want 400, got %d: %s", w.Code, w.Body.String())
 			}
-			if created {
+			if len(fj.submitted) != 0 {
 				t.Error("an invalid split must not create a job")
 			}
 		})
@@ -1218,8 +1245,14 @@ func TestCreateFinetuneJob_SendsTheCanaryUseCountToTheWorker(t *testing.T) {
 	pub := &testutil.MockPublisher{}
 	h := api.NewHandler(&testutil.MockStore{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
 		WithFinetuneJobs(&mockFinetuneJobStorer{
-			createFn: func(_ context.Context, in store.FinetuneJobInput) (store.FinetuneJob, error) {
-				return store.FinetuneJob{ID: "job-006", Status: "pending", EvalSplit: in.EvalSplit, CanaryUses: 6}, nil
+			submitFn: func(_ context.Context, in store.FinetuneSubmitInput) (store.FinetuneSubmission, error) {
+				job := store.FinetuneJob{ID: "job-006", Status: "pending", EvalSplit: in.EvalSplit, CanaryUses: 6}
+				input, err := in.TaskInput(job)
+				return store.FinetuneSubmission{
+					Job:  job,
+					Run:  store.Run{ID: "run-6", TraceID: "trace-6"},
+					Task: store.Task{ID: "task-6", Input: input},
+				}, err
 			},
 		}).Router()
 	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/finetune-jobs",
@@ -1233,12 +1266,16 @@ func TestCreateFinetuneJob_SendsTheCanaryUseCountToTheWorker(t *testing.T) {
 	if len(pub.Published) != 1 {
 		t.Fatalf("want 1 published envelope, got %d", len(pub.Published))
 	}
+	env := pub.Published[0]
+	if env.GetTaskId() != "task-6" || env.GetRunId() != "run-6" || env.GetTraceId() != "trace-6" || env.GetWorkflowName() != "finetune_job" {
+		t.Errorf("envelope = %v, want it addressed to the submitted task, run and trace", env)
+	}
 	var input map[string]any
-	if err := json.Unmarshal(pub.Published[0].GetInputJson(), &input); err != nil {
+	if err := json.Unmarshal(env.GetInputJson(), &input); err != nil {
 		t.Fatalf("task input is not JSON: %v", err)
 	}
-	if input["canary_uses"] != float64(6) {
-		t.Errorf("task input canary_uses = %v, want 6", input["canary_uses"])
+	if input["canary_uses"] != float64(6) || input["job_id"] != "job-006" {
+		t.Errorf("task input = %v, want canary_uses 6 and job_id job-006", input)
 	}
 	var resp map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
@@ -1247,6 +1284,103 @@ func TestCreateFinetuneJob_SendsTheCanaryUseCountToTheWorker(t *testing.T) {
 	for _, key := range []string{"canary_uses", "CanaryUses"} {
 		if _, ok := resp[key]; ok {
 			t.Errorf("the REST response shape must not change, got %q: %s", key, w.Body.String())
+		}
+	}
+	if resp["run_id"] != "run-6" {
+		t.Errorf("response run_id = %v, want run-6", resp["run_id"])
+	}
+}
+
+func postFinetune(h http.Handler) *httptest.ResponseRecorder {
+	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/finetune-jobs",
+		strings.NewReader(`{"train_split":"train","eval_split":"eval"}`)))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestCreateFinetuneJob_AsksForTheEmbeddingRowOnlyWhenConfigured(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		withEmbedding bool
+		wantModel     string
+	}{
+		{"embedding jobs configured", true, "nomic-ai/nomic-embed-text-v1.5"},
+		{"embedding jobs not configured", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fj := &mockFinetuneJobStorer{}
+			h := api.NewHandler(&testutil.MockStore{}, &testutil.MockPublisher{},
+				slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).WithFinetuneJobs(fj)
+			if tc.withEmbedding {
+				h = h.WithEmbeddingJobs(&mockEmbeddingJobStorer{})
+			}
+			if w := postFinetune(h.Router()); w.Code != http.StatusCreated {
+				t.Fatalf("want 201, got %d: %s", w.Code, w.Body.String())
+			}
+			if len(fj.submitted) != 1 || fj.submitted[0].EmbeddingBaseModel != tc.wantModel || fj.submitted[0].SubmittedBy != "api" {
+				t.Errorf("submitted = %+v, want one submission by api with embedding model %q", fj.submitted, tc.wantModel)
+			}
+		})
+	}
+}
+
+func TestCreateFinetuneJob_FailedSubmissionIsNotDispatched(t *testing.T) {
+	pub := &testutil.MockPublisher{}
+	fj := &mockFinetuneJobStorer{
+		submitFn: func(context.Context, store.FinetuneSubmitInput) (store.FinetuneSubmission, error) {
+			return store.FinetuneSubmission{}, errors.New("link failed at db.internal:5432")
+		},
+	}
+	h := api.NewHandler(&testutil.MockStore{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
+		WithFinetuneJobs(fj).WithEmbeddingJobs(&mockEmbeddingJobStorer{})
+	w := postFinetune(h.Router())
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(pub.Published) != 0 {
+		t.Fatalf("published %d envelopes after a failed submission, want none", len(pub.Published))
+	}
+	if strings.Contains(w.Body.String(), "db.internal") {
+		t.Errorf("body leaks the underlying error: %s", w.Body.String())
+	}
+}
+
+func TestCreateFinetuneJob_DispatchFailureLeavesTheCommittedJobCancellable(t *testing.T) {
+	pub := &testutil.MockPublisher{
+		PublishTaskEnvelopeFn: func(context.Context, string, *helixv1.TaskEnvelope) error { return errors.New("nats down") },
+	}
+	fj := &mockFinetuneJobStorer{}
+	h := api.NewHandler(&testutil.MockStore{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).WithFinetuneJobs(fj)
+	w := postFinetune(h.Router())
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("want 500, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(fj.submitted) != 1 {
+		t.Errorf("submissions = %d, want 1: the linkage commits before dispatch, so the job can still be cancelled", len(fj.submitted))
+	}
+}
+
+func TestGetFinetuneJob_LookupErrors(t *testing.T) {
+	for _, tc := range lookupErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFinetuneHandler(&mockFinetuneJobStorer{
+				getFn: func(context.Context, string) (store.FinetuneJob, error) { return store.FinetuneJob{}, tc.err },
+			})
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, authed(httptest.NewRequest(http.MethodGet, "/api/v1/finetune-jobs/missing", nil)))
+			checkLookupResponse(t, w, tc.wantStatus, tc.wantBody)
+		})
+	}
+}
+
+func TestGetJobs_Return503_WhenNotConfigured(t *testing.T) {
+	for _, path := range []string{"/api/v1/finetune-jobs/job-001", "/api/v1/embedding-jobs/emb-001"} {
+		w := httptest.NewRecorder()
+		newHandler(&testutil.MockStore{}, &testutil.MockPublisher{}).ServeHTTP(w, authed(httptest.NewRequest(http.MethodGet, path, nil)))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("GET %s = %d, want 503", path, w.Code)
 		}
 	}
 }
@@ -1300,16 +1434,8 @@ func TestGetFinetuneJob_Returns200(t *testing.T) {
 // ── embedding-jobs test doubles ───────────────────────────────────────────────
 
 type mockEmbeddingJobStorer struct {
-	createFn func(ctx context.Context, baseModel string, finetuneJobID string) (store.EmbeddingJob, error)
-	getFn    func(ctx context.Context, jobID string) (store.EmbeddingJob, error)
-	listFn   func(ctx context.Context) ([]store.EmbeddingJob, error)
-}
-
-func (m *mockEmbeddingJobStorer) CreateEmbeddingJob(ctx context.Context, baseModel string, finetuneJobID string) (store.EmbeddingJob, error) {
-	if m.createFn != nil {
-		return m.createFn(ctx, baseModel, finetuneJobID)
-	}
-	return store.EmbeddingJob{ID: "emb-001", BaseModel: baseModel, Status: "queued"}, nil
+	getFn  func(ctx context.Context, jobID string) (store.EmbeddingJob, error)
+	listFn func(ctx context.Context) ([]store.EmbeddingJob, error)
 }
 
 func (m *mockEmbeddingJobStorer) GetEmbeddingJob(ctx context.Context, jobID string) (store.EmbeddingJob, error) {
@@ -1450,17 +1576,15 @@ func TestGetEmbeddingJob_ArtifactURIOutsideArtifacts_NotPresigned(t *testing.T) 
 	}
 }
 
-func TestGetEmbeddingJob_NotFound_Returns404(t *testing.T) {
-	ej := &mockEmbeddingJobStorer{
-		getFn: func(_ context.Context, jobID string) (store.EmbeddingJob, error) {
-			return store.EmbeddingJob{}, fmt.Errorf("embedding store: job %q not found", jobID)
-		},
-	}
-	h := newEmbeddingHandler(ej)
-	r := authed(httptest.NewRequest(http.MethodGet, "/api/v1/embedding-jobs/missing", nil))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("want 404, got %d", w.Code)
+func TestGetEmbeddingJob_LookupErrors(t *testing.T) {
+	for _, tc := range lookupErrors {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newEmbeddingHandler(&mockEmbeddingJobStorer{
+				getFn: func(context.Context, string) (store.EmbeddingJob, error) { return store.EmbeddingJob{}, tc.err },
+			})
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, authed(httptest.NewRequest(http.MethodGet, "/api/v1/embedding-jobs/missing", nil)))
+			checkLookupResponse(t, w, tc.wantStatus, tc.wantBody)
+		})
 	}
 }

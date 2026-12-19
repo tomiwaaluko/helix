@@ -47,7 +47,13 @@ export function RunDetail({ id }: { id: string }) {
 
   const cancel = useMutation({
     mutationFn: () => cancelRun(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["run", id] }),
+    // Refetch on failure too: a 409 or 404 means the run changed under us, and the page should
+    // show the state that blocked the cancel rather than keep offering a Cancel button.
+    onSettled: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ["run", id] }),
+        qc.invalidateQueries({ queryKey: ["runs"] }),
+      ]),
   });
 
   if (isLoading) return <Skeleton className="h-40 w-full" />;
@@ -85,6 +91,11 @@ export function RunDetail({ id }: { id: string }) {
           </div>
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-3 text-sm">
+          {cancel.isError && (
+            <p role="alert" className="col-span-2 text-sm text-destructive">
+              {cancel.error.message}
+            </p>
+          )}
           <Field label="Workflow" value={run.workflow_id} mono />
           <Field label="Trace" value={run.trace_id} mono />
           <Field label="Submitted by" value={run.submitted_by || "—"} />

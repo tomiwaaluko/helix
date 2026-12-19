@@ -64,7 +64,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancel a run. Idempotent. */
+        /** Cancel a run, its unfinished tasks, and its linked finetune and embedding jobs. Repeating the request on an already cancelled run returns the same 200 and changes nothing. A run that already succeeded or failed cannot be cancelled and returns 409. */
         post: operations["cancelRun"];
         delete?: never;
         options?: never;
@@ -464,6 +464,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Unexpected failure loading the run (not a missing run). */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     getTrace: {
@@ -488,6 +497,15 @@ export interface operations {
             };
             /** @description Run not found. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected failure loading the run or its spans (not a missing run). */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -524,6 +542,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CancelResponse"];
+                };
+            };
+            /** @description Run not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Run already succeeded or failed; nothing was changed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected failure; nothing was changed. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -761,6 +806,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Unexpected failure loading the job (not a missing job). */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Finetune service not configured. */
             503: {
                 headers: {
@@ -823,6 +877,15 @@ export interface operations {
             };
             /** @description Job not found. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected failure loading the job (not a missing job). */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
