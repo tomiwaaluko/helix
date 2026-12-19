@@ -5,6 +5,63 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 Code) → next session (S1.4: cancel correctness, store + API + dashboard)
+
+**Timestamp:** 2026-12-19 18:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; the code
+commit is the one shown, this entry is a follow-up commit on top):
+```
+e83ac9b fix: cancelling a run holds, with 404/409 outcomes and atomic linkage (S1.4)
+```
+```
+On branch t3/s14-cancel-state
+nothing to commit, working tree clean
+```
+
+**Current task:** Helix S1.4 from `origin/master` 7296bf7, worktree branch `t3/s14-cancel-state`.
+Local only: not pushed, no PR.
+
+**What shipped:**
+- `internal/store`: `ErrNotFound` / `ErrAlreadyTerminal`; `CancelRun` is one transaction, idempotent,
+  locks run -> tasks -> finetune job -> embedding job (`FOR NO KEY UPDATE`), cancels only
+  pending/ready/running tasks, sets `runs.finished_at` once, marks the finetune job `cancelled` and an
+  in-flight embedding job `failed` + `metrics.reason="cancelled"` through the stored links.
+  `CompleteTask` takes the run lock before the task lock and returns `superseded` (writes nothing)
+  for a terminal task (incl. `dead`) or terminal run. `UpdateEmbeddingJobPhase` is now a locked
+  transaction; `FinalizeFinetuneJob` / `UpdateEmbeddingJobOutcome` refuse a cancelled job.
+  `SubmitFinetuneJob` creates and links job + run + task + (configured) embedding row atomically.
+- `internal/api`: cancel returns 200 (first and repeat identical) / 404 / 409 / generic 500;
+  by-ID reads on run, trace, finetune and embedding detail return 404 only for `ErrNotFound`,
+  else a generic 500 (503 for unconfigured unchanged); `createFinetuneJob` dispatches only after
+  `SubmitFinetuneJob` commits.
+- `web/`: cancel error text (404/409/other) in an alert, run and runs-list refetch after every
+  cancel outcome; `openapi.yaml` documents 404/409/500; `api-types.ts` regenerated.
+- Docs: `docs/api.md` ("Cancelling a run"), `CHANGELOG.md`, `ISSUES.md` (3 pipeline traps, 1
+  environment entry).
+
+**Evidence:** store integration tests (real Postgres 15, throwaway schemas) 26 top-level tests pass, race
+tests stable over `-count=5`; deadlock reproduced by reverting `CompleteTask` lock order (tests
+fail), and the old `UpdateEmbeddingJobPhase` fails the late-checkpoint tests. `go test ./cmd/...
+./internal/... ./gen/...` green; `go vet` (with and without `-tags integration`) clean;
+`make fmt` no diff; web lint, prettier, tsc, vitest (124) and `next build` green.
+
+**What's next:** S1.5 (derive the finetune job from task -> run -> `finetune_jobs.run_id`, not
+`output_json.job_id`) can now use `SubmitFinetuneJob`'s linkage as given. S5.3 (worker-side cancel
+propagation) is still open: a cancelled task keeps running until it reports, then is superseded.
+
+**Open questions / gotchas:**
+- `golangci-lint` and `mypy` are not installed on this host, so `make lint` ran only its other
+  parts (holdout integrity, `ruff check`, `go vet`, web lint). Run `make lint` and
+  `make test-store` on the captain's machine or CI.
+- A dispatch failure after a committed submission still returns 500 and leaves a `running`
+  finetune run that nothing will execute; it is now cancellable from the dashboard, but not
+  auto-failed. Left as is (out of scope).
+- `CompleteTask` for an unknown task now wraps `ErrNotFound`; gRPC still maps it to
+  `codes.Internal` (unchanged, to avoid changing worker retry behaviour).
+- Windows host: test binaries are sometimes blocked by an application-control policy; rerun
+  (see ISSUES.md "Windows host").
+
 ## 2026-12-17 — Devin → next session (S4.6c: dashboard Host validation)
 
 **Timestamp:** 2026-12-17 22:40 EST
