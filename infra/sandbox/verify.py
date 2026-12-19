@@ -1,0 +1,1405 @@
+#!/usr/bin/env python3
+"""Helix SBX-02 local sandbox: compose wrapper, static audit, seed and live verifier.
+
+Host side (needs only Python and the docker CLI):
+  init-env    write .local/sandbox.env with fresh random secrets
+  compose     run `docker compose` with the one canonical project, files and env file
+  static      render the compose config and audit it; needs no Docker daemon
+  preflight   refuse to start unless the host and project state are safe
+  host-ports  snapshot which loopback ports are open on the host
+  host-audit  prove no container publishes a port and the host gained no listener
+  redact      filter stdin, masking secret values, DSN credentials and bearer tokens
+
+Container side (runs inside the sandbox network namespace through the verifier service):
+  seed        apply the ClickHouse schema and the synthetic smoke seed
+  live        run the verification phases against the edge, the app and the datastores
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import audit
+import wire
+
+PROJECT = "helix-sandbox"
+COMPOSE_FILES = ("infra/compose/docker-compose.yml", "infra/sandbox/compose.sandbox.yml")
+DEFAULT_ENV_FILE = "infra/sandbox/.local/sandbox.env"
+MIN_COMPOSE = (2, 24)
+WEB_PORT, ORCH_HTTP_PORT, ORCH_GRPC_PORT = 3000, 8080, 50051
+PROBE_PORTS = (5432, 8123, 9000, 4222, 8222, 6379, 9100, 9101, 6333, 6334, 8080, 50051, 3000)
+PG_HOST, PG_USER, PG_DB = "postgres", "helix", "helix"
+CH_URL, CH_USER = "http://clickhouse:8123", "helix"
+NATS_HOST, NATS_PORT, NATS_MON = "nats", 4222, "http://nats:8222"
+CA_PATH = "/etc/helix-ca/ca.pem"
+SEED_DIR = "/sandbox/seed"
+MIGRATIONS_DIR = "/migrations"
+PG_TABLES = (
+    "workflows",
+    "runs",
+    "tasks",
+    "task_attempts",
+    "checkpoints",
+    "dead_letter_queue",
+    "finetune_jobs",
+    "embedding_jobs",
+)
+CH_TABLES = ("spans", "retrievals", "llm_calls", "eval_events")
+RATE_BURST = 20
+PACE_SECONDS = 2.1
+STACK_MARKERS = re.compile(
+    r"(\bat\s+\S+\s+\(|node_modules|ECONNREFUSED|\.(ts|js|go):\d+|Error:|panic|goroutine)"
+)
+
+
+class SandboxError(Exception):
+    pass
+
+
+# ── output / evidence ──
+
+
+@dataclass
+class Recorder:
+    secrets: list[str] = field(default_factory=list)
+    out: Callable[[str], None] = print
+    records: list[dict[str, Any]] = field(default_factory=list)
+
+    def check(self, phase: str, name: str, ok: bool, detail: object = "") -> bool:
+        text = " ".join(audit.redact(str(detail), self.secrets).split())
+        self.out(f"{'PASS' if ok else 'FAIL'} {phase} {name}" + (f" {text}" if text else ""))
+        self.records.append({"phase": phase, "check": name, "ok": ok, "detail": text})
+        return ok
+
+    @property
+    def failures(self) -> int:
+        return sum(1 for r in self.records if not r["ok"])
+
+    def evidence(self, meta: dict[str, Any]) -> str:
+        stamp = datetime.now(UTC).isoformat(timespec="seconds")
+        body = {"timestamp": stamp, "project": PROJECT, **meta, "checks": self.records}
+        return "EVIDENCE " + json.dumps(body, sort_keys=True)
+
+    def finish(self, label: str) -> int:
+        passed = len(self.records) - self.failures
+        self.out(f"{label}: {passed} passed, {self.failures} failed")
+        return 1 if self.failures else 0
+
+
+# ── compose wrapper: one project, one file set, one env file ──
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def compose_args(env_file: Path | str) -> list[str]:
+    cmd = [
+        "docker",
+        "compose",
+        "-p",
+        PROJECT,
+        "--project-directory",
+        ".",
+        "--env-file",
+        str(env_file),
+    ]
+    for f in COMPOSE_FILES:
+        cmd += ["-f", f]
+    return cmd
+
+
+def scrubbed_env(environ: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for docker compose: the env file is the only source of sandbox inputs."""
+    source = os.environ if environ is None else environ
+    drop = set(audit.REQUIRED_SECRETS) | set(audit.REQUIRED_SETTINGS) | {"HELIX_HOLDOUT_UNLOCK"}
+    return {
+        k: v
+        for k, v in source.items()
+        if not k.startswith(("COMPOSE_", "SANDBOX_")) and k not in drop
+    }
+
+
+def docker_endpoint_errors(host: str) -> list[str]:
+    if host.startswith(("unix://", "npipe://")):
+        return []
+    return [f"docker endpoint {host!r} is not a local socket or pipe; refusing to run"]
+
+
+def current_docker_host() -> str:
+    explicit = os.environ.get("DOCKER_HOST", "")
+    if explicit:
+        return explicit
+    proc = subprocess.run(
+        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() or "unknown"
+
+
+def env_file_errors(env_file: Path) -> list[str]:
+    if not env_file.is_file():
+        return [f"{env_file}: not found (run `python3.12 infra/sandbox/verify.py init-env`)"]
+    return audit.validate_env(audit.parse_env(env_file.read_text())) + audit.holdout_errors(
+        os.environ
+    )
+
+
+def run_compose(
+    env_file: Path,
+    args: Sequence[str],
+    *,
+    validate: bool = True,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if validate:
+        errors = env_file_errors(env_file)
+        if not errors and args and args[0] not in ("config", "version"):
+            errors += docker_endpoint_errors(current_docker_host())
+        if errors:
+            raise SandboxError("; ".join(errors))
+    return subprocess.run(
+        compose_args(env_file) + list(args),
+        cwd=repo_root(),
+        env=scrubbed_env(),
+        capture_output=capture,
+        text=True,
+        check=False,
+    )
+
+
+# ── init-env / redact ──
+
+
+def cmd_init_env(env_file: Path, force: bool) -> int:
+    if env_file.exists() and not force:
+        raise SandboxError(f"{env_file} exists; delete it or pass --force to regenerate")
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text(audit.render_env(audit.generate_env()))
+    try:
+        env_file.chmod(0o600)
+    except OSError:
+        pass
+    print(f"wrote {env_file} (fresh random secrets, gitignored)")
+    return 0
+
+
+def secret_values(env: dict[str, str]) -> list[str]:
+    return [env[n] for n in audit.REQUIRED_SECRETS if env.get(n)]
+
+
+def cmd_redact(env_file: Path) -> int:
+    secrets = secret_values(audit.parse_env(env_file.read_text())) if env_file.is_file() else []
+    for line in sys.stdin:
+        sys.stdout.write(audit.redact(line, secrets))
+    return 0
+
+
+# ── static tier ──
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in re.findall(r"\d+", text)[:3])
+
+
+def render(env_file: Path, *extra: str) -> tuple[dict[str, Any] | None, str]:
+    proc = run_compose(
+        env_file, [*extra, "config", "--format", "json"], validate=False, capture=True
+    )
+    if proc.returncode != 0:
+        return None, proc.stderr
+    parsed: dict[str, Any] = json.loads(proc.stdout)
+    return parsed, ""
+
+
+def cmd_static(env_file: Path | None) -> int:
+    rec = Recorder()
+    phase = "static"
+    root = repo_root()
+    if shutil.which("docker") is None:
+        rec.check(phase, "docker CLI present", False, "install the docker CLI (compose v2)")
+        return rec.finish("static")
+    version = subprocess.run(
+        ["docker", "compose", "version", "--short"], capture_output=True, text=True, check=False
+    )
+    ok = version.returncode == 0 and parse_version(version.stdout) >= MIN_COMPOSE
+    if not rec.check(phase, "compose >= 2.24 (!reset/!override)", ok, version.stdout.strip()):
+        return rec.finish("static")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if env_file is None:
+            path = Path(tmp) / "sandbox.env"
+            env = audit.generate_env()
+            path.write_text(audit.render_env(env))
+        else:
+            path, env = env_file, audit.parse_env(env_file.read_text())
+        rec.secrets = secret_values(env)
+        errors = audit.validate_env(env)
+        rec.check(
+            phase,
+            "env inputs valid (no defaults, placeholders or weak secrets)",
+            not errors,
+            "; ".join(errors),
+        )
+        if errors:
+            return rec.finish("static")
+
+        default_cfg, err1 = render(path)
+        all_cfg, err2 = render(path, "--profile", "*")
+        if not rec.check(
+            phase,
+            "compose renders with the sandbox env",
+            bool(default_cfg and all_cfg),
+            err1 or err2,
+        ):
+            return rec.finish("static")
+        assert default_cfg is not None and all_cfg is not None
+        for label, errs in (
+            (
+                "service set is exactly the required stack, images pinned",
+                audit.audit_services(default_cfg),
+            ),
+            (
+                "no published ports, shared namespace, internal datastore network",
+                audit.audit_publications(all_cfg),
+            ),
+            (
+                "no dev defaults or placeholders in the rendered config",
+                audit.find_dev_defaults(default_cfg),
+            ),
+            ("required secrets reach the services", audit.audit_secret_wiring(default_cfg, env)),
+        ):
+            rec.check(phase, label, not errs, "; ".join(errs))
+        svc = default_cfg["services"]
+        rec.check(
+            phase,
+            "edge and orchestrator bind loopback",
+            (
+                svc["edge"]["environment"].get("SANDBOX_EDGE_LISTEN") == "127.0.0.1"
+                and svc["orchestrator"]["environment"].get("BIND_ADDR") == "127.0.0.1"
+            ),
+        )
+        rec.check(
+            phase,
+            "dashboard trusts only the sandbox name",
+            (svc["web"]["environment"].get("HELIX_TRUSTED_HOSTS") == env["SANDBOX_SERVER_NAME"]),
+        )
+        rec.check(
+            phase,
+            "verifier and tlsgen join only via profiles, no ports",
+            ("verifier" in all_cfg["services"] and "tlsgen" in all_cfg["services"]),
+        )
+
+        for name in (*audit.REQUIRED_SECRETS, *audit.REQUIRED_SETTINGS):
+            for label, mutate in (("missing", None), ("empty", "")):
+                if label == "empty" and name not in audit.REQUIRED_SECRETS:
+                    continue
+                broken = {k: v for k, v in env.items() if k != name}
+                if mutate is not None:
+                    broken[name] = mutate
+                bad = Path(tmp) / f"broken-{name}-{label}.env"
+                bad.write_text("".join(f"{k}={v}\n" for k, v in broken.items()))
+                proc = run_compose(bad, ["config", "--quiet"], validate=False, capture=True)
+                rec.check(
+                    phase,
+                    f"render fails closed with {name} {label}",
+                    proc.returncode != 0 and name in proc.stderr,
+                )
+
+    here = Path(__file__).parent
+    errs = audit.audit_template((here / "edge" / "default.conf.template").read_text())
+    rec.check(phase, "edge template directives", not errs, "; ".join(errs))
+    errs = audit.scan_pack(here / "seed")
+    rec.check(phase, "seed pack is synthetic and valid", not errs, "; ".join(errs))
+    scripts = {
+        "rehearse.sh": (here / "rehearse.sh").read_text(),
+        "Makefile": (root / "Makefile").read_text(),
+    }
+    errs = audit.audit_scripts(scripts)
+    rec.check(phase, "scripts use only the canonical compose wrapper", not errs, "; ".join(errs))
+    ignore = (here / ".gitignore").read_text().split()
+    rec.check(phase, "env and evidence directory are gitignored", ".local/" in ignore)
+    return rec.finish("static")
+
+
+# ── host-side live helpers ──
+
+
+def preflight_checks(env_file: Path) -> Recorder:
+    rec = Recorder()
+    phase = "preflight"
+    errors = env_file_errors(env_file)
+    rec.check(phase, "env file valid, no holdout unlock", not errors, "; ".join(errors))
+    if errors:
+        return rec
+    env = audit.parse_env(env_file.read_text())
+    rec.secrets = secret_values(env)
+    errs = docker_endpoint_errors(current_docker_host())
+    rec.check(phase, "docker endpoint is local", not errs, "; ".join(errs))
+    info = subprocess.run(
+        ["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True, check=False
+    )
+    rec.check(
+        phase,
+        "docker daemon running Linux containers",
+        info.stdout.strip() == "linux",
+        info.stdout.strip() or info.stderr.strip(),
+    )
+    ps = run_compose(env_file, ["ps", "-a", "-q"], capture=True)
+    rec.check(
+        phase,
+        "no existing sandbox containers",
+        ps.returncode == 0 and not ps.stdout.strip(),
+        "run `make sandbox-down` first",
+    )
+    vols = subprocess.run(
+        ["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    rec.check(
+        phase,
+        "no existing sandbox volumes",
+        vols.returncode == 0 and not vols.stdout.strip(),
+        "run `make sandbox-down` first",
+    )
+    return rec
+
+
+def open_host_ports(ports: Sequence[int]) -> list[str]:
+    found: list[str] = []
+    for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        for port in ports:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                try:
+                    if s.connect_ex((addr, port)) == 0:
+                        found.append(f"{addr}:{port}")
+                except OSError:
+                    continue
+    return found
+
+
+def host_probe_ports(env: dict[str, str]) -> list[int]:
+    extra = [int(env["SANDBOX_HTTPS_PORT"]), int(env["SANDBOX_HTTP_PORT"])]
+    return sorted(set(PROBE_PORTS) | set(extra))
+
+
+def parse_compose_ps(text: str) -> list[dict[str, Any]]:
+    text = text.strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, list) else [data]
+    except json.JSONDecodeError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def cmd_host_ports(env_file: Path, out: Path) -> int:
+    env = audit.parse_env(env_file.read_text())
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(open_host_ports(host_probe_ports(env))))
+    print(f"recorded host loopback ports to {out}")
+    return 0
+
+
+def cmd_host_audit(env_file: Path, baseline: Path) -> int:
+    rec = Recorder()
+    phase = "host-audit"
+    env = audit.parse_env(env_file.read_text())
+    rec.secrets = secret_values(env)
+    ps = run_compose(env_file, ["ps", "-a", "--format", "json"], capture=True)
+    rows = parse_compose_ps(ps.stdout) if ps.returncode == 0 else []
+    names = {r.get("Service") for r in rows}
+    rec.check(
+        phase,
+        "all stack services present",
+        audit.EXPECTED_SERVICES <= names,
+        sorted(audit.EXPECTED_SERVICES - names),
+    )
+    rec.check(
+        phase,
+        "all stack services running",
+        all(
+            r.get("State") == "running" for r in rows if r.get("Service") in audit.EXPECTED_SERVICES
+        ),
+    )
+    published = [
+        r["Service"] for r in rows if any(p.get("PublishedPort") for p in r.get("Publishers") or [])
+    ]
+    rec.check(phase, "compose ps shows no publishers", not published, published)
+    ids = [r["ID"] for r in rows]
+    inspect = (
+        subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True, check=False)
+        if ids
+        else None
+    )
+    containers = json.loads(inspect.stdout) if inspect and inspect.returncode == 0 else []
+    bound = [
+        c["Name"]
+        for c in containers
+        if c["HostConfig"].get("PortBindings")
+        or any(v for v in (c["NetworkSettings"].get("Ports") or {}).values())
+    ]
+    rec.check(
+        phase, "docker inspect shows no host port bindings", bool(containers) and not bound, bound
+    )
+    bad_mode = [
+        c["Name"]
+        for c in containers
+        if c["Config"]["Labels"].get("com.docker.compose.service") in audit.SHARED_NS_SERVICES
+        and not str(c["HostConfig"]["NetworkMode"]).startswith("container:")
+    ]
+    rec.check(phase, "app and edge containers share the ns namespace", not bad_mode, bad_mode)
+    privileged = [
+        c["Name"]
+        for c in containers
+        if c["HostConfig"].get("Privileged") or c["HostConfig"]["NetworkMode"] == "host"
+    ]
+    rec.check(phase, "no privileged or host-network container", not privileged, privileged)
+    net = subprocess.run(
+        [
+            "docker",
+            "network",
+            "inspect",
+            f"{PROJECT}_datastores",
+            "--format",
+            "{{.Internal}} {{.Driver}}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    rec.check(
+        phase,
+        "datastores network is an internal bridge",
+        net.stdout.split() == ["true", "bridge"],
+        net.stdout.strip() or net.stderr.strip(),
+    )
+    before = set(json.loads(baseline.read_text()))
+    after = set(open_host_ports(host_probe_ports(env)))
+    rec.check(
+        phase,
+        "host loopback listeners unchanged by the stack",
+        before == after,
+        f"new={sorted(after - before)}",
+    )
+    return rec.finish("host-audit")
+
+
+# ── in-namespace configuration ──
+
+
+@dataclass(frozen=True)
+class LiveConfig:
+    name: str
+    https_port: int
+    http_port: int
+    listen: str
+    pg_password: str
+    ch_password: str
+    nats_token: str
+    api_token: str
+
+    @classmethod
+    def from_env(cls, environ: dict[str, str] | os._Environ[str]) -> LiveConfig:
+        env = dict(environ)
+        errors = audit.validate_env(env) + audit.holdout_errors(env)
+        if errors:
+            raise SandboxError("; ".join(errors))
+        return cls(
+            env["SANDBOX_SERVER_NAME"],
+            int(env["SANDBOX_HTTPS_PORT"]),
+            int(env["SANDBOX_HTTP_PORT"]),
+            env["SANDBOX_EDGE_LISTEN"],
+            env["HELIX_PG_PASSWORD"],
+            env["HELIX_CH_PASSWORD"],
+            env["HELIX_NATS_TOKEN"],
+            env["HELIX_API_TOKEN"],
+        )
+
+    @property
+    def secrets(self) -> list[str]:
+        return [self.pg_password, self.ch_password, self.nats_token, self.api_token]
+
+    @property
+    def authority(self) -> str:
+        return f"{self.name}:{self.https_port}"
+
+    @property
+    def origin(self) -> str:
+        return f"https://{self.authority}"
+
+    def pg(self, password: str | None = None) -> wire.PgConn:
+        return wire.pg_connect(
+            PG_HOST, 5432, PG_USER, self.pg_password if password is None else password, PG_DB
+        )
+
+    def ch(
+        self,
+        sql: str,
+        *,
+        user: str = CH_USER,
+        password: str | None = None,
+        fmt: str | None = "JSON",
+    ) -> dict[str, Any]:
+        pw = self.ch_password if password is None else password
+        return wire.ch_query(CH_URL, user, pw, sql, fmt=fmt)
+
+
+def retry[T](fn: Callable[[], T], timeout: float = 90.0, interval: float = 2.0) -> T:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return fn()
+        except Exception:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(interval)
+
+
+# ── seed ──
+
+
+def latest_migration(migrations: Path) -> int:
+    return max(int(p.name.split("_", 1)[0]) for p in migrations.glob("*.up.sql"))
+
+
+def cmd_seed(seed_dir: Path, migrations: Path) -> int:
+    cfg = LiveConfig.from_env(os.environ)
+    rec = Recorder(secrets=cfg.secrets)
+    phase = "seed"
+    errs = audit.scan_pack(seed_dir)
+    if not rec.check(phase, "seed pack is synthetic and valid", not errs, "; ".join(errs)):
+        return rec.finish("seed")
+
+    retry(lambda: cfg.ch("SELECT 1"))
+    want = latest_migration(migrations)
+
+    def migrated() -> None:
+        conn = cfg.pg()
+        try:
+            row = conn.query("SELECT max(version), bool_and(NOT dirty) FROM schema_migrations")[0]
+        finally:
+            conn.close()
+        if row[0] is None or int(row[0]) < want or row[1] != "t":
+            raise RuntimeError("postgres migrations not applied yet")
+
+    retry(migrated)
+    rec.check(phase, "postgres migrations applied by the orchestrator", True, f"version>={want}")
+
+    count = 0
+    for schema in sorted((migrations / "clickhouse").glob("*.sql")):
+        for stmt in wire.split_statements(schema.read_text()):
+            cfg.ch(stmt, fmt=None)
+            count += 1
+    rec.check(phase, "clickhouse schema applied (idempotent)", True, f"{count} statements")
+
+    for stmt in wire.split_statements((seed_dir / "clickhouse.sql").read_text()):
+        cfg.ch(stmt, fmt=None)
+    conn = cfg.pg()
+    try:
+        conn.query((seed_dir / "postgres.sql").read_text())
+    finally:
+        conn.close()
+    rec.check(phase, "synthetic smoke seed applied", True)
+    return rec.finish("seed")
+
+
+# ── HTTP clients ──
+
+
+@dataclass
+class Resp:
+    status: int
+    headers: list[tuple[str, str]]
+    body: bytes
+    tls_version: str = ""
+
+    def header(self, name: str) -> str | None:
+        for k, v in self.headers:
+            if k.lower() == name.lower():
+                return v
+        return None
+
+    def json(self) -> Any:
+        return json.loads(self.body)
+
+    @property
+    def text(self) -> str:
+        return self.body.decode(errors="replace")
+
+
+class Client:
+    def __init__(self, cfg: LiveConfig, ca_path: str) -> None:
+        self.cfg, self.ca_path = cfg, ca_path
+
+    def ssl_context(self, verify: bool = True) -> ssl.SSLContext:
+        if verify:
+            ctx = ssl.create_default_context(cafile=self.ca_path)
+        else:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+
+    def handshake(self, sni: str | None, verify: bool = True) -> str:
+        sock = socket.create_connection((self.cfg.listen, self.cfg.https_port), timeout=10)
+        try:
+            with self.ssl_context(verify).wrap_socket(sock, server_hostname=sni) as tls:
+                return tls.version() or ""
+        finally:
+            sock.close()
+
+    @staticmethod
+    def _send(
+        conn: http.client.HTTPConnection,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> tuple[int, list[tuple[str, str]], bytes]:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        status, hdrs = resp.status, list(resp.getheaders())
+        conn.close()
+        return status, hdrs, data
+
+    def edge(
+        self,
+        method: str,
+        path: str,
+        *,
+        host: str | None = None,
+        sni: str | None = None,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> Resp:
+        sock = socket.create_connection((self.cfg.listen, self.cfg.https_port), timeout=10)
+        tls = self.ssl_context().wrap_socket(sock, server_hostname=sni or self.cfg.name)
+        conn = http.client.HTTPConnection(self.cfg.listen, self.cfg.https_port, timeout=15)
+        conn.sock = tls
+        version = tls.version() or ""
+        hdrs = {
+            "Host": self.cfg.authority if host is None else host,
+            "Connection": "close",
+            **(headers or {}),
+        }
+        status, out_headers, data = self._send(conn, method, path, hdrs, body)
+        return Resp(status, out_headers, data, version)
+
+    def plain(
+        self,
+        method: str,
+        path: str,
+        *,
+        host: str,
+        port: int,
+        address: str = "127.0.0.1",
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> Resp:
+        conn = http.client.HTTPConnection(address, port, timeout=15)
+        hdrs = {"Host": host, "Connection": "close", **(headers or {})}
+        status, out_headers, data = self._send(conn, method, path, hdrs, body)
+        return Resp(status, out_headers, data)
+
+
+@dataclass
+class Pacer:
+    free: int = 15
+    interval: float = PACE_SECONDS
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+    count: int = 0
+    last: float = 0.0
+
+    def wait(self) -> None:
+        self.count += 1
+        if self.count > self.free:
+            delay = self.interval - (self.clock() - self.last)
+            if delay > 0:
+                self.sleep(delay)
+        self.last = self.clock()
+
+
+@dataclass
+class Ctx:
+    cfg: LiveConfig
+    rec: Recorder
+    client: Client
+    manifest: dict[str, Any]
+    pacer: Pacer = field(default_factory=Pacer)
+    blobs: dict[str, bytes | str] = field(default_factory=dict)
+    js_names: set[str] = field(default_factory=set)
+
+    @property
+    def expect(self) -> dict[str, Any]:
+        out: dict[str, Any] = self.manifest["expect"]
+        return out
+
+    def collect(self, label: str, resp: Resp) -> None:
+        key = label
+        while key in self.blobs:
+            key += "'"
+        self.blobs[key + " headers"] = "\n".join(f"{k}: {v}" for k, v in resp.headers)
+        self.blobs[key] = resp.body
+
+    def edge(
+        self,
+        method: str,
+        path: str,
+        *,
+        limited: bool | None = None,
+        collect: bool = True,
+        **kw: Any,
+    ) -> Resp:
+        if limited is None:
+            limited = method in ("GET", "HEAD") and not path.startswith("/_next/static/")
+        if limited:
+            self.pacer.wait()
+        resp = self.client.edge(method, path, **kw)
+        if collect:
+            self.collect(f"{method} {path} [{resp.status}]", resp)
+        return resp
+
+    def upstream(self, method: str, path: str, *, host: str, **kw: Any) -> Resp:
+        resp = self.client.plain(method, path, host=host, port=WEB_PORT, **kw)
+        self.collect(f"upstream {method} {path} [{resp.status}]", resp)
+        return resp
+
+
+def parse_ts(value: str) -> datetime:
+    return datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00")))
+
+
+def failed_detail(mismatches: list[str]) -> str:
+    return "; ".join(mismatches[:3])
+
+
+# ── phases ──
+
+
+def phase_datastores(ctx: Ctx) -> None:
+    cfg, rec, p = ctx.cfg, ctx.rec, "datastores"
+    conn = cfg.pg()
+    try:
+        who = conn.query("SELECT current_user")[0][0]
+    finally:
+        conn.close()
+    rec.check(p, "postgres accepts the generated password (SCRAM)", who == PG_USER, f"user={who}")
+    for label, pw in (("wrong", "x" * 48), ("empty", "")):
+        try:
+            cfg.pg(pw).close()
+            rec.check(p, f"postgres rejects a {label} password", False)
+        except wire.PgError as e:
+            rec.check(
+                p, f"postgres rejects a {label} password", e.code == "28P01", f"sqlstate={e.code}"
+            )
+    rows = cfg.ch("SELECT 1 AS one")["data"]
+    rec.check(p, "clickhouse accepts the generated password", rows == [{"one": 1}])
+    for label, user, pw in (
+        ("wrong password", CH_USER, "x" * 48),
+        ("passwordless default user", "default", ""),
+    ):
+        try:
+            cfg.ch("SELECT 1", user=user, password=pw)
+            rec.check(p, f"clickhouse rejects {label}", False)
+        except wire.ChError as e:
+            rec.check(p, f"clickhouse rejects {label}", True, f"http={e.status}")
+    rec.check(p, "nats requires authentication", wire.nats_auth_required(NATS_HOST, NATS_PORT))
+    ok, detail = wire.nats_probe(NATS_HOST, NATS_PORT, cfg.nats_token)
+    rec.check(p, "nats accepts the generated token", ok, detail)
+    for label, token in (("no token", None), ("wrong token", "x" * 48)):
+        ok, detail = wire.nats_probe(NATS_HOST, NATS_PORT, token)
+        rec.check(p, f"nats rejects {label}", not ok, detail)
+
+
+def read_listeners() -> list[tuple[str, int]]:
+    found = audit.parse_proc_net_tcp(Path("/proc/net/tcp").read_text(), v6=False)
+    path6 = Path("/proc/net/tcp6")
+    if path6.exists():
+        found += audit.parse_proc_net_tcp(path6.read_text(), v6=True)
+    return found
+
+
+def non_loopback_addresses() -> list[str]:
+    addrs = audit.local_ipv4s(Path("/proc/net/fib_trie").read_text())
+    v6 = Path("/proc/net/if_inet6")
+    if v6.exists():
+        for line in v6.read_text().splitlines():
+            raw = line.split()[0]
+            ip = socket.inet_ntop(socket.AF_INET6, bytes.fromhex(raw))
+            if ip != "::1" and not ip.startswith("fe80"):
+                addrs.append(ip)
+    return [a for a in addrs if not a.startswith("127.")]
+
+
+def tcp_connects(address: str, port: int) -> bool:
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        return s.connect_ex((address, port)) == 0
+
+
+def phase_listeners(ctx: Ctx) -> None:
+    cfg, rec, p = ctx.cfg, ctx.rec, "isolation"
+    expected = (cfg.https_port, cfg.http_port, WEB_PORT, ORCH_HTTP_PORT, ORCH_GRPC_PORT)
+    errs = audit.audit_listeners(read_listeners(), expected)
+    rec.check(
+        p,
+        "namespace listeners are exactly the five expected, all loopback (v4 and v6)",
+        not errs,
+        "; ".join(errs),
+    )
+    addrs = non_loopback_addresses()
+    rec.check(p, "namespace has a non-loopback address to probe", bool(addrs), ",".join(addrs))
+    ports = sorted(set(PROBE_PORTS) | {cfg.https_port, cfg.http_port})
+    reachable = [f"{a}:{port}" for a in addrs for port in ports if tcp_connects(a, port)]
+    rec.check(
+        p,
+        f"no port answers on non-loopback addresses ({len(ports)} ports x {len(addrs)})",
+        not reachable,
+        reachable,
+    )
+
+
+def phase_tls(ctx: Ctx) -> None:
+    cfg, rec, c, p = ctx.cfg, ctx.rec, ctx.client, "tls"
+    try:
+        version = c.handshake(cfg.name)
+        rec.check(
+            p,
+            "chain verifies against the rehearsal CA for the sandbox name",
+            version in ("TLSv1.2", "TLSv1.3"),
+            version,
+        )
+    except (ssl.SSLError, OSError) as e:
+        rec.check(
+            p,
+            "chain verifies against the rehearsal CA for the sandbox name",
+            False,
+            type(e).__name__,
+        )
+    for label, sni in (("unknown SNI evil.example", "evil.example"), ("no SNI", None)):
+        try:
+            version = c.handshake(sni, verify=False)
+            rec.check(p, f"handshake refused for {label}", False, f"completed with {version}")
+        except (ssl.SSLError, OSError) as e:
+            rec.check(p, f"handshake refused for {label} (not an HTTP 421)", True, type(e).__name__)
+    target = f"{cfg.origin}/x?y=1&z=%20"
+    for method in ("GET", "HEAD"):
+        r = c.plain(
+            method, "/x?y=1&z=%20", host="evil.example", port=cfg.http_port, address=cfg.listen
+        )
+        rec.check(
+            p,
+            f"http {method} redirects 308 to the fixed origin, path and query preserved",
+            r.status == 308 and r.header("location") == target,
+            f"status={r.status}",
+        )
+    r = c.plain(
+        "POST",
+        "/x",
+        host=cfg.authority,
+        port=cfg.http_port,
+        address=cfg.listen,
+        body=b"{}",
+        headers={"Content-Type": "application/json"},
+    )
+    rec.check(p, "http POST is refused, not redirected", r.status == 403, f"status={r.status}")
+
+
+def phase_host(ctx: Ctx) -> None:
+    cfg, rec, p = ctx.cfg, ctx.rec, "host"
+    name, port = cfg.name, cfg.https_port
+    good = [
+        name,
+        f"{name}:{port}",
+        name.upper(),
+        f"{name.upper()}:{port}",
+        f"{name}.",
+        f"{name}.:{port}",
+    ]
+    for host in good:
+        r = ctx.edge("GET", "/api/runs", host=host)
+        rec.check(p, f"Host {host!r} is accepted", r.status == 200, f"status={r.status}")
+    bad = [
+        "evil.example",
+        f"evil.example:{port}",
+        f"{name}:9999",
+        f"{name}.evil.example",
+        f"127.0.0.1:{port}",
+        "localhost",
+    ]
+    for host in bad:
+        r = ctx.edge("GET", "/api/runs", host=host, limited=False)
+        rec.check(
+            p,
+            f"Host {host!r} gets 421 after a valid handshake",
+            r.status == 421,
+            f"status={r.status}",
+        )
+    for host in ("", f"{name}@evil.example"):
+        r = ctx.edge("GET", "/api/runs", host=host, limited=False)
+        rec.check(
+            p,
+            f"malformed Host {host!r} is refused (nginx 400 or our 421)",
+            r.status in (400, 421),
+            f"status={r.status}",
+        )
+    r = ctx.edge(
+        "GET",
+        "/api/runs",
+        headers={
+            "X-Forwarded-Host": "evil.example",
+            "Authorization": "Bearer attacker",
+            "X-Middleware-Subrequest": "middleware",
+            "X-Forwarded-For": "6.6.6.6",
+        },
+    )
+    rec.check(
+        p,
+        "client forwarding and auth headers are overwritten or stripped",
+        r.status == 200,
+        f"status={r.status}",
+    )
+    r = ctx.upstream("GET", "/api/runs", host="other.helix.test")
+    rec.check(
+        p,
+        "app middleware still rejects an untrusted Host",
+        r.status == 403 and "untrusted host" in r.text,
+        f"status={r.status}",
+    )
+    r = ctx.upstream(
+        "GET",
+        "/api/runs",
+        host="other.helix.test",
+        headers={"X-Middleware-Subrequest": "middleware"},
+    )
+    rec.check(
+        p,
+        "x-middleware-subrequest does not bypass the Host gate",
+        r.status == 403,
+        f"status={r.status}",
+    )
+    r = ctx.upstream("GET", "/api/runs", host=name)
+    rec.check(
+        p,
+        "app trusts the sandbox name (HELIX_TRUSTED_HOSTS wired)",
+        r.status == 200,
+        f"status={r.status}",
+    )
+
+
+def find_by(rows: Any, key: str, value: str) -> dict[str, Any] | None:
+    if not isinstance(rows, list):
+        return None
+    return next((r for r in rows if isinstance(r, dict) and r.get(key) == value), None)
+
+
+def phase_reads(ctx: Ctx) -> None:
+    rec, exp, m, p = ctx.rec, ctx.expect, ctx.manifest, "reads"
+    run, ev = m["trace_run_id"], m["eval_ids"][0]
+    fj, ej = m["finetune_job_ids"][0], m["embedding_job_ids"][0]
+    for path in [
+        "/runs",
+        f"/runs/{run}",
+        f"/runs/{run}/trace",
+        "/evals",
+        f"/evals/{ev}",
+        "/retrievals",
+        "/llm-calls",
+        "/finetune-jobs",
+        "/embeddings",
+    ]:
+        r = ctx.edge("GET", path)
+        rec.check(
+            p,
+            f"page {path}",
+            r.status == 200 and "text/html" in (r.header("content-type") or ""),
+            f"status={r.status}",
+        )
+    r = ctx.edge("HEAD", "/api/runs")
+    rec.check(p, "HEAD /api/runs is not a 5xx", r.status < 500, f"status={r.status}")
+
+    def get(path: str) -> Any:
+        r = ctx.edge("GET", path)
+        ok = r.status == 200 and "json" in (r.header("content-type") or "")
+        rec.check(p, f"GET {path} returns 200 JSON", ok, f"status={r.status}")
+        return r.json() if ok else None
+
+    def matches(label: str, expected: Any, actual: Any) -> None:
+        mism = ["missing or empty"] if actual is None else audit.subset_mismatches(expected, actual)
+        rec.check(p, f"{label} exact fields", not mism, failed_detail(mism))
+
+    runs = get("/api/runs")
+    for rid, want in exp["runs"].items():
+        matches(f"run {rid[:8]} in list", want, find_by(runs, "id", rid))
+    detail = get(f"/api/runs/{run}")
+    matches("run detail with task tree", exp["run_detail"], detail)
+    if detail is not None:
+        out = json.loads(base64.b64decode(detail.get("output", "")) or b"null")
+        rec.check(p, "run output decodes to the seeded answer", out == exp["run_output"])
+    matches(
+        "run to cancel in detail",
+        exp["mutation_run_detail"],
+        get(f"/api/runs/{m['mutation_run_id']}"),
+    )
+    matches("trace spans", exp["trace"], get(f"/api/runs/{run}/trace"))
+    matches("eval summary", exp["eval_summary"], find_by(get("/api/evals"), "eval_id", ev))
+    matches("eval events", exp["eval_events"], get(f"/api/evals/{ev}"))
+    matches("retrievals", exp["retrievals"], get(f"/api/retrievals?run_id={run}"))
+    calls = get(f"/api/llm-calls?run_id={run}")
+    matches("llm calls", exp["llm_calls"], calls)
+    if calls:
+        age = (datetime.now(UTC) - parse_ts(calls[0]["start_time"])).total_seconds()
+        rec.check(
+            p, "llm call timestamp is fresh (< 15 min old)", 0 <= age < 900, f"age_s={int(age)}"
+        )
+    matches(
+        "finetune job in list", exp["finetune_job"], find_by(get("/api/finetune-jobs"), "id", fj)
+    )
+    matches("finetune job", exp["finetune_job"], get(f"/api/finetune-jobs/{fj}"))
+    matches(
+        "embedding job in list", exp["embedding_job"], find_by(get("/api/embedding-jobs"), "id", ej)
+    )
+    matches("embedding job", exp["embedding_job"], get(f"/api/embedding-jobs/{ej}"))
+    phase_clickhouse_typed(ctx)
+
+
+def phase_clickhouse_typed(ctx: Ctx) -> None:
+    cfg, rec, exp, p = ctx.cfg, ctx.rec, ctx.expect, "reads"
+    run = ctx.manifest["trace_run_id"]
+    cols = ", ".join(exp["clickhouse_llm_call_types"])
+    res = cfg.ch(
+        f"SELECT {cols}, dateDiff('second', start_time, now64(9, 'UTC')) AS age_seconds "
+        f"FROM llm_calls WHERE run_id = '{run}'"
+    )
+    types = {c["name"]: c["type"] for c in res["meta"]}
+    wrong = {
+        k: types.get(k) for k, v in exp["clickhouse_llm_call_types"].items() if types.get(k) != v
+    }
+    rec.check(p, "clickhouse llm_calls column types match the migration", not wrong, wrong)
+    row = dict(res["data"][0]) if res["data"] else {}
+    for key, typ in types.items():
+        if typ.startswith("Decimal") and key in row:
+            row[key] = float(row[key])
+    mism = audit.subset_mismatches(exp["clickhouse_llm_call_row"], row)
+    rec.check(p, "clickhouse typed row exact fields", not mism, failed_detail(mism))
+    age = int(row.get("age_seconds", -1))
+    rec.check(p, "clickhouse row timestamp is fresh (< 15 min old)", 0 <= age < 900, f"age_s={age}")
+    counts = {t: int(cfg.ch(f"SELECT count() AS c FROM {t}")["data"][0]["c"]) for t in CH_TABLES}
+    rec.check(p, "clickhouse seeded row counts", counts == exp["clickhouse_counts"], counts)
+
+
+def state_snapshot(cfg: LiveConfig) -> dict[str, Any]:
+    snap: dict[str, Any] = {}
+    conn = cfg.pg()
+    try:
+        for t in PG_TABLES:
+            row = conn.query(
+                "SELECT count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) "
+                f"FROM {t} x"
+            )[0]
+            snap[f"pg.{t}"] = [int(row[0] or 0), row[1]]
+        snap["pg.run_status"] = [
+            r[0] for r in conn.query("SELECT id::text || ':' || status::text FROM runs ORDER BY id")
+        ]
+    finally:
+        conn.close()
+    for t in CH_TABLES:
+        snap[f"ch.{t}"] = int(cfg.ch(f"SELECT count() AS c FROM {t}")["data"][0]["c"])
+    with urllib.request.urlopen(f"{NATS_MON}/jsz", timeout=5) as resp:  # noqa: S310
+        snap["nats.messages"] = json.loads(resp.read()).get("messages")
+    return snap
+
+
+def phase_mutations(ctx: Ctx) -> None:
+    cfg, rec, exp, p = ctx.cfg, ctx.rec, ctx.expect, "mutations"
+    a, b = ctx.manifest["trace_run_id"], ctx.manifest["mutation_run_id"]
+    before = state_snapshot(cfg)
+    pg_counts = {t: before[f"pg.{t}"][0] for t in exp["postgres_counts"]}
+    rec.check(
+        p, "baseline postgres counts match the seed", pg_counts == exp["postgres_counts"], pg_counts
+    )
+    json_h = {"Content-Type": "application/json"}
+    matrix: list[tuple[str, str, bytes | None, dict[str, str]]] = [
+        ("POST", "/api/finetune-jobs", b'{"train_split":"x","eval_split":"y"}', json_h),
+        ("POST", f"/api/runs/{b}/cancel", None, {}),
+        ("POST", "/api/runs", b'{"workflow_name":"x","input":{}}', json_h),
+        ("POST", "/runs", b"{}", json_h),
+        ("PUT", f"/api/runs/{a}", b"{}", json_h),
+        ("PATCH", f"/api/runs/{a}", b"{}", json_h),
+        ("DELETE", f"/api/runs/{a}", None, {}),
+        (
+            "OPTIONS",
+            "/api/runs",
+            None,
+            {"Origin": cfg.origin, "Access-Control-Request-Method": "POST"},
+        ),
+    ]
+    for method, path, body, headers in matrix:
+        r = ctx.edge(method, path, body=body, headers=headers)
+        ok = r.status == 403 and "read-only sandbox" in r.text
+        rec.check(
+            p,
+            f"{method} {path.replace(a, '<run>').replace(b, '<run>')} is refused at the edge",
+            ok,
+            f"status={r.status}",
+        )
+    after = state_snapshot(cfg)
+    diff = sorted(k for k in before if before[k] != after[k])
+    rec.check(p, "postgres, clickhouse and nats state unchanged after the matrix", not diff, diff)
+    r = ctx.upstream(
+        "POST",
+        "/api/finetune-jobs",
+        host=cfg.name,
+        headers={"Origin": "https://evil.example", "Content-Type": "application/json"},
+        body=b"not-json",
+    )
+    rec.check(
+        p,
+        "upstream CSRF guard rejects a cross-origin POST (control)",
+        r.status == 403 and "cross-origin" in r.text,
+        f"status={r.status}",
+    )
+    final = state_snapshot(cfg)
+    diff = sorted(k for k in before if before[k] != final[k])
+    rec.check(p, "state still unchanged after the upstream control", not diff, diff)
+
+
+def phase_disclosure(ctx: Ctx) -> None:
+    cfg, rec, p = ctx.cfg, ctx.rec, "disclosure"
+    html = next(
+        (
+            v
+            for k, v in ctx.blobs.items()
+            if k.startswith("GET /runs [200]") and not k.endswith("headers")
+        ),
+        b"",
+    )
+    text = html.decode(errors="replace") if isinstance(html, bytes) else html
+    assets = sorted(set(re.findall(r"/_next/static/[^\"'\\ )]+\.js", text)))[:40]
+    for path in assets:
+        r = ctx.client.edge("GET", path)
+        ctx.blobs[f"js {path}"] = r.body
+        ctx.blobs[f"js {path} headers"] = "\n".join(f"{k}: {v}" for k, v in r.headers)
+        ctx.js_names.update({f"js {path}", f"js {path} headers"})
+    rec.check(
+        p,
+        "dashboard HTML references static chunks that were scanned",
+        bool(assets),
+        f"{len(assets)} chunks",
+    )
+    for path in ("/.env", "/infra/sandbox/.local/sandbox.env"):
+        r = ctx.edge("GET", path)
+        rec.check(p, f"{path} is not served", r.status != 200, f"status={r.status}")
+    header_blobs = {k: v for k, v in ctx.blobs.items() if k.endswith(" headers")}
+    bad_hdr = sorted(
+        k
+        for k, v in header_blobs.items()
+        if re.search(r"(?im)^(authorization|x-powered-by):", str(v))
+    )
+    rec.check(p, "no Authorization or X-Powered-By response header", not bad_hdr, bad_hdr[:3])
+    bad_server = sorted(
+        k for k, v in header_blobs.items() if re.search(r"(?im)^server:.*\d", str(v))
+    )
+    rec.check(p, "Server header carries no version", not bad_server, bad_server[:3])
+    findings = audit.scan_secrets(ctx.blobs, cfg.secrets, bearer_exempt=ctx.js_names)
+    rec.check(
+        p,
+        f"no secret value, dev default or bearer token in {len(ctx.blobs)} collected responses",
+        not findings,
+        findings[:5],
+    )
+
+
+def phase_ratelimit(ctx: Ctx) -> None:
+    rec, p = ctx.rec, "ratelimit"
+    time.sleep(45)  # let the bucket refill completely (21 tokens at 1 per 2 s)
+    statuses = [
+        ctx.edge("GET", "/api/runs", limited=False, collect=False).status for _ in range(40)
+    ]
+    leading = next((i for i, s in enumerate(statuses) if s != 200), len(statuses))
+    rec.check(
+        p,
+        "per-IP limit: burst then 429",
+        audit.expect_ratelimit(statuses, RATE_BURST),
+        f"leading_200={leading} 429s={statuses.count(429)}",
+    )
+    asset = next(
+        (k[3:] for k in ctx.js_names if k.startswith("js ") and not k.endswith("headers")), None
+    )
+    if asset:
+        codes = [ctx.edge("GET", asset, limited=False, collect=False).status for _ in range(30)]
+        rec.check(
+            p,
+            "static assets are exempt while the bucket is empty",
+            set(codes) == {200},
+            sorted(set(codes)),
+        )
+    else:
+        rec.check(
+            p, "static assets are exempt while the bucket is empty", False, "no asset discovered"
+        )
+    time.sleep(6)
+    r = ctx.edge("GET", "/api/runs", limited=False, collect=False)
+    rec.check(p, "limit recovers after the bucket refills", r.status == 200, f"status={r.status}")
+
+
+def phase_error_path(ctx: Ctx) -> None:
+    cfg, rec, p = ctx.cfg, ctx.rec, "error-path"
+    time.sleep(8)
+    r = ctx.edge("GET", "/api/runs")
+    rec.check(
+        p,
+        "edge returns a fixed sanitized 503 when the orchestrator is down",
+        r.status == 503 and r.text == '{"error":"upstream unavailable"}',
+        f"status={r.status}",
+    )
+    up = ctx.upstream("GET", "/api/runs", host=cfg.name)
+    rec.check(p, "app itself fails with a 5xx", up.status >= 500, f"status={up.status}")
+    for label, resp in (("edge", r), ("app", up)):
+        leaks = audit.scan_secrets(
+            {label: resp.body, f"{label} headers": str(resp.headers)}, cfg.secrets
+        )
+        trace = STACK_MARKERS.search(resp.text)
+        rec.check(
+            p,
+            f"{label} error body has no secret, DSN or stack trace",
+            not leaks and not trace,
+            leaks or (trace.group(0) if trace else ""),
+        )
+
+
+MAIN_PHASES: tuple[tuple[str, Callable[[Ctx], None]], ...] = (
+    ("datastores", phase_datastores),
+    ("isolation", phase_listeners),
+    ("tls", phase_tls),
+    ("host", phase_host),
+    ("reads", phase_reads),
+    ("mutations", phase_mutations),
+    ("disclosure", phase_disclosure),
+    ("ratelimit", phase_ratelimit),
+)
+
+
+def cmd_live(phases: str, manifest_path: Path) -> int:
+    cfg = LiveConfig.from_env(os.environ)
+    rec = Recorder(secrets=cfg.secrets)
+    manifest = json.loads(manifest_path.read_text())
+    ctx = Ctx(cfg, rec, Client(cfg, CA_PATH), manifest)
+    selected = MAIN_PHASES if phases == "main" else (("error-path", phase_error_path),)
+    for name, fn in selected:
+        try:
+            fn(ctx)
+        except Exception as e:  # a crashed phase is a failed phase, never a silent skip
+            rec.check(
+                name, "phase completed without an exception", False, f"{type(e).__name__}: {e}"
+            )
+    code = rec.finish(f"live {phases}")
+    print(rec.evidence({"phases": phases, "pack": manifest["pack"], "edge": cfg.authority}))
+    return code
+
+
+# ── CLI ──
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    env_default = str(Path(DEFAULT_ENV_FILE))
+
+    s = sub.add_parser("init-env")
+    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--force", action="store_true")
+    s = sub.add_parser("compose")
+    s.add_argument("--env-file", default=env_default)
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s = sub.add_parser("static")
+    s.add_argument("--env-file", default=None)
+    s = sub.add_parser("preflight")
+    s.add_argument("--env-file", default=env_default)
+    s = sub.add_parser("host-ports")
+    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--out", required=True)
+    s = sub.add_parser("host-audit")
+    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--baseline", required=True)
+    s = sub.add_parser("redact")
+    s.add_argument("--env-file", default=env_default)
+    s = sub.add_parser("seed")
+    s.add_argument("--seed-dir", default=SEED_DIR)
+    s.add_argument("--migrations", default=MIGRATIONS_DIR)
+    s = sub.add_parser("live")
+    s.add_argument("--phases", choices=("main", "error-path"), default="main")
+    s.add_argument("--manifest", default=f"{SEED_DIR}/manifest.json")
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ns = build_parser().parse_args(argv)
+    root = (
+        repo_root()
+        if ns.cmd
+        in ("init-env", "compose", "static", "preflight", "host-ports", "host-audit", "redact")
+        else Path.cwd()
+    )
+
+    def env_path() -> Path:
+        p = Path(ns.env_file)
+        return p if p.is_absolute() else root / p
+
+    try:
+        if ns.cmd == "init-env":
+            return cmd_init_env(env_path(), ns.force)
+        if ns.cmd == "compose":
+            args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
+            return run_compose(env_path(), args).returncode
+        if ns.cmd == "static":
+            return cmd_static(Path(ns.env_file) if ns.env_file else None)
+        if ns.cmd == "preflight":
+            return preflight_checks(env_path()).finish("preflight")
+        if ns.cmd == "host-ports":
+            return cmd_host_ports(env_path(), Path(ns.out))
+        if ns.cmd == "host-audit":
+            return cmd_host_audit(env_path(), Path(ns.baseline))
+        if ns.cmd == "redact":
+            return cmd_redact(env_path())
+        if ns.cmd == "seed":
+            return cmd_seed(Path(ns.seed_dir), Path(ns.migrations))
+        return cmd_live(ns.phases, Path(ns.manifest))
+    except SandboxError as e:
+        print(f"refused: {audit.redact(str(e), [])}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

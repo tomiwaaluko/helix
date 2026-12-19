@@ -1,6 +1,7 @@
 .PHONY: seed eval eval-full eval-final finetune test test-eval-smoke lint fmt dev dev-down \
         seed-bright check-bright proto build orchestrator collector worker test-integration test-store \
-        web web-install web-build web-lint web-test web-gate
+        web web-install web-build web-lint web-test web-gate \
+        sandbox-check sandbox-rehearse sandbox-down
 
 # Boot Qdrant + Postgres + NATS (M1 stack)
 dev:
@@ -120,6 +121,19 @@ test-integration:
 test-store:
 	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
 	  go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 120s -v
+
+# ── Local sandbox rehearsal (SBX-02; see infra/sandbox/README.md) ───────────────
+# sandbox-check needs only Python (pytest) and the docker CLI, never a daemon.
+# sandbox-rehearse starts Docker containers: run it only with operator approval.
+sandbox-check:
+	python3.12 -m pytest infra/sandbox -q
+	python3.12 infra/sandbox/verify.py static
+
+sandbox-rehearse:
+	bash infra/sandbox/rehearse.sh
+
+sandbox-down:
+	bash infra/sandbox/rehearse.sh --down
 
 # ── Dashboard (web/) ──────────────────────────────────────────────────────────
 # Kept out of the node-free `make test`/`make lint` gate; run `make web-gate`

@@ -23,6 +23,32 @@
 
 ---
 
+## Local sandbox
+
+### A compose overlay inherited every dev port, and shell variables beat `--env-file`
+
+- **Date / session:** 2026-12-19, Devin (SBX-02)
+- **Symptom:** Rendering the dev compose file plus the overlay still published the inherited
+  `127.0.0.1` ports of qdrant, redis and minio after a first attempt that shared one anchor.
+  A stale `HELIX_PG_PASSWORD` in the shell would also have replaced the generated one (not
+  observed, but it is documented Compose precedence and is guarded below).
+- **Root cause:** Compose merges `ports` lists, so an overlay cannot remove inherited
+  publications without `ports: !reset []`. Compose also gives shell environment variables
+  precedence over `--env-file` values. A YAML anchor shared by several services did not keep
+  the `!reset` tag on the aliased copies (Compose 5.1.3): qdrant, redis and minio kept their
+  ports until each service got its own `ports: !reset []`.
+- **Fix:** `infra/sandbox/compose.sandbox.yml` resets `ports` per service and profile-gates the
+  unused ones. `verify.py compose` is the only way the scripts call compose: it fixes the
+  project, files and env file and scrubs `COMPOSE_*`, `SANDBOX_*` and secret variables.
+- **Guard:** `verify.py static` renders the config with every profile enabled and fails on any
+  `ports` entry, dev default, non-`service:ns` edge or non-internal datastore network. Unit
+  tests render the base compose alone and assert the same audit fails on it, and that scripts
+  calling `docker compose` directly are rejected.
+- **Watch for:** a new service added to the overlay or base file; the static audit covers it,
+  but only if it runs against a compose version that supports `!reset` (>= 2.24).
+
+---
+
 ## Dashboard
 
 ### A request header skipped the whole Next.js middleware

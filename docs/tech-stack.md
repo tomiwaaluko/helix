@@ -168,6 +168,12 @@ Every choice below is justified against the alternatives we considered. Where th
 
 **Why:** One command from clone to running. Lowers the barrier for contributors and reviewers.
 
+### nginx for the local sandbox edge
+
+**Pick:** `nginx:1.30-alpine` (pinned tag) in `infra/sandbox/`, rendered from a template with `envsubst` limited to `SANDBOX_*`.
+
+**Why:** The read-only demo rehearsal needs a TLS edge with SNI-based handshake rejection, a Host gate, per-IP rate limiting and sanitized upstream errors, all declaratively. nginx does each natively. It runs only inside the sandbox compose project, bound to loopback in a private network namespace; it is not part of the dev stack or the Helm chart.
+
 ### Kubernetes + Helm for production
 
 **Pick:** Helm chart that deploys all components, with values for SaaS providers (Anthropic API key, OpenAI API key) and resource sizing.
@@ -196,6 +202,7 @@ Every choice below is justified against the alternatives we considered. Where th
 | ClickHouse | 24 | Helm chart values |
 | Qdrant | 1.10+ | Helm chart values |
 | NATS | 2.10+ | Helm chart values |
+| nginx (sandbox edge) | 1.30-alpine | `infra/sandbox/compose.sandbox.yml` image tag |
 | Redis | 7 | Helm chart values |
 | MinIO | RELEASE.2024-* | Helm chart values |
 | Nomic Embed | v1.5 | HuggingFace revision hash |

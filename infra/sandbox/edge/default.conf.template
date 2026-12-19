@@ -1,0 +1,112 @@
+# SBX-02 rehearsal edge. The nginx image runs envsubst over this file with
+# NGINX_ENVSUBST_FILTER=^SANDBOX_, so only SANDBOX_* placeholders are replaced.
+# nginx shares one network namespace with the dashboard and the orchestrator, so every
+# listener binds loopback inside that namespace and nothing is published to the host.
+
+server_tokens off;
+
+limit_req_zone $binary_remote_addr zone=visitor:10m rate=30r/m;
+limit_req_status 429;
+
+map $request_method $ro_violation {
+    GET 0;
+    HEAD 0;
+    default 1;
+}
+
+# $host is already lower-cased with the port and any trailing dot removed.
+map $host $sandbox_host_ok {
+    default 0;
+    ${SANDBOX_SERVER_NAME} 1;
+}
+
+# $http_host may carry no port or exactly the canonical HTTPS port.
+map $http_host $sandbox_port_ok {
+    default 0;
+    "~^[^:]+$" 1;
+    "~^[^:]+:${SANDBOX_HTTPS_PORT}$" 1;
+}
+
+map "$sandbox_host_ok$sandbox_port_ok" $sandbox_authority_ok {
+    default 0;
+    11 1;
+}
+
+# Plain HTTP: redirect to the fixed canonical origin, never to a client-supplied host.
+server {
+    listen ${SANDBOX_EDGE_LISTEN}:${SANDBOX_HTTP_PORT} default_server;
+    server_name _;
+    default_type application/json;
+
+    if ($ro_violation) {
+        return 403 '{"error":"read-only sandbox"}';
+    }
+    return 308 ${SANDBOX_PUBLIC_ORIGIN}$request_uri;
+}
+
+# Unknown or missing SNI: refuse the TLS handshake. This is separate from the 421 Host
+# rejection below, which only applies after a handshake for the sandbox name.
+server {
+    listen ${SANDBOX_EDGE_LISTEN}:${SANDBOX_HTTPS_PORT} ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+
+server {
+    listen ${SANDBOX_EDGE_LISTEN}:${SANDBOX_HTTPS_PORT} ssl;
+    server_name ${SANDBOX_SERVER_NAME};
+
+    ssl_certificate /etc/helix-tls/fullchain.pem;
+    ssl_certificate_key /etc/helix-tls/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+
+    default_type application/json;
+    client_max_body_size 16k;
+    client_header_timeout 10s;
+    client_body_timeout 10s;
+    send_timeout 15s;
+    keepalive_timeout 15s;
+    large_client_header_buffers 4 8k;
+
+    add_header X-Content-Type-Options nosniff always;
+
+    if ($sandbox_authority_ok = 0) {
+        return 421 '{"error":"misdirected request"}';
+    }
+    if ($ro_violation) {
+        return 403 '{"error":"read-only sandbox"}';
+    }
+
+    proxy_http_version 1.1;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 30s;
+    proxy_set_header Connection "";
+    proxy_set_header Host ${SANDBOX_CANONICAL_AUTHORITY};
+    proxy_set_header X-Forwarded-Host ${SANDBOX_CANONICAL_AUTHORITY};
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Forwarded "";
+    proxy_set_header Authorization "";
+    proxy_set_header Proxy-Authorization "";
+    proxy_set_header X-Middleware-Subrequest "";
+    proxy_hide_header X-Powered-By;
+
+    proxy_intercept_errors on;
+    error_page 500 502 503 504 =503 @upstream_error;
+
+    location @upstream_error {
+        default_type application/json;
+        return 503 '{"error":"upstream unavailable"}';
+    }
+
+    location /_next/static/ {
+        proxy_pass http://127.0.0.1:3000;
+    }
+
+    location / {
+        limit_req zone=visitor burst=20 nodelay;
+        proxy_pass http://127.0.0.1:3000;
+    }
+}

@@ -1,5 +1,25 @@
 ## Unreleased
 
+- **Local sandbox rehearsal (SBX-02).** New `infra/sandbox/`: a compose overlay, nginx edge
+  template, synthetic smoke seed and a stdlib verifier that rehearse a read-only public
+  demo entirely on one machine, with no deployment config. Docker Desktop Linux containers
+  only: Postgres, ClickHouse and NATS sit on a private internal bridge, and the edge, the
+  dashboard, the orchestrator and the verifier share one network namespace, so the app and
+  the edge bind loopback and **no port is published and no host networking is used**. The
+  overlay requires every credential from a generated, gitignored env file (compose renders
+  fail without them; placeholders, dev defaults and weak values are refused everywhere),
+  enables NATS auth, and disables Qdrant, Redis and MinIO. The edge refuses unknown or
+  missing SNI at the TLS layer, answers 421 for any Host other than the canonical
+  authority, redirects HTTP to a fixed origin, allows only `GET`/`HEAD`, overwrites
+  forwarding headers, strips client auth, rate-limits per IP with a static-asset
+  exemption, and replaces upstream 5xx bodies with a fixed 503. `make sandbox-check` runs
+  unit tests plus a static audit of the rendered compose config (no Docker daemon);
+  `make sandbox-rehearse` runs the live verifier (authenticated datastore probes, listener
+  and publication audit, exact-field fixture reads, a typed ClickHouse read, mutation
+  refusal with unchanged state, disclosure scan, rate-limit and error-path checks) and is
+  meant to be run with operator approval. Infra and docs only; no app, proto or migration
+  change, and no CI job yet.
+
 - **Host validation on the dashboard (S4.6c).** `web/middleware.ts` now gates every
   request on the `Host` header before the CSRF guard: the hostname must be a
   loopback name (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, any port) or a

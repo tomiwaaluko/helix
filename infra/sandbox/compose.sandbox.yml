@@ -1,0 +1,193 @@
+# SBX-02 local sandbox overlay. Always used together with infra/compose/docker-compose.yml
+# through `python3.12 infra/sandbox/verify.py compose` (same project, files and env file).
+#
+# Topology (Docker Desktop Linux containers, no host networking, no published ports):
+#   - postgres, clickhouse and nats sit on the private, internal `datastores` bridge.
+#   - `ns` is a tiny holder container on that bridge. edge (nginx), web (Next.js),
+#     orchestrator and the verifier join its network namespace, so the app and the edge
+#     bind loopback inside it and nothing is reachable from the host.
+#   - qdrant, redis and minio are not needed by the read-only path and are profile-gated.
+# Every credential is required from the env file and nothing falls back to a dev default.
+
+name: helix-sandbox
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+networks:
+  datastores:
+    driver: bridge
+    internal: true
+
+volumes:
+  tls_edge: {}
+  tls_ca: {}
+
+services:
+  qdrant:
+    profiles: ["unused"]
+    ports: !reset []
+    networks: [datastores]
+
+  redis:
+    profiles: ["unused"]
+    ports: !reset []
+    networks: [datastores]
+
+  minio:
+    profiles: ["unused"]
+    ports: !reset []
+    networks: [datastores]
+
+  postgres:
+    ports: !reset []
+    networks: [datastores]
+    environment:
+      POSTGRES_PASSWORD: ${HELIX_PG_PASSWORD:?set HELIX_PG_PASSWORD in the sandbox env file}
+
+  clickhouse:
+    ports: !reset []
+    networks: [datastores]
+    environment:
+      CLICKHOUSE_PASSWORD: ${HELIX_CH_PASSWORD:?set HELIX_CH_PASSWORD in the sandbox env file}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --query "SELECT 1"'
+
+  nats:
+    ports: !reset []
+    networks: [datastores]
+    command: !override
+      - "-c"
+      - /etc/nats/nats.conf
+      - "--jetstream"
+      - "--store_dir=/data"
+      - "--http_port=8222"
+    environment:
+      NATS_TOKEN: ${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}
+    volumes:
+      - ./infra/sandbox/nats/nats.conf:/etc/nats/nats.conf:ro
+
+  ns:
+    image: alpine:3.22
+    command: ["sleep", "infinity"]
+    init: true
+    read_only: true
+    networks: [datastores]
+    <<: *hardened
+
+  orchestrator:
+    image: helix-sandbox/orchestrator:rehearsal
+    build:
+      context: .
+      dockerfile: infra/sandbox/Dockerfile
+      target: orchestrator
+    network_mode: service:ns
+    depends_on:
+      ns: {condition: service_started}
+      postgres: {condition: service_healthy}
+      clickhouse: {condition: service_healthy}
+      nats: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgres://helix:${HELIX_PG_PASSWORD:?set HELIX_PG_PASSWORD in the sandbox env file}@postgres:5432/helix?sslmode=disable
+      NATS_URL: nats://${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}@nats:4222
+      CLICKHOUSE_URL: clickhouse://helix:${HELIX_CH_PASSWORD:?set HELIX_CH_PASSWORD in the sandbox env file}@clickhouse:9000/default
+      HELIX_API_TOKEN: ${HELIX_API_TOKEN:?set HELIX_API_TOKEN in the sandbox env file}
+      BIND_ADDR: 127.0.0.1
+      HTTP_PORT: "8080"
+      GRPC_PORT: "50051"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    <<: *hardened
+
+  web:
+    image: helix-sandbox/web:rehearsal
+    build:
+      context: .
+      dockerfile: infra/sandbox/Dockerfile
+      target: web
+    network_mode: service:ns
+    depends_on:
+      ns: {condition: service_started}
+    environment:
+      HELIX_TRUSTED_HOSTS: ${SANDBOX_SERVER_NAME:?set SANDBOX_SERVER_NAME in the sandbox env file}
+      ORCHESTRATOR_URL: http://127.0.0.1:8080
+      HELIX_API_TOKEN: ${HELIX_API_TOKEN:?set HELIX_API_TOKEN in the sandbox env file}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/runs').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    <<: *hardened
+
+  edge:
+    image: nginx:1.30-alpine
+    network_mode: service:ns
+    depends_on:
+      ns: {condition: service_started}
+      web: {condition: service_healthy}
+      orchestrator: {condition: service_healthy}
+    environment:
+      NGINX_ENVSUBST_FILTER: ^SANDBOX_
+      SANDBOX_SERVER_NAME: ${SANDBOX_SERVER_NAME:?set SANDBOX_SERVER_NAME in the sandbox env file}
+      SANDBOX_HTTPS_PORT: ${SANDBOX_HTTPS_PORT:?set SANDBOX_HTTPS_PORT in the sandbox env file}
+      SANDBOX_HTTP_PORT: ${SANDBOX_HTTP_PORT:?set SANDBOX_HTTP_PORT in the sandbox env file}
+      SANDBOX_EDGE_LISTEN: ${SANDBOX_EDGE_LISTEN:?set SANDBOX_EDGE_LISTEN in the sandbox env file}
+      SANDBOX_CANONICAL_AUTHORITY: ${SANDBOX_SERVER_NAME}:${SANDBOX_HTTPS_PORT}
+      SANDBOX_PUBLIC_ORIGIN: https://${SANDBOX_SERVER_NAME}:${SANDBOX_HTTPS_PORT}
+    volumes:
+      - ./infra/sandbox/edge/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - tls_edge:/etc/helix-tls:ro
+    healthcheck:
+      test: ["CMD-SHELL", "nginx -t"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  tlsgen:
+    profiles: ["tools"]
+    image: alpine/openssl:3.5.4
+    network_mode: none
+    entrypoint: ["/bin/sh", "/tlsgen.sh"]
+    environment:
+      SANDBOX_SERVER_NAME: ${SANDBOX_SERVER_NAME:?set SANDBOX_SERVER_NAME in the sandbox env file}
+    volumes:
+      - ./infra/sandbox/tlsgen.sh:/tlsgen.sh:ro
+      - tls_edge:/out/edge
+      - tls_ca:/out/ca
+
+  verifier:
+    profiles: ["verify"]
+    image: python:3.12-slim
+    network_mode: service:ns
+    working_dir: /sandbox
+    entrypoint: ["python", "-u", "/sandbox/verify.py"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      SANDBOX_SERVER_NAME: ${SANDBOX_SERVER_NAME:?set SANDBOX_SERVER_NAME in the sandbox env file}
+      SANDBOX_HTTPS_PORT: ${SANDBOX_HTTPS_PORT:?set SANDBOX_HTTPS_PORT in the sandbox env file}
+      SANDBOX_HTTP_PORT: ${SANDBOX_HTTP_PORT:?set SANDBOX_HTTP_PORT in the sandbox env file}
+      SANDBOX_EDGE_LISTEN: ${SANDBOX_EDGE_LISTEN:?set SANDBOX_EDGE_LISTEN in the sandbox env file}
+      HELIX_PG_PASSWORD: ${HELIX_PG_PASSWORD:?set HELIX_PG_PASSWORD in the sandbox env file}
+      HELIX_CH_PASSWORD: ${HELIX_CH_PASSWORD:?set HELIX_CH_PASSWORD in the sandbox env file}
+      HELIX_NATS_TOKEN: ${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}
+      HELIX_API_TOKEN: ${HELIX_API_TOKEN:?set HELIX_API_TOKEN in the sandbox env file}
+    volumes:
+      - ./infra/sandbox/verify.py:/sandbox/verify.py:ro
+      - ./infra/sandbox/audit.py:/sandbox/audit.py:ro
+      - ./infra/sandbox/wire.py:/sandbox/wire.py:ro
+      - ./infra/sandbox/seed:/sandbox/seed:ro
+      - ./migrations:/migrations:ro
+      - tls_ca:/etc/helix-ca:ro
+    <<: *hardened
