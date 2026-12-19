@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Test fix: S3 resolver refusal test no longer inherits `S3_ENDPOINT`.**
+  `test_an_s3_checkpoint_without_an_artifact_store_is_refused` now pins the env with
+  `monkeypatch` and runs with the endpoint absent and with a dummy inherited one. Test-only.
+  The local dense S2.4 run `99250e7c` at 7296bf7 (real Nomic, Qdrant, MinIO) passed with 0
+  mismatches; hybrid, worker/Postgres parity and training lift are not covered.
+
 - **Host validation on the dashboard (S4.6c).** `web/middleware.ts` now gates every
   request on the `Host` header before the CSRF guard: the hostname must be a
   loopback name (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, any port) or a

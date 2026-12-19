@@ -40,6 +40,29 @@
 
 ## Fine-tune loop
 
+### An S3 resolver test dialed a real MinIO when the shell exported `S3_ENDPOINT`
+
+- **Date / session:** 2026-12-19, Devin
+- **Symptom:** `test_an_s3_checkpoint_without_an_artifact_store_is_refused` failed with
+  `botocore ClientError 404 HeadObject` (real MinIO) or `EndpointConnectionError` (dummy
+  endpoint) instead of `ManifestError: ... S3_ENDPOINT is unset`, but only in a shell that
+  exports `S3_ENDPOINT` (found during the 7296bf7 live S2.4 verification).
+- **Root cause:** the test relied on the ambient environment. The resolver falls back to
+  `BlobStore.from_env()`, so an inherited endpoint builds a real boto3 client. Test-only; no
+  product defect, the resolver correctly refuses when the endpoint is truly unset.
+- **Fix:** the test now pins the env with `monkeypatch` (always `delenv("S3_ENDPOINT")`) and is
+  parametrized over an absent and an inherited dummy endpoint (`http://127.0.0.1:1`, no network).
+- **Guard:** the parametrized test. Red/green proven: old test + dummy endpoint failed; new test
+  passes with the endpoint exported and absent.
+- **Watch for:** any test that reaches `BlobStore.from_env()` / `os.environ` without a
+  `monkeypatch`.
+- **Rollout note (S2.4 local dense run `99250e7c` at 7296bf7):** real Nomic, Qdrant and MinIO,
+  409 assertions, 0 mismatches, 40 exact ordered results (counts as reported by the run owner;
+  `summary.json` verdicts S2.4 and S3.1 PASS, `s24.json` N1-N5/P1-P6 all true). The wrong-model
+  control scored recall@10 0.025 against 1.0 served. This narrows the "Not yet run for real"
+  bullet below for the local dense path only. Not covered: hybrid retrieval, the worker/Postgres
+  path (no parity check), and any training lift.
+
 ### Before deploying S2.4 (serving uses the promoted embedder): rollout checklist
 
 - **Date / session:** 2026-12-16, Devin (S3.1)

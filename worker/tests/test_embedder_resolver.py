@@ -189,7 +189,17 @@ async def test_an_untrusted_checkpoint_uri_is_refused(uri: str, tmp_path: Path) 
             await _resolver(adapter, tmp_path, blob_store=blobs).resolve()
 
 
-async def test_an_s3_checkpoint_without_an_artifact_store_is_refused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("inherited_endpoint", [None, "http://127.0.0.1:1"])
+async def test_an_s3_checkpoint_without_an_artifact_store_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inherited_endpoint: str | None
+) -> None:
+    # The resolver builds its own store from the environment, so a shell that exports
+    # S3_ENDPOINT would make this test dial a real server. Pin the env either way.
+    if inherited_endpoint:
+        monkeypatch.setenv("S3_ENDPOINT", inherited_endpoint)
+        monkeypatch.setenv("S3_ACCESS_KEY", "dummy")
+        monkeypatch.setenv("S3_SECRET_KEY", "dummy")
+    monkeypatch.delenv("S3_ENDPOINT", raising=False)
     async with _adapter() as adapter:
         uri = f"s3://helix-blobs/artifacts/{_JOB}.tar.gz"
         await _collection(adapter, candidate_collection(_JOB), {"checkpoint_uri": uri})
