@@ -5,6 +5,54 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → next session / captain (SBX-02: local sandbox rehearsal)
+
+**Timestamp:** 2026-12-19 18:28 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+c5a0382 Add SBX-02 local sandbox rehearsal for the read-only demo edge
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** SBX-02, the revised local-only sandbox plan (private bridge, one shared
+network namespace, nothing published). Implemented and statically verified. The live
+rehearsal has **not** been run: no Docker was started in this session. Not pushed, no PR.
+
+**What shipped:** `infra/sandbox/` (compose overlay, nginx edge template, Dockerfile for the
+two rehearsal images, tlsgen, NATS auth conf, synthetic smoke seed, `verify.py` + `audit.py` +
+`wire.py`, `rehearse.sh`, tests, README), three Make targets, and CHANGELOG, README pointer,
+tech-stack and ISSUES entries. No app, proto, migration or CI change.
+
+**Evidence:** `make sandbox-check` 129 tests + 26 static checks pass (compose 5.1.3, no
+daemon); `ruff` and `mypy --strict` clean on `infra/sandbox`; `GOOS=linux go build` of the
+orchestrator and `npm ci && npm run build` of `web/` (the exact Dockerfile commands) succeed
+in a temp copy; a local `next start` confirmed the Host gate, CSRF 403 text, `X-Powered-By`
+and the 5xx without an orchestrator that the verifier asserts.
+
+**What's next:** the captain runs the rehearsal after the current one-stack promotion run:
+`bash infra/sandbox/rehearse.sh` (or `make sandbox-rehearse`), pastes the PASS lines here,
+fixes any FAIL, then pushes and opens the PR.
+
+**Open questions / gotchas:**
+- The nginx template is checked by text audit only; `nginx -t` first runs inside the
+  rehearsal (step 5). The live verifier phases are unit-tested for their clients (TLS/SNI,
+  SCRAM, NATS, ClickHouse HTTP) but have never run against the real stack.
+- The T3 worktree was created at M4 (`1f435a4`), not the stated base `7296bf7`; it was clean
+  and an ancestor, so it was fast-forwarded to `origin/master` before work.
+- `go test` binaries for `internal/{dispatch,grpc,minio}` are blocked on this machine by a
+  Windows Application Control policy; no Go file changed, but those packages were not run here.
+- The rate-limit phase sleeps 45 s to refill the bucket, so a full run takes roughly 4 to 6
+  minutes after the first image build.
+- Docker Hub pulls and npm/Go module downloads happen on the first run; nothing paid.
+- `rehearse.sh` tears the project down on exit (`--keep` to inspect); `make sandbox-down`
+  only touches the `helix-sandbox` project.
+
+---
+
 ## 2026-12-17 — Devin → next session (S4.6c: dashboard Host validation)
 
 **Timestamp:** 2026-12-17 22:40 EST
