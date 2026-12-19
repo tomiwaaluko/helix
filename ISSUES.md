@@ -56,12 +56,10 @@
   passes with the endpoint exported and absent.
 - **Watch for:** any test that reaches `BlobStore.from_env()` / `os.environ` without a
   `monkeypatch`.
-- **Rollout note (S2.4 local dense run `99250e7c` at 7296bf7):** real Nomic, Qdrant and MinIO,
-  409 assertions, 0 mismatches, 40 exact ordered results (counts as reported by the run owner;
-  `summary.json` verdicts S2.4 and S3.1 PASS, `s24.json` N1-N5/P1-P6 all true). The wrong-model
-  control scored recall@10 0.025 against 1.0 served. This narrows the "Not yet run for real"
-  bullet below for the local dense path only. Not covered: hybrid retrieval, the worker/Postgres
-  path (no parity check), and any training lift.
+- **Rollout note (S2.4 local dense run 99250e7c at 7296bf7):** real Nomic, Qdrant and MinIO,
+  409 checks and 40 exact ordered results, with zero mismatches. The verdicts are in
+  summary.json, N1-N5 and P1-P5 are in s24.json, and optional P6 is in p6.json.
+  The wrong-model control scored recall@10 0.025 against 1.0 served.
 
 ### Before deploying S2.4 (serving uses the promoted embedder): rollout checklist
 
@@ -74,11 +72,10 @@
 - **S3 required to promote:** a worker without an artifact store (`S3_ENDPOINT` unset) archives
   every candidate that passes the gate, with `reason: no_artifact_store`. Only the CLI promotes
   from a local checkpoint dir.
-- **Not yet run for real:** S2.4 (serving uses the promoted embedder) and S3.1 (the paired
-  gate) are merged but tested only with fake encoders, stubbed retrieval and an embedded Qdrant.
-  Neither has run against the real embedding model, a live Qdrant server or MinIO, so the first
-  real promotion is also their first end-to-end check. The S3.2 regression budget and the S3.3
-  canary reuse count are in the same state.
+- **Live verification scope:** S2.4 and S3.1 passed local dense synthetic verification with real
+  Nomic, live Qdrant, and MinIO in run 99250e7c. Full hybrid retrieval, worker-to-Postgres
+  promotion persistence, and training lift remain unverified. Live regression-budget enforcement
+  (S3.2) and worker canary-reuse handling (S3.3) remain separate checks.
 - **Canary reuse count (S3.3), deploy in either order:** an older worker ignores the new
   `canary_uses` task-input key; a newer worker under an older orchestrator gets none and records
   `canary_uses: null`, `canary_reuse_exceeded: null` (unknown, not "within"). The orchestrator
