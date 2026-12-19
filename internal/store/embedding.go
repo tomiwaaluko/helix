@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -206,6 +207,12 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 		cfg = []byte("{}")
 	}
 
+	// The cancellation marker (status failed, metrics.reason cancelled) is tested on this row in
+	// the UPDATE itself: that is the one condition Postgres re-checks against the newest row
+	// version after waiting on a concurrent cancel's row lock. The finetune_jobs subquery below is
+	// read from the statement's snapshot, so it can be stale, and the finetune job can be terminal
+	// while its embedding job is the one that was cancelled.
+	//
 	// NULL artifact_uri when empty; COALESCE keeps any previously-set value.
 	var artifact *string
 	if artifactURI != "" {
@@ -221,6 +228,7 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 		       artifact_uri   = COALESCE($6, artifact_uri),
 		       promoted_at    = %s
 		WHERE  finetune_job_id = $1
+		  AND  NOT (status = 'failed' AND COALESCE(metrics->>'reason', '') = 'cancelled')
 		  AND  NOT EXISTS (SELECT 1 FROM finetune_jobs fj
 		                   WHERE fj.id = embedding_jobs.finetune_job_id AND fj.status = 'cancelled')`, promotedExpr)
 
@@ -248,27 +256,12 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobPhase(ctx context.Context,
 	// Same lock order as CancelRun and CompleteTask: run, then task, then the embedding job. The
 	// phase applies only while both are live, so a checkpoint queued behind a cancel sees the
 	// cancelled state once it gets the lock instead of overwriting it.
-	var runID string
-	if err = tx.QueryRow(ctx, `SELECT run_id FROM tasks WHERE id = $1`, taskID).Scan(&runID); err != nil {
-		if isNoRow(err) {
-			return nil
-		}
-		return fmt.Errorf("embedding store: read task: %w", err)
-	}
-	var runStatus RunStatus
-	if err = tx.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1 FOR NO KEY UPDATE`, runID).Scan(&runStatus); err != nil {
-		return fmt.Errorf("embedding store: lock run: %w", err)
-	}
-	var taskStatus TaskStatus
-	if err = tx.QueryRow(ctx, `SELECT status FROM tasks WHERE id = $1 FOR NO KEY UPDATE`, taskID).Scan(&taskStatus); err != nil {
-		return fmt.Errorf("embedding store: lock task: %w", err)
-	}
-	if runStatus != RunStatusPending && runStatus != RunStatusRunning {
+	runID, live, err := lockRunAndTask(ctx, tx, taskID)
+	if errors.Is(err, ErrNotFound) || err == nil && !live {
 		return nil
 	}
-	switch taskStatus {
-	case TaskStatusSucceeded, TaskStatusFailed, TaskStatusCancelled, TaskStatusDead:
-		return nil
+	if err != nil {
+		return fmt.Errorf("embedding store: %w", err)
 	}
 
 	if _, err = tx.Exec(ctx, `

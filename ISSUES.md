@@ -480,13 +480,23 @@
   ...` with the guard `t.status NOT IN (...)`. When that UPDATE waits on the embedding row lock held
   by an in-flight cancel, Postgres re-evaluates only the updated row's own columns once the lock is
   released; the joined `tasks` row keeps its pre-cancel snapshot value, so the guard still passes.
-- **Fix:** `internal/store/embedding.go`. The phase update is a transaction that locks the run and
-  task first (the shared lock order), checks both are live, and only advances an embedding job whose
-  own status is still in flight. `UpdateEmbeddingJobOutcome` and `FinalizeFinetuneJob` also refuse a
-  cancelled job.
+- **Same trap, three more places:** the durable `checkpoints` upsert ran before any phase check, so a
+  late `Checkpoint` rewrote the stored state and `updated_at` after a cancel. And
+  `UpdateEmbeddingJobOutcome` refused only when the *finetune* row was `cancelled`, a subquery read
+  from the statement snapshot (stale under READ COMMITTED), and a finetune job that was already
+  terminal while its embedding job was cancelled never tripped it, so the finalizer overwrote the
+  cancelled embedding job.
+- **Fix:** `internal/store`. `lockRunAndTask` (run, then task, `FOR NO KEY UPDATE`) backs
+  `CompleteTask`, `UpsertCheckpoint` and `UpdateEmbeddingJobPhase`; each writes only while the run
+  and task are live, and a superseded write returns nil. The phase update advances only an embedding
+  job whose own status is in flight. `UpdateEmbeddingJobOutcome` tests the embedding row's own
+  marker (`status = 'failed'` and `metrics.reason = 'cancelled'`) inside the UPDATE, the one
+  condition re-checked after the lock wait, and still refuses a cancelled finetune job.
 - **Guard:** `TestLateCheckpoint_QueuedBehindACancelCannotOverwriteIt` and
   `TestLateCheckpoint_DoesNotRewindATerminalEmbeddingJob` fail against the old single statement
-  (verified by restoring it).
+  (verified by restoring it). `TestUpsertCheckpoint_*`, `TestCheckpointRPC_QueuedBehindACancelChangesNothing`
+  (the real `Checkpoint` RPC queued behind an open cancel transaction) and `TestEmbeddingOutcome_*`
+  (queued behind a cancel, and terminal-finetune/active-embedding) failed before the fix.
 - **Watch for:** any "UPDATE ... FROM <other table> WHERE other.status ..." used as a state guard
   under READ COMMITTED. The guard is not re-checked for the joined table; lock the row you guard on.
 

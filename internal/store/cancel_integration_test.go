@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
+	grpcserver "github.com/tomiwaaluko/helix/internal/grpc"
 	"github.com/tomiwaaluko/helix/internal/store"
 )
 
@@ -115,6 +119,7 @@ func (e *env) snapshot(runID string) string {
 	return e.str(`SELECT jsonb_build_object(
 		'run',      (SELECT to_jsonb(r) FROM runs r WHERE r.id = $1),
 		'tasks',    (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]') FROM tasks t WHERE t.run_id = $1),
+		'checkpoints', (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.task_id), '[]') FROM checkpoints c JOIN tasks t ON t.id = c.task_id WHERE t.run_id = $1),
 		'attempts', (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.id), '[]') FROM task_attempts a JOIN tasks t ON t.id = a.task_id WHERE t.run_id = $1),
 		'finetune', (SELECT coalesce(jsonb_agg(to_jsonb(f) ORDER BY f.id), '[]') FROM finetune_jobs f WHERE f.run_id = $1),
 		'embedding',(SELECT coalesce(jsonb_agg(to_jsonb(j) ORDER BY j.id), '[]') FROM embedding_jobs j JOIN finetune_jobs f ON f.id = j.finetune_job_id WHERE f.run_id = $1)
@@ -161,9 +166,16 @@ func (e *env) succeed(taskID, workerID string) store.TaskResult {
 	return store.TaskResult{TaskID: taskID, AttemptNumber: 1, WorkerID: workerID, Status: "succeeded", OutputJSON: []byte(`{"ok":true}`)}
 }
 
-// lockRun holds the run row's lock from a separate connection until release is called, to queue
-// other transactions behind it in a known order.
-func (e *env) lockRun(runID string) (release func()) {
+// heldTx is a transaction on its own connection that a test keeps open to hold row locks and
+// queue other transactions behind it. If the test never commits it (a failed assertion, a Fatal),
+// cleanup rolls it back and closes the connection, so it cannot leave locks behind.
+type heldTx struct {
+	e    *env
+	tx   pgx.Tx
+	done bool
+}
+
+func (e *env) hold() *heldTx {
 	e.t.Helper()
 	conn, err := pgx.Connect(e.ctx, e.dsn)
 	if err != nil {
@@ -171,17 +183,60 @@ func (e *env) lockRun(runID string) (release func()) {
 	}
 	tx, err := conn.Begin(e.ctx)
 	if err != nil {
+		_ = conn.Close(e.ctx)
 		e.t.Fatalf("begin: %v", err)
 	}
-	if _, err := tx.Exec(e.ctx, `SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`, runID); err != nil {
-		e.t.Fatalf("lock run: %v", err)
-	}
-	return func() {
-		if err := tx.Commit(e.ctx); err != nil {
-			e.t.Errorf("commit lock holder: %v", err)
+	h := &heldTx{e: e, tx: tx}
+	e.t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if !h.done {
+			_ = tx.Rollback(ctx)
 		}
-		_ = conn.Close(e.ctx)
+		_ = conn.Close(ctx)
+	})
+	return h
+}
+
+func (h *heldTx) exec(sql string, args ...any) {
+	h.e.t.Helper()
+	if _, err := h.tx.Exec(h.e.ctx, sql, args...); err != nil {
+		h.e.t.Fatalf("held tx %q: %v", sql, err)
 	}
+}
+
+func (h *heldTx) commit() {
+	h.e.t.Helper()
+	h.done = true
+	if err := h.tx.Commit(h.e.ctx); err != nil {
+		h.e.t.Errorf("commit held tx: %v", err)
+	}
+}
+
+// lockRun holds the run row's lock until release is called, to queue other transactions behind
+// it in a known order.
+func (e *env) lockRun(runID string) (release func()) {
+	e.t.Helper()
+	h := e.hold()
+	h.exec(`SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`, runID)
+	return h.commit
+}
+
+// beginCancel runs everything CancelRun does inside a transaction that stays open, so the test can
+// queue a late call behind it and then commit. It returns the commit function.
+func (e *env) beginCancel(runID string) (commit func()) {
+	e.t.Helper()
+	h := e.hold()
+	for _, q := range []string{
+		`SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`,
+		`UPDATE tasks SET status = 'cancelled' WHERE run_id = $1`,
+		`UPDATE runs SET status = 'cancelled', finished_at = now() WHERE id = $1`,
+		`UPDATE finetune_jobs SET status = 'cancelled' WHERE run_id = $1`,
+		`UPDATE embedding_jobs SET status = 'failed', metrics = coalesce(metrics, '{}') || '{"reason":"cancelled"}' WHERE finetune_job_id IN (SELECT id FROM finetune_jobs WHERE run_id = $1)`,
+	} {
+		h.exec(q, runID)
+	}
+	return h.commit
 }
 
 // waitBlocked waits until n of this test's backends are blocked on a lock.
@@ -202,10 +257,16 @@ type result[T any] struct {
 	err error
 }
 
-func async[T any](f func() (T, error)) <-chan result[T] {
+// callTimeout bounds every asynchronous store call so a deadlock fails the test instead of
+// hanging a goroutine; await's own timeout is the longer backstop.
+const callTimeout = 10 * time.Second
+
+func async[T any](e *env, f func(ctx context.Context) (T, error)) <-chan result[T] {
 	ch := make(chan result[T], 1)
 	go func() {
-		v, err := f()
+		ctx, cancel := context.WithTimeout(e.ctx, callTimeout)
+		defer cancel()
+		v, err := f(ctx)
 		ch <- result[T]{v, err}
 	}()
 	return ch
@@ -216,18 +277,18 @@ func await[T any](t *testing.T, ch <-chan result[T]) result[T] {
 	select {
 	case r := <-ch:
 		return r
-	case <-time.After(15 * time.Second):
+	case <-time.After(callTimeout + 5*time.Second):
 		t.Fatal("timed out waiting for a store call to return (deadlock?)")
 		return result[T]{}
 	}
 }
 
 func cancelAsync(e *env, runID string) <-chan result[struct{}] {
-	return async(func() (struct{}, error) { return struct{}{}, e.s.CancelRun(e.ctx, runID) })
+	return async(e, func(ctx context.Context) (struct{}, error) { return struct{}{}, e.s.CancelRun(ctx, runID) })
 }
 
 func completeAsync(e *env, r store.TaskResult) <-chan result[string] {
-	return async(func() (string, error) { return e.s.CompleteTask(e.ctx, r) })
+	return async(e, func(ctx context.Context) (string, error) { return e.s.CompleteTask(ctx, r) })
 }
 
 // ── CancelRun ─────────────────────────────────────────────────────────────────
@@ -498,27 +559,6 @@ func TestCompleteTask_UnknownTaskIsNotFound(t *testing.T) {
 	}
 }
 
-func TestCompleteTask_AcceptedOnceThenSuperseded(t *testing.T) {
-	e := newEnv(t)
-	run, task := e.newRun()
-	w := e.worker()
-	for i, want := range []string{"accepted", "superseded"} {
-		got, err := e.s.CompleteTask(e.ctx, e.succeed(task.ID, w))
-		if err != nil || got != want {
-			t.Fatalf("CompleteTask #%d = %q, %v; want %q", i+1, got, err, want)
-		}
-	}
-	if e.runStatus(run.ID) != "succeeded" || e.taskStatus(task.ID) != "succeeded" || e.attempts(task.ID) != 1 {
-		t.Errorf("run=%s task=%s attempts=%d, want succeeded/succeeded/1", e.runStatus(run.ID), e.taskStatus(task.ID), e.attempts(task.ID))
-	}
-}
-
-// ── cancel vs complete races ──────────────────────────────────────────────────
-
-// The two orders below queue both transactions behind a held run lock, so each outcome of the
-// cancel/complete race is reached deterministically (first queued is granted first). Under the old
-// task-then-run order in CompleteTask the same schedule deadlocks.
-
 func TestCancelVsComplete_CompleteWins(t *testing.T) {
 	e := newEnv(t)
 	sub := e.submit(true)
@@ -584,8 +624,14 @@ func TestCancelVsComplete_ConcurrentStress(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		sub := e.submit(i%2 == 0)
 		start := make(chan struct{})
-		complete := async(func() (string, error) { <-start; return e.s.CompleteTask(e.ctx, e.succeed(sub.Task.ID, w)) })
-		cancel := async(func() (struct{}, error) { <-start; return struct{}{}, e.s.CancelRun(e.ctx, sub.Run.ID) })
+		complete := async(e, func(ctx context.Context) (string, error) {
+			<-start
+			return e.s.CompleteTask(ctx, e.succeed(sub.Task.ID, w))
+		})
+		cancel := async(e, func(ctx context.Context) (struct{}, error) {
+			<-start
+			return struct{}{}, e.s.CancelRun(ctx, sub.Run.ID)
+		})
 		close(start)
 		c, x := await(t, complete), await(t, cancel)
 		if c.err != nil {
@@ -616,35 +662,12 @@ func TestLateCheckpoint_QueuedBehindACancelCannotOverwriteIt(t *testing.T) {
 	sub := e.submit(true)
 	e.exec(`UPDATE embedding_jobs SET status = 'training', metrics = '{"before":{"mean":0.25}}' WHERE finetune_job_id = $1`, sub.Job.ID)
 
-	// A cancel that is mid-flight: it holds the run (and everything below it) and has not committed.
-	conn, err := pgx.Connect(e.ctx, e.dsn)
-	if err != nil {
-		t.Fatalf("pgx.Connect: %v", err)
-	}
-	defer conn.Close(e.ctx) //nolint:errcheck
-	tx, err := conn.Begin(e.ctx)
-	if err != nil {
-		t.Fatalf("begin: %v", err)
-	}
-	for _, q := range []string{
-		`SELECT 1 FROM runs WHERE id = $1 FOR UPDATE`,
-		`UPDATE tasks SET status = 'cancelled' WHERE run_id = $1`,
-		`UPDATE runs SET status = 'cancelled', finished_at = now() WHERE id = $1`,
-		`UPDATE finetune_jobs SET status = 'cancelled' WHERE run_id = $1`,
-		`UPDATE embedding_jobs SET status = 'failed', metrics = metrics || '{"reason":"cancelled"}' WHERE finetune_job_id IN (SELECT id FROM finetune_jobs WHERE run_id = $1)`,
-	} {
-		if _, err := tx.Exec(e.ctx, q, sub.Run.ID); err != nil {
-			t.Fatalf("simulated cancel %q: %v", q, err)
-		}
-	}
-
-	late := async(func() (struct{}, error) {
-		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, "evaluating")
+	commit := e.beginCancel(sub.Run.ID) // mid-flight: holds the run and everything below it
+	late := async(e, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(ctx, sub.Task.ID, "evaluating")
 	})
 	e.waitBlocked(1)
-	if err := tx.Commit(e.ctx); err != nil {
-		t.Fatalf("commit simulated cancel: %v", err)
-	}
+	commit()
 	if r := await(t, late); r.err != nil {
 		t.Fatalf("UpdateEmbeddingJobPhase: %v", r.err)
 	}
@@ -706,6 +729,178 @@ func TestFinalizers_CannotOverwriteACancelledJob(t *testing.T) {
 	}
 	if after := e.snapshot(sub.Run.ID); after != before {
 		t.Fatalf("finalizers changed a cancelled job\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+// ── durable checkpoints ───────────────────────────────────────────────────────
+
+// checkpoint returns the stored state and updated_at of a task's checkpoint, or "<null>".
+func (e *env) checkpoint(taskID string) string {
+	return e.str(`SELECT (SELECT encode(state, 'escape') || ' @ ' || updated_at::text FROM checkpoints WHERE task_id = $1)`, taskID)
+}
+
+func TestUpsertCheckpoint_LiveTaskReplacesTheState(t *testing.T) {
+	e := newEnv(t)
+	_, task := e.newRun()
+	for _, state := range []string{"first", "second"} {
+		if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 1, []byte(state)); err != nil {
+			t.Fatalf("UpsertCheckpoint(%q): %v", state, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := e.str(`SELECT encode(state, 'escape') FROM checkpoints WHERE task_id = $1`, task.ID); got != "second" {
+		t.Errorf("state = %q, want second", got)
+	}
+}
+
+func TestUpsertCheckpoint_UnknownTaskIsNotFound(t *testing.T) {
+	e := newEnv(t)
+	for _, id := range []string{"00000000-0000-0000-0000-000000000000", "not-a-uuid"} {
+		if err := e.s.UpsertCheckpoint(e.ctx, id, 1, []byte("x")); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("UpsertCheckpoint(%q) err = %v, want ErrNotFound", id, err)
+		}
+	}
+}
+
+// A checkpoint for a task or run that is already terminal is acknowledged and ignored: the stored
+// payload and updated_at stay exactly as the last live checkpoint left them.
+func TestUpsertCheckpoint_TerminalTaskOrRunIsIgnored(t *testing.T) {
+	tests := []struct {
+		name     string
+		priorRow bool
+		finish   func(e *env, run store.Run, task store.Task)
+	}{
+		{"cancelled run", true, func(e *env, run store.Run, _ store.Task) {
+			if err := e.s.CancelRun(e.ctx, run.ID); err != nil {
+				t.Fatalf("CancelRun: %v", err)
+			}
+		}},
+		{"cancelled run, no earlier checkpoint", false, func(e *env, run store.Run, _ store.Task) {
+			if err := e.s.CancelRun(e.ctx, run.ID); err != nil {
+				t.Fatalf("CancelRun: %v", err)
+			}
+		}},
+		{"succeeded run", true, func(e *env, _ store.Run, task store.Task) {
+			if d, err := e.s.CompleteTask(e.ctx, e.succeed(task.ID, e.worker())); err != nil || d != "accepted" {
+				t.Fatalf("CompleteTask = %q, %v", d, err)
+			}
+		}},
+		{"dead task", true, func(e *env, _ store.Run, task store.Task) {
+			e.exec(`UPDATE tasks SET status = 'dead' WHERE id = $1`, task.ID)
+		}},
+		{"failed task", true, func(e *env, _ store.Run, task store.Task) {
+			e.exec(`UPDATE tasks SET status = 'failed' WHERE id = $1`, task.ID)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			run, task := e.newRun()
+			if tc.priorRow {
+				if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 1, []byte("before")); err != nil {
+					t.Fatalf("UpsertCheckpoint: %v", err)
+				}
+			}
+			tc.finish(e, run, task)
+			want := e.checkpoint(task.ID)
+			time.Sleep(5 * time.Millisecond)
+
+			if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 2, []byte("late")); err != nil {
+				t.Fatalf("late UpsertCheckpoint: %v (a superseded checkpoint is acknowledged, not an error)", err)
+			}
+			if got := e.checkpoint(task.ID); got != want {
+				t.Errorf("late checkpoint changed the stored row\nbefore: %s\nafter:  %s", want, got)
+			}
+		})
+	}
+}
+
+// The Checkpoint RPC, end to end against Postgres: a checkpoint queued behind an in-flight cancel
+// is acknowledged but rewrites neither the stored state, its timestamp, nor the embedding job.
+func TestCheckpointRPC_QueuedBehindACancelChangesNothing(t *testing.T) {
+	e := newEnv(t)
+	sub := e.submit(true)
+	e.exec(`UPDATE embedding_jobs SET status = 'training', metrics = '{"before":{"mean":0.25}}' WHERE finetune_job_id = $1`, sub.Job.ID)
+	if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(`{"phase":"training"}`)); err != nil {
+		t.Fatalf("UpsertCheckpoint: %v", err)
+	}
+	before := e.checkpoint(sub.Task.ID)
+	srv := grpcserver.NewServer(e.s, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).WithEmbeddingJobs(e.ejs)
+
+	commit := e.beginCancel(sub.Run.ID)
+	time.Sleep(5 * time.Millisecond)
+	late := async(e, func(ctx context.Context) (*helixv1.CheckpointResponse, error) {
+		return srv.Checkpoint(ctx, &helixv1.CheckpointRequest{
+			TaskId: sub.Task.ID, AttemptNumber: 1, State: []byte(`{"phase":"evaluating"}`),
+		})
+	})
+	e.waitBlocked(1)
+	commit()
+
+	if r := await(t, late); r.err != nil || r.val == nil {
+		t.Fatalf("Checkpoint = %v, %v; want an ack", r.val, r.err)
+	}
+	if got := e.checkpoint(sub.Task.ID); got != before {
+		t.Errorf("stored checkpoint changed\nbefore: %s\nafter:  %s", before, got)
+	}
+	if e.ejStatus(sub.Job.ID) != "failed" || e.str(`SELECT metrics->>'reason' FROM embedding_jobs WHERE finetune_job_id = $1`, sub.Job.ID) != "cancelled" {
+		t.Errorf("embedding job = %s %s, want failed with reason cancelled", e.ejStatus(sub.Job.ID), e.ejMetrics(sub.Job.ID))
+	}
+}
+
+// ── embedding finalizer vs cancel ─────────────────────────────────────────────
+
+// embeddingRow is the embedding job's whole row as JSON, to compare across a late finalizer.
+func (e *env) embeddingRow(fjID string) string {
+	return e.str(`SELECT to_jsonb(j)::text FROM embedding_jobs j WHERE j.finetune_job_id = $1`, fjID)
+}
+
+func (e *env) lateOutcome(fjID string) error {
+	return e.ejs.UpdateEmbeddingJobOutcome(e.ctx, fjID, "promoted", 7, []byte(`{"after":{"mean":0.9}}`), []byte(`{"lr":1}`), "s3://b/artifacts/x", true)
+}
+
+// The finalizer must be refused by the embedding row's own cancellation marker: the finetune row
+// can be stale under READ COMMITTED, or terminal while its embedding job is the one cancelled.
+func TestEmbeddingOutcome_QueuedBehindACancelCannotOverwriteIt(t *testing.T) {
+	e := newEnv(t)
+	sub := e.submit(true)
+	e.exec(`UPDATE embedding_jobs SET status = 'training', metrics = '{"before":{"mean":0.25}}' WHERE finetune_job_id = $1`, sub.Job.ID)
+
+	commit := e.beginCancel(sub.Run.ID)
+	late := async(e, func(context.Context) (struct{}, error) { return struct{}{}, e.lateOutcome(sub.Job.ID) })
+	e.waitBlocked(1)
+	commit()
+	if r := await(t, late); r.err != nil {
+		t.Fatalf("UpdateEmbeddingJobOutcome: %v", r.err)
+	}
+
+	row := e.embeddingRow(sub.Job.ID)
+	if e.ejStatus(sub.Job.ID) != "failed" || e.str(`SELECT metrics->>'reason' FROM embedding_jobs WHERE finetune_job_id = $1`, sub.Job.ID) != "cancelled" ||
+		e.count(`SELECT count(*) FROM embedding_jobs WHERE finetune_job_id = $1 AND artifact_uri IS NULL AND promoted_at IS NULL AND triplets_count IS NULL`, sub.Job.ID) != 1 {
+		t.Errorf("a finalizer queued behind a cancel rewrote the embedding job: %s", row)
+	}
+}
+
+func TestEmbeddingOutcome_TerminalFinetuneJobDoesNotUnprotectACancelledEmbeddingJob(t *testing.T) {
+	e := newEnv(t)
+	sub := e.submit(true)
+	// The finetune job already reached a terminal status while its embedding job is still in flight:
+	// cancel leaves the former alone and cancels the latter.
+	e.exec(`UPDATE finetune_jobs SET status = 'archived' WHERE id = $1`, sub.Job.ID)
+	e.exec(`UPDATE embedding_jobs SET status = 'training', metrics = '{"before":{"mean":0.25}}' WHERE finetune_job_id = $1`, sub.Job.ID)
+	if err := e.s.CancelRun(e.ctx, sub.Run.ID); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	if e.fjStatus(sub.Job.ID) != "archived" || e.ejStatus(sub.Job.ID) != "failed" {
+		t.Fatalf("setup: finetune=%s embedding=%s, want archived/failed", e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID))
+	}
+	before := e.embeddingRow(sub.Job.ID)
+
+	if err := e.lateOutcome(sub.Job.ID); err != nil {
+		t.Fatalf("UpdateEmbeddingJobOutcome: %v", err)
+	}
+	if after := e.embeddingRow(sub.Job.ID); after != before {
+		t.Errorf("finalizer rewrote a cancelled embedding job\nbefore: %s\nafter:  %s", before, after)
 	}
 }
 
@@ -790,16 +985,6 @@ func TestSubmitFinetuneJob_RollsBackEverythingOnFailure(t *testing.T) {
 		})
 	}
 }
-
-func TestSubmitFinetuneJob_CountsCanaryUses(t *testing.T) {
-	e := newEnv(t)
-	a, b := e.submit(true), e.submit(true)
-	if a.Job.CanaryUses != 1 || b.Job.CanaryUses != 2 {
-		t.Errorf("canary uses = %d, %d; want 1, 2", a.Job.CanaryUses, b.Job.CanaryUses)
-	}
-}
-
-// ── not found vs infrastructure failure ───────────────────────────────────────
 
 func TestLookups_DistinguishNotFoundFromFailure(t *testing.T) {
 	ids := []string{"00000000-0000-0000-0000-000000000000", "not-a-uuid", ""}

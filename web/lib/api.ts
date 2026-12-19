@@ -45,7 +45,7 @@ export class CancelError extends Error {
 function cancelFailureMessage(status: number): string {
   if (status === 404) return "Run not found.";
   if (status === 409) return "This run already finished, so it can't be cancelled.";
-  return `Cancel failed (${status}).`;
+  return `Cancel failed (${status}). The run may or may not have been cancelled; check its status and retry if it is still running.`;
 }
 
 export async function cancelRun(id: string): Promise<void> {

@@ -120,7 +120,8 @@ type Store interface {
 	// succeeded/failed/cancelled/dead or its run is already terminal.
 	CompleteTask(ctx context.Context, result TaskResult) (disposition string, err error)
 
-	// UpsertCheckpoint stores or replaces a task's checkpoint state.
+	// UpsertCheckpoint stores or replaces a task's checkpoint state. For a terminal task or run it
+	// is acknowledged (nil) and ignored, so a late checkpoint cannot rewrite what was stored.
 	UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, state []byte) error
 
 	// Close releases underlying resources (e.g. connection pool).

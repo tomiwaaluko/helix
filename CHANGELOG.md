@@ -11,14 +11,18 @@
   `metrics.reason = "cancelled"` (existing metrics kept; no enum migration). `CompleteTask` now takes
   the run lock before the task lock and returns `superseded`, writing nothing, when the task is
   succeeded/failed/cancelled/dead or its run is terminal, so a late result can no longer revive a
-  cancelled run and cancel and complete can no longer deadlock. Phase checkpoints and the job
-  finalizers cannot overwrite a cancelled job. `POST /api/v1/finetune-jobs` creates the job, run,
+  cancelled run and cancel and complete can no longer deadlock. Checkpoints (the stored state
+  and its timestamp, and the embedding job phase) and the job finalizers cannot overwrite a
+  cancelled job; a late `Checkpoint` is acknowledged and ignored, and the embedding finalizer is
+  refused by the embedding row's own cancellation marker. `POST /api/v1/finetune-jobs` creates the job, run,
   task and embedding row and links them in one transaction before dispatching, so a failed
   submission publishes nothing and a committed one is always cancellable.
   `GET /runs/{id}`, `/runs/{id}/trace`, `/finetune-jobs/{id}` and `/embedding-jobs/{id}` return 404
   only for a missing row and a generic 500 for a failed lookup (503 when unconfigured, unchanged).
-  The dashboard shows the 404/409/500 reason on the run page and refetches the run after any
-  cancel outcome. No migration, proto or worker change; a running worker is not interrupted.
+  A 500 from cancel is ambiguous if the commit acknowledgement was lost, so clients should refetch
+  or retry (cancel is idempotent). The dashboard shows the 404/409/500 reason on the run page,
+  refetches the run after any cancel outcome, and keeps the cancel error visible if that refetch
+  fails. No migration, proto or worker change; a running worker is not interrupted.
 
 - **Host validation on the dashboard (S4.6c).** `web/middleware.ts` now gates every
   request on the `Host` header before the CSRF guard: the hostname must be a

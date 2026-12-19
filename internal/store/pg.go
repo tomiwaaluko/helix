@@ -268,6 +268,40 @@ const (
 	embeddingJobActive = `('queued','mining','training','evaluating')`
 )
 
+// lockRunAndTask takes the run lock and then the task lock, the order every state-changing
+// transaction uses, and reports whether both are still live: the run pending or running and the
+// task not succeeded, failed, cancelled or dead. A caller that writes on behalf of a worker
+// (completion, checkpoint, phase) does so only when live; otherwise its write is superseded.
+// An unknown or malformed task ID wraps ErrNotFound.
+func lockRunAndTask(ctx context.Context, tx pgx.Tx, taskID string) (runID string, live bool, err error) {
+	// tasks.run_id never changes, so reading it unlocked is safe, and it lets this transaction take
+	// the run lock before the task lock.
+	if err = tx.QueryRow(ctx, `SELECT run_id FROM tasks WHERE id = $1`, taskID).Scan(&runID); err != nil {
+		if isNoRow(err) {
+			return "", false, fmt.Errorf("store: task %q: %w", taskID, ErrNotFound)
+		}
+		return "", false, fmt.Errorf("store: read task %q: %w", taskID, err)
+	}
+
+	var runStatus RunStatus
+	if err = tx.QueryRow(ctx, `SELECT status FROM runs WHERE id = $1 FOR NO KEY UPDATE`, runID).Scan(&runStatus); err != nil {
+		return "", false, fmt.Errorf("store: lock run %q: %w", runID, err)
+	}
+	var taskStatus TaskStatus
+	if err = tx.QueryRow(ctx, `SELECT status FROM tasks WHERE id = $1 FOR NO KEY UPDATE`, taskID).Scan(&taskStatus); err != nil {
+		return "", false, fmt.Errorf("store: lock task %q: %w", taskID, err)
+	}
+
+	if runStatus != RunStatusPending && runStatus != RunStatusRunning {
+		return runID, false, nil
+	}
+	switch taskStatus {
+	case TaskStatusSucceeded, TaskStatusFailed, TaskStatusCancelled, TaskStatusDead:
+		return runID, false, nil
+	}
+	return runID, true, nil
+}
+
 // CancelRun cancels a run, its unfinished tasks, and the finetune and embedding jobs linked to it,
 // in one transaction. Repeating it on a cancelled run changes nothing and returns nil. It returns
 // ErrNotFound for an unknown run and ErrAlreadyTerminal for one that already succeeded or failed.
@@ -412,39 +446,11 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
 
-	// tasks.run_id never changes, so reading it unlocked is safe, and it lets this transaction take
-	// the run lock before the task lock, the order CancelRun uses.
-	var runID string
-	err = tx.QueryRow(ctx, `SELECT run_id FROM tasks WHERE id = $1`, result.TaskID).Scan(&runID)
+	runID, live, err := lockRunAndTask(ctx, tx, result.TaskID)
 	if err != nil {
-		if isNoRow(err) {
-			return "", fmt.Errorf("store: task %q: %w", result.TaskID, ErrNotFound)
-		}
-		return "", fmt.Errorf("store: read task %q: %w", result.TaskID, err)
+		return "", err
 	}
-
-	var runStatus RunStatus
-	if err = tx.QueryRow(ctx,
-		`SELECT status FROM runs WHERE id = $1 FOR NO KEY UPDATE`,
-		runID,
-	).Scan(&runStatus); err != nil {
-		return "", fmt.Errorf("store: lock run %q: %w", runID, err)
-	}
-
-	var taskStatus TaskStatus
-	if err = tx.QueryRow(ctx,
-		`SELECT status FROM tasks WHERE id = $1 FOR NO KEY UPDATE`,
-		result.TaskID,
-	).Scan(&taskStatus); err != nil {
-		return "", fmt.Errorf("store: lock task %q: %w", result.TaskID, err)
-	}
-
-	switch runStatus {
-	case RunStatusSucceeded, RunStatusFailed, RunStatusCancelled:
-		return "superseded", nil
-	}
-	switch taskStatus {
-	case TaskStatusSucceeded, TaskStatusFailed, TaskStatusCancelled, TaskStatusDead:
+	if !live {
 		return "superseded", nil
 	}
 
@@ -502,16 +508,34 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 	return "accepted", nil
 }
 
-// UpsertCheckpoint stores or replaces a task's checkpoint state.
+// UpsertCheckpoint stores or replaces a task's checkpoint state while the task and its run are
+// live. For a terminal task or run it does nothing and returns nil, so a checkpoint that was
+// queued behind a cancel cannot rewrite the state or timestamp the last live checkpoint left.
 func (s *postgresStore) UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, state []byte) error {
-	_, err := s.pool.Exec(ctx,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin checkpoint tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
+
+	_, live, err := lockRunAndTask(ctx, tx, taskID)
+	if err != nil {
+		return fmt.Errorf("store: checkpoint for attempt %d: %w", attemptNumber, err)
+	}
+	if !live {
+		return nil
+	}
+
+	if _, err = tx.Exec(ctx,
 		`INSERT INTO checkpoints (task_id, state, updated_at)
 		 VALUES ($1, $2, now())
 		 ON CONFLICT (task_id) DO UPDATE SET state = EXCLUDED.state, updated_at = now()`,
 		taskID, state,
-	)
-	if err != nil {
+	); err != nil {
 		return fmt.Errorf("store: upsert checkpoint for task %q attempt %d: %w", taskID, attemptNumber, err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return fmt.Errorf("store: commit checkpoint tx: %w", err)
 	}
 	return nil
 }

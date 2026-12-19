@@ -100,4 +100,28 @@ describe("RunDetail", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Cancel failed (500)");
     expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
   });
+
+  it("keeps the cancel error and the last known run visible when the refresh also fails", async () => {
+    mockFetchRun
+      .mockResolvedValueOnce(runDetail({ status: "running" }))
+      .mockRejectedValue(new Error("request failed (502): bad gateway"));
+    mockCancelRun.mockRejectedValue(
+      new Error("This run already finished, so it can't be cancelled."),
+    );
+    renderWithClient(<RunDetail id="run-1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(mockFetchRun).toHaveBeenCalledTimes(2));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/already finished/i);
+    expect(screen.getByText("run-1")).toBeInTheDocument();
+    expect(screen.getByText(/couldn't refresh/i)).toHaveTextContent(/502/);
+    expect(screen.queryByText(/failed to load run/i)).not.toBeInTheDocument();
+  });
+
+  it("still shows a load failure when there is no run to show", async () => {
+    mockFetchRun.mockRejectedValue(new Error("request failed (500): boom"));
+    renderWithClient(<RunDetail id="run-1" />);
+    expect(await screen.findByText(/failed to load run/i)).toBeInTheDocument();
+  });
 });

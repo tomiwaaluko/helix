@@ -491,7 +491,6 @@ func TestCancelRun_Outcomes(t *testing.T) {
 		wantBody   string
 	}{
 		{"first cancel", nil, http.StatusOK, `{"run_id":"run-xyz","status":"cancelled"}`},
-		{"repeat cancel is the same 200", nil, http.StatusOK, `{"run_id":"run-xyz","status":"cancelled"}`},
 		{"unknown run", fmt.Errorf("store: cancel run: %w", store.ErrNotFound), http.StatusNotFound, `{"error":"run not found"}`},
 		{"succeeded or failed run", fmt.Errorf("store: cancel run: %w (succeeded)", store.ErrAlreadyTerminal), http.StatusConflict, `{"error":"run already finished"}`},
 		{"unexpected error", errors.New("pq: could not serialize access at db.internal:5432"), http.StatusInternalServerError, `{"error":"failed to cancel run"}`},

@@ -111,14 +111,16 @@ already succeeded, failed or died keep their status and attempt history.
 | `200` | `{"status":"cancelled","run_id":"..."}` | The run was pending or running, or was already cancelled. A repeat is identical to the first call and changes nothing. |
 | `404` | `{"error":"run not found"}` | No such run (an ID that is not a UUID counts as unknown). |
 | `409` | `{"error":"run already finished"}` | The run already `succeeded` or `failed`. Nothing is changed. |
-| `500` | `{"error":"failed to cancel run"}` | Anything unexpected. The transaction rolled back, so nothing is changed. |
+| `500` | `{"error":"failed to cancel run"}` | Anything unexpected. Normally the transaction rolled back and nothing changed, but if the connection is lost while the outcome is being committed, the cancel may or may not have taken effect: refetch the run, or repeat the request (cancel is idempotent). |
 
 A cancelled finetune job gets `finetune_jobs.status = 'cancelled'`. Its embedding job, if it was
 still in flight (`queued`, `mining`, `training`, `evaluating`), becomes `failed` with
 `metrics.reason = "cancelled"`; metrics already recorded stay. Jobs already in a terminal status
 are left alone. A cancel does not interrupt a worker that is already running the task (worker-side
-propagation is a later slice); a result or checkpoint the worker sends afterwards is rejected
-(`CompleteTask` returns `superseded`) and cannot change any of this state.
+propagation is a later slice). A result the worker sends afterwards is rejected (`CompleteTask`
+returns `superseded`). A checkpoint it sends afterwards is acknowledged and ignored: the `Checkpoint`
+RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
+nor the embedding job phase changes. Neither can change any of the state above.
 
 By-ID reads (`GET /runs/{run_id}`, `/runs/{run_id}/trace`, `/finetune-jobs/{job_id}`,
 `/embedding-jobs/{job_id}`) return `404` only when the row does not exist, and a generic `500`

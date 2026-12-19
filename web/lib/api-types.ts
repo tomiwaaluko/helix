@@ -562,7 +562,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Unexpected failure; nothing was changed. */
+            /** @description Unexpected failure. Usually nothing was changed, but if the connection was lost while the outcome was being committed it is unknown whether the cancel took effect. Refetch the run, or repeat the request (cancel is idempotent). */
             500: {
                 headers: {
                     [name: string]: unknown;

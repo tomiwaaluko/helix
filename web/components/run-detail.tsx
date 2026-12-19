@@ -57,11 +57,13 @@ export function RunDetail({ id }: { id: string }) {
   });
 
   if (isLoading) return <Skeleton className="h-40 w-full" />;
-  if (isError)
-    return (
+  // A failed refetch keeps the last known run (react-query leaves `data` in place), so the page,
+  // and any cancel error on it, stay visible; only a run we never loaded is a load failure.
+  if (!run) {
+    return isError ? (
       <p className="text-sm text-destructive">Failed to load run: {(error as Error).message}</p>
-    );
-  if (!run) return null;
+    ) : null;
+  }
 
   const canCancel = !TERMINAL.includes(run.status);
 
@@ -94,6 +96,12 @@ export function RunDetail({ id }: { id: string }) {
           {cancel.isError && (
             <p role="alert" className="col-span-2 text-sm text-destructive">
               {cancel.error.message}
+            </p>
+          )}
+          {isError && (
+            <p className="col-span-2 text-xs text-muted-foreground">
+              Couldn&apos;t refresh this run ({(error as Error).message}); showing the last known
+              state.
             </p>
           )}
           <Field label="Workflow" value={run.workflow_id} mono />
