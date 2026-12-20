@@ -514,7 +514,10 @@ def _open_marker_entry(name: str, flags: int, dir_fd: int | None) -> int | None:
 def read_image_marker(root: str, *, owner_uid: int, worker_uid: int) -> bool:
     """Whether a valid image marker exists under ``root``; an invalid one raises.
 
-    ``False`` only when the marker path is absent (or the platform cannot hold one).
+    ``False`` only on confirmed absence (a path component does not exist, ``ENOENT``) or when the
+    platform cannot hold a marker. Absence is host behavior even under a writable or foreign-owned
+    ancestor. Anything present but unsafe (ownership, mode, links, type, content) or that cannot be
+    inspected (``EACCES``, ``ELOOP``, ``ENOTDIR``, ...) raises.
     """
     if not PLATFORM_SUPPORTED:
         return False
@@ -525,19 +528,24 @@ def read_image_marker(root: str, *, owner_uid: int, worker_uid: int) -> bool:
         if anchor is None:
             raise _marker_error(f"anchor {root!r} does not exist")
         held.append(anchor)
-        _check_marker_dir(anchor, owner_uid, root)
+        labels = [root]
         for part in _MARKER_PARTS[:-1]:
             fd = _open_marker_entry(part, dir_flags, held[-1])
             if fd is None:
                 return False
             held.append(fd)
-            _check_marker_dir(fd, owner_uid, part)
+            labels.append(part)
         marker = _open_marker_entry(
             _MARKER_PARTS[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, held[-1]
         )
         if marker is None:
             return False
         held.append(marker)
+        # The marker exists: now every directory above it must be trustworthy. Confirmed absence
+        # (a missing component above) returned host before this point, whatever the directories'
+        # ownership or mode; anything we could not inspect raised in _open_marker_entry.
+        for dir_fd, label in zip(held, labels, strict=False):
+            _check_marker_dir(dir_fd, owner_uid, label)
         info = os.fstat(marker)
         if not stat.S_ISREG(info.st_mode):
             raise _marker_error("is not a regular file")

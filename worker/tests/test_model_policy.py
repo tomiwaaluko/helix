@@ -122,6 +122,96 @@ def test_absent_marker_is_host_at_any_depth(marker_root: Path, tmp_path: Path) -
     assert _probe(marker_root) is False
 
 
+def _chain(marker_root: Path) -> list[Path]:
+    return [
+        marker_root,
+        marker_root / "opt",
+        marker_root / "opt" / "helix",
+        marker_root / "opt" / "helix" / "policy",
+    ]
+
+
+@needs_posix
+@pytest.mark.parametrize("mode", [0o775, 0o777])
+@pytest.mark.parametrize("depth", [0, 1, 2, 3])
+def test_a_confirmed_absent_marker_under_a_writable_ancestor_is_host(
+    marker_root: Path, depth: int, mode: int
+) -> None:
+    # A developer box often has a group-writable /opt (or a writable /opt/helix): no marker there
+    # is the normal host case and must not turn into an error.
+    _chain(marker_root)[depth].chmod(mode)
+    assert _probe(marker_root) is False
+    # Same with the tree cut short below the writable directory.
+    for directory in reversed(_chain(marker_root)[depth + 1 :]):
+        directory.rmdir()
+        assert _probe(marker_root) is False
+
+
+@needs_posix
+def test_a_confirmed_absent_marker_under_foreign_owned_ancestors_is_host(
+    marker_root: Path,
+) -> None:
+    assert _probe(marker_root, owner_offset=1, worker_offset=2) is False
+
+
+@needs_posix
+@pytest.mark.parametrize("depth", [0, 1, 2, 3])
+def test_a_present_marker_under_a_writable_ancestor_is_still_rejected(
+    marker_root: Path, depth: int
+) -> None:
+    _chain(marker_root)[depth].chmod(0o775)
+    assert _probe(marker_root) is False
+    _write_marker(marker_root)
+    with pytest.raises(mp.ModelPolicyError, match="writable"):
+        _probe(marker_root)
+    _chain(marker_root)[depth].chmod(0o755)
+    assert _probe(marker_root) is True
+
+
+@needs_posix
+def test_a_present_marker_under_foreign_owned_ancestors_is_still_rejected(
+    marker_root: Path,
+) -> None:
+    _write_marker(marker_root)
+    with pytest.raises(mp.ModelPolicyError, match="owned"):
+        _probe(marker_root, owner_offset=1, worker_offset=2)
+
+
+@needs_posix
+def test_an_uninspectable_marker_path_fails_closed(marker_root: Path, tmp_path: Path) -> None:
+    helix = marker_root / "opt" / "helix"
+    # A dangling symlink is not confirmed absence.
+    (helix / "policy").rmdir()
+    os.symlink(tmp_path / "does-not-exist", helix / "policy")
+    with pytest.raises(mp.ModelPolicyError):
+        _probe(marker_root)
+    (helix / "policy").unlink()
+    (helix / "policy").mkdir()
+    (helix / "policy").chmod(0o755)
+    # A regular file where a directory belongs is not confirmed absence either.
+    (helix / "policy").rmdir()
+    (helix / "policy").write_text("x")
+    with pytest.raises(mp.ModelPolicyError):
+        _probe(marker_root)
+    (helix / "policy").unlink()
+    (helix / "policy").mkdir()
+    (helix / "policy").chmod(0o755)
+    assert _probe(marker_root) is False
+
+
+@needs_posix
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can open anything")
+def test_a_marker_directory_that_cannot_be_searched_fails_closed(marker_root: Path) -> None:
+    policy = marker_root / "opt" / "helix" / "policy"
+    _write_marker(marker_root)
+    policy.chmod(0o000)
+    try:
+        with pytest.raises(mp.ModelPolicyError, match="cannot open"):
+            _probe(marker_root)
+    finally:
+        policy.chmod(0o755)
+
+
 @needs_posix
 def test_a_root_owned_read_only_marker_is_accepted(marker_root: Path) -> None:
     _write_marker(marker_root)
