@@ -90,16 +90,18 @@ needs_bash = pytest.mark.skipif(not BASH, reason="needs bash")
 
 
 def run_script(tmp_path: Path, fake_bin: dict[str, str], *args: str, python: str | None = None):
+    """Run netless.sh with a PATH that holds only the fakes and `dirname`: nothing else on the
+    host (a real `unshare`, say) can leak into the decision under test."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    real = shutil.which("dirname")
+    assert real, "dirname is needed by the script"
+    fake_bin = {"dirname": f'exec "{Path(real).as_posix()}" "$@"\n', **fake_bin}
     for name, body in fake_bin.items():
         f = bindir / name
         f.write_text("#!/bin/sh\n" + body)
         f.chmod(f.stat().st_mode | stat.S_IXUSR)
-    env = {
-        "PATH": f"{bindir.as_posix()}{os.pathsep}{Path(BASH or 'bash').parent.as_posix()}",
-        "HOME": str(tmp_path),
-    }
+    env = {"PATH": bindir.as_posix(), "HOME": str(tmp_path)}
     if python is not None:
         env["HELIX_PACKGEN_PYTHON"] = python
     return subprocess.run(

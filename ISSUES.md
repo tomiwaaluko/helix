@@ -25,6 +25,55 @@
 
 ## Local sandbox
 
+### `/sys/class/net` inside `unshare --net` still lists the host's interfaces
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** The first isolation check in the generator ran in a fresh network namespace
+  and still reported `interface eth0 is present`.
+- **Root cause:** sysfs shows the network namespace it was mounted in, not the reader's.
+  `/proc/net/*` follows the reading process (`/proc/self/net`), so it is the right witness.
+- **Fix:** `packenv.netless_problems` reads `/proc/net/dev`, `route` and `ipv6_route`; no
+  packet is ever sent to test isolation (a misconfigured namespace would otherwise be where
+  the probe leaks).
+- **Guard:** `test_packenv.py` (fake proc trees) and the real `netless.sh` run
+  (`packgen.py netcheck`: `NETLESS ok` inside, refusal outside).
+- **Watch for:** any new isolation check based on `/sys/class/net`.
+
+### `retrieval_recall@10` read 0.5 for every question: top_k=10 per subquery truncates the union
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** The first generated eval had `retrieval_recall@10 = 0.5` on all 21 questions.
+- **Root cause:** `deep_research` retrieves `top_k=10` per subquery and the scorer takes the
+  first 10 ids of the union. With two subqueries the second hop's documents always fall
+  beyond position 10, so the metric is capped by construction.
+- **Fix:** the pack uses `top_k=5` per subquery (union of at most 10), so the scorer sees every
+  retrieved document and recall reflects retrieval (0.5 or 1.0). The app is unchanged.
+- **Guard:** `test_pack_committed.py` checks result lengths (at most 5) and the real harness
+  scores (`test_eval_harness_faithful`); replay recomputes every score.
+- **Watch for:** a new workflow with fan-out whose union is longer than the scorer's k.
+
+### Windows `scandir` entries carry no hard-link count
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** every pack file was reported as having 0 hard links on Windows.
+- **Root cause:** `DirEntry.stat()` on Windows fills `st_nlink` with 0; only `os.lstat` does
+  not.
+- **Fix:** `packtrust.check_entries` calls `os.lstat(entry.path)` (still without following
+  links) for the link count and size.
+- **Guard:** `test_pack_trust.py` (`test_stage_rejects_hardlink` and the happy path run on
+  Windows and Linux).
+- **Watch for:** any `st_nlink` check built on `scandir` stats.
+
+### Container names use hyphens, volume and network names underscores
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review)
+- **Symptom:** a freshness gate that matched `helix-sbx-<run>_` would never see a container,
+  because Compose names containers `<project>-<service>-<n>`.
+- **Fix:** `fresh_target_errors` matches containers by `<project>-`, volumes and networks by
+  `<project>_`, and by both ownership labels, and also looks for containers mounting a project
+  volume.
+- **Guard:** `test_restore_gate.py` (`test_fresh_target_names_containers_with_a_hyphen...`).
+- **Watch for:** reusing `runstate._named` (volumes and networks only) for containers.
 ### nats-server intermittently failed to start: a digit-first token parsed as a number
 
 - **Date / session:** 2026-12-19, Devin (SBX-02)

@@ -1,5 +1,17 @@
 ## Unreleased
 
+- **Sandbox demo data pack `demo-v1` (SBX-03).** `infra/sandbox/packs/demo-v1/` (about 1 MB):
+  420 fictional documents, 24 two-hop questions, 21 `deep_research` runs replayed offline with a
+  scripted model through the real workflow, retriever, disk LLM cache and eval harness, three
+  authored run states (failed, cancelled, running), a 63-event baseline eval, a finetune and an
+  embedding job, the LLM cache and full Postgres and ClickHouse rows. Generation and replay run
+  in a network-denied process (`netless.sh`); replay is 45 cache hits, 0 misses and 0 model or
+  cost calls. `rehearse.sh --pack NAME --pack-commit SHA` restores it once into a provably
+  fresh stack from bytes equal to the pinned reviewed commit's tree, local images only for every
+  compose call, and the verifier's new `pack` phase checks every restored row, one timestamp
+  anchor and exactly zero uncached spend. The smoke seed and its default path are unchanged.
+  New targets: `sandbox-pack`, `sandbox-pack-check`, `sandbox-replay-check`.
+
 - **Sandbox NATS token contract (SBX-02).** Generated secrets now always start with a letter and
   `validate_env` refuses a digit-first `HELIX_NATS_TOKEN`. nats-server parses `$NATS_TOKEN` as a
   config value, so about 7% of random hex tokens (`12e5...`, `7eb9...`) made it exit at startup,

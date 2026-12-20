@@ -148,6 +148,144 @@ namespace with credentials. The orchestrator bearer token never leaves the serve
 proxy. Startup logs of the orchestrator include DSNs, so any log shown from a failed run
 is passed through `verify.py redact`.
 
+## Demo data pack `demo-v1` (SBX-03)
+
+`packs/demo-v1/` is a trusted, repo-generated pack of fictional data for a public read-only
+demo: 420 documents, 24 two-hop questions, 21 `deep_research` runs replayed offline plus three
+runs whose state is authored (failed, cancelled, running), a 63-event baseline eval
+(`sbx03-baseline-v1`, the real harness and scorers), a finetune job and an embedding job, a disk
+LLM cache (45 entries) and full datastore rows. The smoke seed stays the default and is
+byte-identical to SBX-02; a pack is opt-in.
+
+| File | Content |
+|---|---|
+| `manifest.json` | closed schema: ids, `pack_format: 2`, schema version, retrieval profile, run roles, the verifier's expectations |
+| `corpus.jsonl`, `dataset.jsonl` | the fictional world and its questions (gold documents included) |
+| `llm_cache.jsonl` | 24 decompose and 21 synthesize entries, each exactly what `LLMCache.put` writes |
+| `evidence.jsonl` | offline structured evidence per run: subqueries, retrieved ids in order, cache keys, message hash, answer, citations |
+| `postgres.sql`, `clickhouse.sql` | INSERT statements only; every instant is `__SBX_RESTORE_ANCHOR__` minus an offset |
+| `restore_expect.json` | every expected row of both stores |
+| `digests.json` | SHA-256 and size of the other files |
+
+**What is real and what is authored.** Replayed runs go through the real workflow, hybrid
+retriever (in-memory Qdrant, BM25, RRF), cache and harness; only the model is scripted
+(`helix-sandbox/synthetic-v1`, cost 0) and the encoder (16-dimensional hashed bag of words) and
+reranker (query-word overlap) are deterministic stand-ins. The retrieval profile
+`sbx03-hash16-bm25-overlap-v1` is pinned: a qdrant-client or rank_bm25 upgrade that changes a
+ranking fails `make sandbox-pack-check`, and the answer is a new pack (`demo-v2`), not an edit.
+Scores are the harness's own, unrounded. The remote-shape rows (one `root` task per run,
+`{"result": str(answer)}` output, failed runs with `error {"message":"task failed"}`, the
+original message on the attempt row, a running run whose root task is `ready` with 0 attempts)
+follow `internal/store` and `remote_engine.py`; the three authored runs, the finetune job and the
+embedding job are labelled `authored` in the manifest and their rows. `top_k` is 5 per
+subquery so the union fits `retrieval_recall@10`.
+
+### Daemon-free checks
+
+| Command | Needs | Proves |
+|---|---|---|
+| `make sandbox-check` | Python 3.12, pytest, docker CLI (renders only) | unit tests, the committed pack's static checks (allowlist, caps, SQL grammar, SQL against `restore_expect`, cache keys recomputed from the prompts, bookkeeping) and 31 static checks. **Daemon-free**, not Docker-free: it runs `docker compose config`. |
+| `make sandbox-pack-check` | Linux or WSL, the staged worker environment | the generator and replay tests, then `PACK files=9 ... byte_identical=true`: a fresh generation equals the committed bytes |
+| `make sandbox-replay-check` | same | `REPLAY hits=45 misses=0 completion_calls=0 cost_calls=0 runs=21+3 profile=sbx03-hash16-bm25-overlap-v1` |
+| `make sandbox-pack` | same | regenerates `packs/demo-v1` |
+
+**Network denied, no egress.** Generation, replay and their tests run through `netless.sh`:
+`unshare --net --map-root-user`, an empty environment and a fresh temporary home. The child
+checks from `/proc/net` that it holds only loopback and no route (it never sends a packet to
+test that), refuses `HELIX_ENV`, `HELIX_LLM_CACHE`, `HELIX_HOLDOUT_UNLOCK`, OTLP, Redis, S3 and
+any `*_API_KEY`, makes `litellm` unimportable and installs an audit hook as a secondary guard.
+Without Linux namespaces or the worker environment `netless.sh` exits 3: there is no
+fallback, and only the generator evidence is blocked (the other checks need none of it).
+
+**Worker environment (one time, isolated, no system change).** Public dependencies only, pinned
+by date: `uv venv --python 3.12 ~/.cache/helix-sbx03/venv` then
+`uv pip install --python ~/.cache/helix-sbx03/venv/bin/python --exclude-newer 2026-12-01T00:00:00Z qdrant-client rank-bm25 aiosqlite httpx pytest`.
+The versions used for the committed pack: qdrant-client 1.20.0, rank-bm25 0.2.2, aiosqlite
+0.22.1, httpx 0.29.0, numpy 2.5.5 (set `HELIX_PACKGEN_PYTHON` to use another interpreter).
+`HELIX_PACKGEN_REQUIRED=1` (set by `make sandbox-pack-check`) turns a missing `helix`,
+`qdrant_client` or `rank_bm25` import into a failure instead of a skip.
+
+### Trust: only the reviewed bytes are ever restored
+
+`rehearse.sh --pack demo-v1 --pack-commit <40-hex sha>` (or `make sandbox-rehearse PACK=demo-v1
+PACK_COMMIT=<sha>`):
+
+1. `run-acquire` validates the name (`^[a-z0-9][a-z0-9-]{0,40}$`), resolves
+   `infra/sandbox/packs/<name>` strictly with no link or junction on the way, and lists the
+   directory without following anything: exactly the nine allowlisted regular files, one hard
+   link each, each within 900,000 bytes and the pack within 3,000,000, all checked before a byte
+   is read.
+2. The commit must be a full 40-hex object id (never a ref), an existing commit and an ancestor
+   of `HEAD`. Each file's git blob id must equal the one in **that commit's tree**. The index is
+   not trusted: staging a change with `git add` does not authorise it. Uncommitted or modified
+   files, and any pack whose committed tree differs from the allowlist, are refused. Generation
+   and the unit tests may use uncommitted fixtures; their SQL is never authorised for a restore.
+3. The bytes are validated (closed manifest schema, UUIDs, eval ids, cache keys, forbidden terms,
+   LF and ASCII only, digests, and every SQL statement parsed against the fixed
+   `INSERT INTO <table> (<columns>)` allowlist), copied once to `.local/runs/<run id>/pack/`
+   (directory 0700, files 0400) and re-read; the run's env file then holds
+   `SANDBOX_PACK_DIR`, `SANDBOX_PACK_DIGEST` and `SANDBOX_PACK_COMMIT`. `validate_env` accepts
+   only this run's own staged directory.
+4. The verifier mounts that directory read-only (`type: bind`, `create_host_path: false`) and
+   `seed` and `live` both repeat the no-follow allowlist and recompute the digest from the mount.
+
+**Local images only.** `--pack` implies `--local-images`, which holds for every compose call, not
+just `up`: an overlay (`compose.local-images.yml`) sets `pull_policy: never` and removes every
+`build` section, `verify.py compose` adds it to each call (including the one-off `tlsgen` and
+verifier runs) and refuses `build`, `pull`, `push` and an `up` without `--no-build --pull never`.
+`image-check` inspects every image through the pinned local endpoint before any compose action
+and prints the image ids as evidence. A missing image stops the run; nothing is pulled.
+
+### One-shot restore into a provably fresh stack
+
+- Before the first compose call, `fresh-target`: no container named `<project>-*`, no volume or
+  network named `<project>_*` (containers are matched by their own hyphenated names), none
+  carrying this run's labels, and no container mounting a project volume.
+- After `up`, `fresh-volumes`: the Postgres, ClickHouse and NATS volumes exist, carry both the run
+  and project labels, and were created at or after the lock's acquisition time.
+- In `seed`, before any write: `schema_migrations` holds exactly one clean row at the pack's
+  schema version (which must be the latest migration); the twelve application tables exist and
+  every one is empty (including the ones the pack never writes, such as `datasets`); ClickHouse
+  has no user table at all. The schema is then applied and compared with the coded column list
+  (itself pinned to the migration file by a test), one restore anchor is chosen
+  (`YYYY-MM-DD HH:MM:SS.mmm`, UTC) and replaces the single token in both files, ClickHouse is
+  written, then Postgres in one transaction. Any failure after the first ClickHouse insert exits 6
+  (`partial restore: target spent; run cleanup and start a fresh run`). A second `seed` on the same
+  stack fails the gate, and `rehearse.sh` also keeps a `seed-attempted` marker. There is no append
+  and no repair.
+- Success prints `RESTORE pg_rows=<n> ch_rows=<m> anchor_ok` and the `restore_expect.json`
+  SHA-256, which must be identical across runs of the same pack.
+
+### The pack phase (`live --phases main`, after `reads`)
+
+Postgres is read with `array_to_json(array_agg(row_to_json(t) ORDER BY id))::text` and parsed whole
+(no `|` splitting), ClickHouse with explicit columns (`toString(cost_usd)`). Against
+`restore_expect.json`: ids, strings, enums, counts, ints, flags and JSON payloads are **exact**;
+eval scores and recalls within 1e-12; Float32 values within 2^-23 relative; NaN never equal;
+`cost_usd` the string `0.000000`. Every instant in both stores must satisfy `value + offset == A`
+for one anchor `A`, to the millisecond, set within the last 15 minutes. Spend is proved apart from
+that: `llm_calls` joins the llm spans one-to-one on `(trace_id, span_id)`, the `cache_hit='false'`
+set is non-empty (an empty set is a failure, nothing measured is not zero), every row and span
+costs zero, and `sum(cost_usd)` is 0. The decoded BFF output of the trace run must equal the
+remote envelope `{"result": str(answer)}` on its own, whatever the database says. Scorer lists are
+compared sorted by scorer and `phase_clickhouse_typed` reads the newest call with an explicit
+`ORDER BY`. With the smoke seed the phase records `format 1: n/a`.
+
+**Two separate claims.** *Replay*: restore the cache into an empty directory and rerun every
+question with both `completion_fn` and `cost_fn` refusing; 42 + 3 hits, 0 misses, 0 calls, and
+answers, evidence order, message hashes and the remote envelope equal the pack's; deleting one
+cache entry raises `CacheMiss` (never `ImportError`). *Spend*: the restored telemetry costs zero
+as above. Neither is evidence about a live model; the pack is limited to the offline retrieval
+profile.
+
+### What needs captain approval
+
+Everything in this section is daemon-free except the rehearsals. `rehearse.sh --local-images`
+(smoke regression), then `rehearse.sh --pack demo-v1 --pack-commit <sha>` twice, each with a fresh
+run id, start private containers from local images only; VM steps (SBX-04 onwards) stay out of
+scope. Expected: every phase passes, `RESTORE ... anchor_ok`, identical restore-expectation
+digests across the two runs, exit 0 and no labelled leftovers.
+
 ## Not done here
 
 Provisioning, public DNS, ACME and certificates from a real CA, systemd units, a public
