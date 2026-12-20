@@ -7,6 +7,13 @@
 #                                                  remove the resources of a finished, kept or
 #                                                  crashed run; the Python side refuses unless it
 #                                                  finds the owning process gone
+#   bash infra/sandbox/rehearse.sh --local-images  no build and no pull, for any compose call; the
+#                                                  images must already exist locally
+#   bash infra/sandbox/rehearse.sh --pack NAME --pack-commit SHA
+#                                                  restore the demo pack NAME once into a fresh
+#                                                  stack. SHA is the full id of the reviewed commit
+#                                                  whose tree the pack must equal byte for byte.
+#                                                  Implies --local-images.
 #
 # Needs Docker Desktop with Linux containers, Python 3.12 and bash. Nothing is published
 # to the host, no host networking is used and no cloud or external endpoint is touched.
@@ -27,15 +34,31 @@ VERIFY=("$PY" "$HERE/verify.py")
 KEEP=0
 DOWN=0
 RUN_ARG=""
+LOCAL_IMAGES=0
+PACK=""
+PACK_COMMIT=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --keep) KEEP=1 ;;
     --down) DOWN=1 ;;
     --run) shift; RUN_ARG="${1:-}" ;;
-    *) echo "usage: rehearse.sh [--keep | --down [--run ID]]" >&2; exit 2 ;;
+    --local-images) LOCAL_IMAGES=1 ;;
+    --pack) shift; PACK="${1:-}" ;;
+    --pack-commit) shift; PACK_COMMIT="${1:-}" ;;
+    *)
+      echo "usage: rehearse.sh [--keep | --down [--run ID]] [--local-images]"            "[--pack NAME --pack-commit SHA]" >&2
+      exit 2
+      ;;
   esac
   shift
 done
+if [ -n "$PACK" ] || [ -n "$PACK_COMMIT" ]; then
+  if [ -z "$PACK" ] || [ -z "$PACK_COMMIT" ]; then
+    echo "--pack and --pack-commit go together: name the reviewed commit to trust" >&2
+    exit 2
+  fi
+  LOCAL_IMAGES=1
+fi
 
 if [ "$DOWN" = 1 ]; then
   HOLDER="$("${VERIFY[@]}" run-status --field run_id)"
@@ -61,7 +84,10 @@ if ! OWNER_INFO="$(sandbox_owner_pid "$(uname -s)" "/proc/$$/winpid" "$$")"; the
   exit 5
 fi
 read -r PID_KIND OWNER_PID <<< "$OWNER_INFO"
-ACQUIRED="$("${VERIFY[@]}" run-acquire --owner-pid "$OWNER_PID" --pid-kind "$PID_KIND" --shell)"
+ACQUIRE=(run-acquire --owner-pid "$OWNER_PID" --pid-kind "$PID_KIND" --shell)
+[ "$LOCAL_IMAGES" = 1 ] && ACQUIRE+=(--local-images)
+[ -n "$PACK" ] && ACQUIRE+=(--pack "$PACK" --pack-commit "$PACK_COMMIT")
+ACQUIRED="$("${VERIFY[@]}" "${ACQUIRE[@]}")"
 eval "$ACQUIRED"
 RUN_DIR="$(dirname "$ENV_FILE")"
 
@@ -91,13 +117,32 @@ LOG="$LOCAL/logs/live-$RUN_ID-$STAMP.log"
 
 "${VERIFY[@]}" preflight --env-file "$ENV_FILE"
 "${VERIFY[@]}" host-ports --env-file "$ENV_FILE" --out "$RUN_DIR/host-ports.before.json"
+if [ "$LOCAL_IMAGES" = 1 ]; then
+  "${VERIFY[@]}" image-check --env-file "$ENV_FILE" | tee "$LOG"
+fi
+if [ -n "$PACK" ]; then
+  "${VERIFY[@]}" fresh-target --env-file "$ENV_FILE" | tee -a "$LOG"
+fi
 
 sbx run --rm -T --no-deps tlsgen
-sbx build verifier
-sbx up -d --build --wait --wait-timeout 600
+if [ "$LOCAL_IMAGES" = 1 ]; then
+  UP=(up -d --no-build --pull never --wait --wait-timeout 600)
+else
+  sbx build verifier
+  UP=(up -d --build --wait --wait-timeout 600)
+fi
+sbx "${UP[@]}"
 sbx exec -T edge nginx -t
-sbx run --rm -T --no-deps verifier seed
-"${VERIFY[@]}" host-audit --env-file "$ENV_FILE" --baseline "$RUN_DIR/host-ports.before.json" | tee "$LOG"
+if [ -n "$PACK" ]; then
+  "${VERIFY[@]}" fresh-volumes --env-file "$ENV_FILE" | tee -a "$LOG"
+  # One restore per stack: the marker makes a second seed attempt refuse, whatever happened.
+  ( set -o noclobber; : > "$RUN_DIR/seed-attempted" ) || {
+    echo "a seed was already attempted for run $RUN_ID; start a fresh run" >&2
+    exit 6
+  }
+fi
+sbx run --rm -T --no-deps verifier seed | tee -a "$LOG"
+"${VERIFY[@]}" host-audit --env-file "$ENV_FILE" --baseline "$RUN_DIR/host-ports.before.json" | tee -a "$LOG"
 sbx run --rm -T --no-deps verifier live --phases main | tee -a "$LOG"
 sbx stop orchestrator
 sbx run --rm -T --no-deps verifier live --phases error-path | tee -a "$LOG"

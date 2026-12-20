@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -29,9 +30,11 @@ import audit
 import procinfo
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+Prepare = Callable[[Path, str], Mapping[str, str]]
 Probe = Callable[[int], procinfo.ProcState]
 
 COMPOSE_FILES = ("infra/compose/docker-compose.yml", "infra/sandbox/compose.sandbox.yml")
+LOCAL_IMAGES_FILE = "infra/sandbox/compose.local-images.yml"
 MIN_COMPOSE = (2, 24, 4)
 RUN_LABEL = "io.helix.sandbox.run"
 PROJECT_LABEL = "com.docker.compose.project"
@@ -55,7 +58,7 @@ def project_name(run_id: str) -> str:
     return f"helix-sbx-{run_id}"
 
 
-def compose_args(env_file: Path | str, project: str) -> list[str]:
+def compose_args(env_file: Path | str, project: str, *, local_images: bool = False) -> list[str]:
     cmd = [
         "docker",
         "compose",
@@ -66,7 +69,7 @@ def compose_args(env_file: Path | str, project: str) -> list[str]:
         "--env-file",
         str(env_file),
     ]
-    for f in COMPOSE_FILES:
+    for f in (*COMPOSE_FILES, *((LOCAL_IMAGES_FILE,) if local_images else ())):
         cmd += ["-f", f]
     return cmd
 
@@ -191,6 +194,22 @@ def read_lock(local: Path) -> dict[str, Any] | None:
     return data
 
 
+def _rmtree(path: Path, *, quiet: bool = False) -> None:
+    """rmtree that also removes the read-only files of a staged pack (Windows refuses them)."""
+
+    def force(func: Callable[[str], object], target: str, _exc: BaseException) -> None:
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        func(target)
+
+    if not path.exists():
+        return
+    try:
+        shutil.rmtree(path, onexc=force)
+    except OSError:
+        if not quiet:
+            raise
+
+
 def _write_private(path: Path, text: str) -> None:
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -204,6 +223,8 @@ def acquire(
     *,
     probe: Probe = procinfo.probe_process,
     platform: str = sys.platform,
+    prepare: Prepare | None = None,
+    local_images: bool = False,
 ) -> Run:
     """Take exclusive ownership of the sandbox, or raise without touching anything.
 
@@ -234,6 +255,10 @@ def acquire(
         run_dir.mkdir(parents=True)
         env = audit.generate_env()
         env["SANDBOX_RUN_ID"] = run_id
+        if local_images:
+            env["SANDBOX_LOCAL_IMAGES"] = "1"
+        if prepare is not None:
+            env.update(prepare(run_dir, run_id))
         _write_private(run_dir / "sandbox.env", audit.render_env(env))
         owner = {
             "run_id": run_id,
@@ -244,7 +269,7 @@ def acquire(
         }
         _write_private(run_dir / "owner.json", json.dumps(owner))
     except BaseException:
-        shutil.rmtree(run_dir, ignore_errors=True)
+        _rmtree(run_dir, quiet=True)
         _lock_path(local).unlink(missing_ok=True)
         raise
     return Run(run_id, token, run_dir / "sandbox.env", endpoint)
@@ -494,6 +519,6 @@ def _cleanup_locked(
         (run_dir / "owner.json").write_text(json.dumps(owner))
         return errors
 
-    shutil.rmtree(run_dir)
+    _rmtree(run_dir)
     _lock_path(local).unlink(missing_ok=True)
     return []

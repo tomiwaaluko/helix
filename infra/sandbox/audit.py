@@ -36,6 +36,8 @@ EXPECTED_SERVICES = frozenset(
 SHARED_NS_SERVICES = frozenset({"edge", "web", "orchestrator", "verifier"})
 MIN_SECRET_LEN = 32
 LETTER_FIRST_SECRETS = frozenset({"HELIX_NATS_TOKEN"})
+PACK_ENV_KEYS = ("SANDBOX_PACK_DIR", "SANDBOX_PACK_DIGEST", "SANDBOX_PACK_COMMIT")
+PACK_DIR_FMT = "./infra/sandbox/.local/runs/{run_id}/pack"
 MANIFEST_KEYS = (
     "pack",
     "synthetic",
@@ -136,6 +138,37 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
             ports.append(int(raw))
     if len(ports) == 2 and ports[0] == ports[1]:
         errors.append("SANDBOX_HTTPS_PORT and SANDBOX_HTTP_PORT must differ")
+    return errors + pack_env_errors(env)
+
+
+def pack_env_errors(env: Mapping[str, str]) -> list[str]:
+    """A pack may only come from this run's own staged directory, pinned to a reviewed commit.
+
+    The host env file carries all three of DIR, DIGEST and COMMIT (and local images only); the
+    verifier container sees just the digest of what it mounted. A pack directory anywhere else,
+    or one without its digest and commit, is refused.
+    """
+    errors: list[str] = []
+    present = [k for k in PACK_ENV_KEYS if env.get(k)]
+    digest = env.get("SANDBOX_PACK_DIGEST", "")
+    if digest and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        errors.append("SANDBOX_PACK_DIGEST: must be a sha256 hex digest")
+    local = env.get("SANDBOX_LOCAL_IMAGES", "")
+    if local not in ("", "1"):
+        errors.append("SANDBOX_LOCAL_IMAGES: must be 1 or unset")
+    host = bool(env.get("SANDBOX_PACK_DIR") or env.get("SANDBOX_PACK_COMMIT"))
+    if host:
+        if len(present) != len(PACK_ENV_KEYS):
+            errors.append(
+                "SANDBOX_PACK_DIR, SANDBOX_PACK_DIGEST and SANDBOX_PACK_COMMIT go together"
+            )
+        want = PACK_DIR_FMT.format(run_id=env.get("SANDBOX_RUN_ID", ""))
+        if env.get("SANDBOX_PACK_DIR") != want:
+            errors.append(f"SANDBOX_PACK_DIR: must be exactly {want} (this run's staged copy)")
+        if not re.fullmatch(r"[0-9a-f]{40}", env.get("SANDBOX_PACK_COMMIT", "")):
+            errors.append("SANDBOX_PACK_COMMIT: must be a full 40-hex reviewed commit")
+        if local != "1":
+            errors.append("a pack run must use local images only (SANDBOX_LOCAL_IMAGES=1)")
     return errors
 
 

@@ -217,6 +217,7 @@ services:
       HELIX_CH_PASSWORD: ${HELIX_CH_PASSWORD:?set HELIX_CH_PASSWORD in the sandbox env file}
       HELIX_NATS_TOKEN: ${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}
       HELIX_API_TOKEN: ${HELIX_API_TOKEN:?set HELIX_API_TOKEN in the sandbox env file}
+      SANDBOX_PACK_DIGEST: ${SANDBOX_PACK_DIGEST:-}
     volumes:
       - ./infra/sandbox/verify.py:/sandbox/verify.py:ro
       - ./infra/sandbox/audit.py:/sandbox/audit.py:ro
@@ -224,7 +225,17 @@ services:
       - ./infra/sandbox/ignore.py:/sandbox/ignore.py:ro
       - ./infra/sandbox/runstate.py:/sandbox/runstate.py:ro
       - ./infra/sandbox/procinfo.py:/sandbox/procinfo.py:ro
-      - ./infra/sandbox/seed:/sandbox/seed:ro
+      - ./infra/sandbox/canonical.py:/sandbox/canonical.py:ro
+      - ./infra/sandbox/packsql.py:/sandbox/packsql.py:ro
+      - ./infra/sandbox/packtrust.py:/sandbox/packtrust.py:ro
+      # The seed pack: the smoke seed by default, or this run's own staged copy of a reviewed
+      # demo pack. Never created by compose, always read-only, digest-checked by the verifier.
+      - type: bind
+        source: ${SANDBOX_PACK_DIR:-./infra/sandbox/seed}
+        target: /sandbox/seed
+        read_only: true
+        bind:
+          create_host_path: false
       - ./migrations:/migrations:ro
       - tls_ca:/etc/helix-ca:ro
     <<: *hardened

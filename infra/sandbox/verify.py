@@ -45,6 +45,7 @@ from urllib.parse import urlsplit
 
 import audit
 import ignore
+import packtrust
 import runstate
 import wire
 from runstate import SandboxError
@@ -156,6 +157,30 @@ def project_of(env_file: Path, default: str | None = None) -> str:
     raise SandboxError(f"{env_file}: SANDBOX_RUN_ID missing or malformed")
 
 
+def local_images_enabled(env_file: Path) -> bool:
+    """A run is local-images-only when its own env file says so (every pack run does)."""
+    if not env_file.is_file():
+        return False
+    return audit.parse_env(env_file.read_text()).get("SANDBOX_LOCAL_IMAGES") == "1"
+
+
+def check_local_images_args(args: Sequence[str]) -> None:
+    """In a local-images run no compose call may build or pull: `up` must say so, and `build`,
+    `pull` and `push` are refused outright. One-off `run` calls (tlsgen, verifier) are covered
+    by the overlay file (`pull_policy: never`, no build section) that every call gets."""
+    sub = runstate.compose_subcommand(args)
+    if sub in ("build", "pull", "push"):
+        raise SandboxError(f"compose {sub} is refused: this run uses local images only")
+    if "--build" in args:
+        raise SandboxError("--build is refused: this run uses local images only")
+    if sub == "up":
+        pulls_never = any(
+            a == "--pull" and b == "never" for a, b in zip(args, args[1:], strict=False)
+        )
+        if "--no-build" not in args or not pulls_never:
+            raise SandboxError("compose up needs --no-build --pull never in a local-images run")
+
+
 def run_compose(
     env_file: Path,
     args: Sequence[str],
@@ -179,8 +204,11 @@ def run_compose(
     else:
         env = runstate.scrubbed_env(os.environ)
     project = project_of(env_file, None if validate else STATIC_PROJECT)
+    local = local_images_enabled(env_file)
+    if local:
+        check_local_images_args(args)
     return subprocess.run(
-        runstate.compose_args(env_file, project) + list(args),
+        runstate.compose_args(env_file, project, local_images=local) + list(args),
         cwd=repo_root(),
         env=env,
         capture_output=capture,
@@ -218,15 +246,48 @@ def check_pid_kind(pid_kind: str, platform: str) -> None:
         raise SandboxError("pid kind winpid is only valid on Windows; refusing")
 
 
+def pack_preparer(pack: str, commit: str) -> runstate.Prepare:
+    """Stage the pack from the reviewed commit into the run directory, then name it in the env."""
+
+    def prepare(run_dir: Path, run_id: str) -> dict[str, str]:
+        try:
+            staged = packtrust.stage_pack(repo_root(), pack, commit, run_dir / "pack")
+        except (packtrust.TrustError, OSError) as e:
+            raise SandboxError(f"pack {pack!r} is not trusted: {e}") from None
+        return {
+            "SANDBOX_PACK_DIR": audit.PACK_DIR_FMT.format(run_id=run_id),
+            "SANDBOX_PACK_DIGEST": staged.digest,
+            "SANDBOX_PACK_COMMIT": staged.commit,
+            "SANDBOX_LOCAL_IMAGES": "1",
+        }
+
+    return prepare
+
+
 def cmd_run_acquire(
-    owner_pid: int, shell: bool, pid_kind: str, platform: str = sys.platform
+    owner_pid: int,
+    shell: bool,
+    pid_kind: str,
+    platform: str = sys.platform,
+    *,
+    pack: str | None = None,
+    pack_commit: str | None = None,
+    local_images: bool = False,
 ) -> int:
     errors = audit.holdout_errors(os.environ)
     if errors:
         raise SandboxError("; ".join(errors))
     check_pid_kind(pid_kind, platform)
+    if (pack is None) != (pack_commit is None):
+        raise SandboxError("--pack and --pack-commit go together (the reviewed commit to trust)")
     endpoint, source = runstate.resolve_endpoint(os.environ, host_runner)
-    run = runstate.acquire(local_dir(), owner_pid, endpoint)
+    run = runstate.acquire(
+        local_dir(),
+        owner_pid,
+        endpoint,
+        prepare=pack_preparer(pack, pack_commit) if pack and pack_commit else None,
+        local_images=local_images or pack is not None,
+    )
     if shell:
         print(f"RUN_ID={shlex.quote(run.run_id)}")
         print(f"ENV_FILE={shlex.quote(run.env_file.as_posix())}")
@@ -1431,6 +1492,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--owner-pid", type=int, required=True)
     s.add_argument("--pid-kind", choices=("winpid", "native"), required=True)
     s.add_argument("--shell", action="store_true")
+    s.add_argument("--pack", default=None)
+    s.add_argument("--pack-commit", default=None)
+    s.add_argument("--local-images", action="store_true")
     s = sub.add_parser("run-status")
     s.add_argument("--field", default="run_id")
     s = sub.add_parser("run-cleanup")
@@ -1471,7 +1535,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if ns.cmd == "run-acquire":
-            return cmd_run_acquire(ns.owner_pid, ns.shell, ns.pid_kind)
+            return cmd_run_acquire(
+                ns.owner_pid,
+                ns.shell,
+                ns.pid_kind,
+                pack=ns.pack,
+                pack_commit=ns.pack_commit,
+                local_images=ns.local_images,
+            )
         if ns.cmd == "run-status":
             return cmd_run_status(ns.field)
         if ns.cmd == "run-cleanup":
