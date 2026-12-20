@@ -285,6 +285,24 @@
 
 ## Environment & tooling
 
+### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A)
+- **Symptom:** on a Windows checkout `pytest tests --ignore=tests/integration` fails 4 tests before any
+  change: `test_cli_finetune_full_loop` (canary file hash differs: CRLF vs LF),
+  `test_main_reads_orchestrator_and_nats_from_env` and `test_main_resolves_models_dir_to_absolute`
+  (`Path("/models")` resolves to `C:/models`), `test_normalize_nomic_checkpoint_dedoubles_prefix`
+  (safetensors os error 1224, file still mapped). `mypy --strict helix/` also reports 2 errors on this
+  host's library versions (`rate_limit.py:84`, `train.py` `safe_open`), unrelated to the model policy.
+  `os.open(..., dir_fd=)` and `O_NOFOLLOW` do not exist on Windows.
+- **Root cause:** the suite and CI target Linux; this host has Python 3.14 and newer library versions.
+- **Fix:** none needed for the failures. `model_policy.read_checkpoint` refuses on a platform without
+  `O_NOFOLLOW`/`O_DIRECTORY` and dir-fd opens (`PLATFORM_SUPPORTED`), so strict mode cannot degrade to
+  path-based opens. Its traversal tests skip on Windows; run them on Linux, e.g. through WSL with a
+  stub `helix`/`helix.tools` package (the module imports only the standard library).
+- **Guard:** `test_reading_is_refused_on_platforms_without_nofollow_dir_fd` (runs everywhere).
+- **Watch for:** 46 skipped tests in `test_model_policy.py` on a Windows run. That is not coverage.
+
 ### Windows host: `go test` binaries are intermittently blocked, and golang-migrate rejects `file://C:\...`
 
 - **Date / session:** 2026-12-19, Devin (S1.4)

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Worker model policy for the image (S1.7 phase A).** New `helix/tools/model_policy.py`; `Embedder`, `Reranker` and the trainer's base-model load now go through `load_model`. Host behavior is unchanged unless `HELIX_MODEL_POLICY` is exactly `image-strict-v1` (any other value is an error). In image mode the constructor gets only a fixed baked location plus `trust_remote_code` from the baked spec and `local_files_only=True`, and `HF_HUB_OFFLINE=1` is required. A checkpoint is validated as fixed-schema data before any constructor (descriptor-relative no-follow reads from `HELIX_MODELS_DIR`, regular single-link files, per-file and total read caps, unknown entries rejected) and is never reopened by the loader. The golden checkpoint schema and a checkpoint applier do not exist yet, so every checkpoint load is refused in image mode. No Dockerfile, Makefile or dependency change.
+
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

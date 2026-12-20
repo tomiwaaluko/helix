@@ -5,6 +5,62 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A: worker model policy)
+
+**Timestamp:** 2026-12-20 01:15 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+176b0fa Add image-only model policy for worker model loading (S1.7 phase A)
+```
+```
+On branch t3/worker-model-policy
+Changes not staged for commit:
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+```
+
+**Current task:** phase A only, on 304d906 (this branch was fast-forwarded from the stale 1f435a4 to
+origin/master 304d906 first; no commits of its own were lost). Local only, not pushed.
+
+**What shipped:**
+- `worker/helix/tools/model_policy.py`: `policy_from_env` (unset means host; exactly `image-strict-v1`
+  means strict; any other value raises), `load_model` (host: `constructor(name, **host_kwargs)` as before;
+  image: constructor gets only `BAKED_MODELS[kind].path` + `trust_remote_code` from the baked spec +
+  `local_files_only=True`, and `HF_HUB_OFFLINE=1` is required), `read_checkpoint` (descriptor-relative
+  `O_NOFOLLOW` traversal from `HELIX_MODELS_DIR`, `fstat` regular and `st_nlink == 1`, each schema file read
+  once with per-file and total caps on bytes actually read, unknown entries rejected, JSON shape and
+  safetensors header validated in memory).
+- Hooks: `Embedder._load`, `Reranker._load` and the trainer's base-model load call `load_model`.
+- `GOLDEN_CHECKPOINT_SCHEMA = None` and there is no default `apply_checkpoint`, so every checkpoint load is
+  refused in image mode (before any file is opened, and before the constructor). No trainer format invented.
+
+**Evidence:** new tests are inert (constructor spies, synthetic fixtures with a test-owned schema). Windows:
+`test_model_policy*.py` 57 passed + 46 POSIX-only skipped; full worker suite 376 passed, 46 skipped, 4 failed
+(the same 4 fail on 304d906 without my change, see ISSUES.md "Windows host"). Linux (WSL Ubuntu, pure-stdlib
+runner, no pytest install): `test_model_policy.py` 94 passed, none skipped. Mutants (drop nlink, regular-file,
+no-follow on file/dir/root, actual-read per-file and total caps, size-changed, unknown-entry, O_NONBLOCK,
+validate-before-constructor, constructor-gets-name) each fail a test. `ruff check .` and `ruff format --check .`
+clean; `mypy --strict helix/` shows only the 2 pre-existing errors (`rate_limit.py:84`, `train.py` safe_open).
+Not run: `make lint` (holdout checksum), `make test` (Go/web), anything with Docker, network or models.
+
+**What's next (not done here):**
+- Go/web lane: the image must set `HELIX_MODEL_POLICY=image-strict-v1`, `HF_HUB_OFFLINE=1`, an absolute
+  `HELIX_MODELS_DIR`, and bake reviewed models at the provisional `BAKED_MODELS` paths
+  (`/opt/helix/models/nomic-embed-text-v1.5` with its reviewed modeling code and a `config.json` whose
+  `auto_map` points at local files, `/opt/helix/models/bge-reranker-base`). Confirm or change those paths.
+- Later phases: real golden schema from a real trainer output, an `apply_checkpoint` (state-dict from the
+  validated bytes), artifact lock, serving extraction in `embedder_resolver._checkpoint_dir`.
+
+**Open questions / gotchas:**
+- The brief's design document was not in the repo or the task, so marker name/value, env requirements,
+  baked paths and the `FileSpec` kinds are my reading of it; rename freely, tests parametrize on constants.
+- `serving/<job_id>` extraction (`embedder_resolver`) and `promote.py` still pass absolute checkpoint dirs
+  to `Embedder`; in image mode those now hit the refusal above until the golden schema lands.
+- Strict mode opens `HELIX_MODELS_DIR` itself with `O_NOFOLLOW`; a symlinked models dir is refused.
+- On Windows the traversal tests skip; run them on Linux (see ISSUES.md).
+
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
 
 **Timestamp:** 2026-12-19 20:05 EST
