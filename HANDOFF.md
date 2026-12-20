@@ -5,6 +5,46 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 final review changes: volumes, pid, Link, DSN)
+
+**Timestamp:** 2026-12-19 21:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+32db897 Address SBX-02 final review: label-validated volume deletion, DWORD pid, exact Link targets, DSN check
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** changes requested after the live 101+4 pass. No Docker start, no push; the
+captain's files under `infra/sandbox/.local/` were not touched.
+
+**What shipped:** `compose down` has no `-v`; volumes and leftover networks are deleted by exact
+name only after separate run-label and project-label listings both contain them; a volume or
+network at a `helix-sbx-<id>_*` name lacking either label blocks cleanup before `down`, is never
+deleted, and is reported if it shows up later. Owner pids are bounded to a Windows DWORD in
+`valid_pid` and `probe_process`. `Link` targets are cut exactly at `<...>` (nested and terminal
+parentheses kept) before the fragment is removed. `find_dsns` detects DSNs and internal endpoints
+without credentials and feeds the disclosure and error-path phases.
+
+**Evidence:** `make sandbox-check` 502 passed plus 29 static checks; `ruff` clean; `mypy --strict`
+clean on win32 and linux; two mutation rounds (about 20 mutants) over these guards; the survivors of the first
+round (quoted-parameter, foreign-origin, link-error, internal-URL cases) got tests and were
+re-run and caught.
+
+**What's next:** rerun the rehearsal. Expect the same 101+4; cleanup should now report volumes it
+deleted by name and leave nothing.
+
+**Open questions / gotchas:**
+- A volume you created by hand at `helix-sbx-<id>_*` without labels now blocks cleanup instead of
+  being deleted; remove it yourself.
+- `find_dsns` also flags internal `host:port` text (`postgres:5432`, `nats:4222`, ...) and
+  `http(s)://` URLs to the datastore service names; it is not a general URL scanner.
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 live-run fixes: foreign Host 421, tls_ca cleanup)
 
 **Timestamp:** 2026-12-19 20:38 EST
