@@ -5,6 +5,66 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 Code) → captain (S1.5: finalize finetune tasks from stored linkage)
+
+**Timestamp:** 2026-12-19 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+2220b89 fix: finalize finetune tasks from stored linkage in one transaction (S1.5)
+```
+```
+On branch t3/finalize-embedding-outcomes
+nothing to commit, working tree clean
+```
+
+**Current task:** S1.5 from `origin/master` 304d906 (the worktree branch was 59 commits behind and
+carried no work, so it was fast-forwarded). Local only: not pushed, no PR.
+
+**What shipped:**
+- `internal/store/finalize.go` (new): `planFinalization` turns the raw status and output into a
+  plan; `embeddingOutcomeStatus` maps `promoted|archived|no_failures|no_triplets` to themselves
+  and anything else (incl. empty) to `done`; `FinalizeFinetuneJob` is one transaction: run lock,
+  task lock (`lockRunAndTask`, S1.4 order), finetune job, embedding job, both found through
+  task -> run -> `finetune_jobs.run_id` -> `embedding_jobs.finetune_job_id`, never `output_json.job_id`.
+- Finetune job: status = raw outcome (`done` when empty), `outcome` raw, as before; written only
+  while `pending|mining|training|promoting`. Embedding job: written only while in flight.
+  Failed task: both `failed`, `metrics.reached_evaluating` = (status was `evaluating`), metrics kept.
+- `internal/store/finetune.go`: canary count also counts a failed finetune job whose embedding job
+  is `failed` with `reached_evaluating = true`, alongside legacy `evaluating`.
+- `internal/grpc/server.go`: `CompleteTask` calls only `FinalizeFinetuneJob`, only for `accepted`;
+  it no longer parses the output or calls `UpdateEmbeddingJobOutcome` (still on the store, unused
+  by the server). A failing write is logged, completion still `accepted`; S5.2 reconciles.
+- Docs: CHANGELOG, ISSUES.md (new trap entry, canary note), `docs/api.md`, `docs/data-model.md`.
+
+**Evidence:** `gofmt -l .` empty; `go build ./...`, `go vet ./...` and `go vet -tags integration ./...`
+clean; `go test -c -tags integration ./internal/store` compiles. `go test ./cmd/... ./internal/...
+./gen/...` green except `internal/minio`, blocked by the host's Application Control policy on every
+retry (package untouched). New no-DB tests (`internal/store/finalize_test.go`, 9 tests) and the 7 new
+rewritten server tests pass; a mutation (embedding outcome passed through instead of `done`) made
+2 store tests fail. TDD red for the server tests was a compile failure against the old interface.
+**The new integration tests in `finalize_integration_test.go` (15 tests) have never run:** no
+Postgres on this host and the tagged test binary was blocked by Application Control on all retries,
+so the SQL is checked by review and `vet` only. Captain: run
+`HELIX_TEST_DATABASE_URL=... go test -tags integration ./internal/store/... -run 'Finalize|Cancel|Canary|Submit|Late|Finalizer' -v`
+(also `-count=3` on `ConcurrentCompletionCancelAndCheckpoint` and `ConcurrentDuplicate`).
+
+**What's next:** run the integration tests on the live DB; S5.2 (durable reconciliation of a
+finalization that failed after the completion committed, plus the undispatched-task gap), S5.3.
+
+**Open questions / gotchas:**
+- Behaviour tightening to review: the embedding job is now written only while in flight and the
+  finetune job only while `pending|mining|training|promoting`; a succeeded task with no output
+  (or JSON `null`) and any status other than succeeded/failed write nothing. Previously a missing
+  `job_id` in the output skipped finalization; now a finetune run's succeeded task with any
+  object output finalizes (`done` when no outcome).
+- An unrecognised outcome string is stored as the finetune job's status and outcome (unchanged
+  behaviour) and counts as a canary use; its embedding job is `done`.
+- Windows host: test binaries are intermittently blocked (ISSUES.md "Windows host"); the
+  integration-tagged store binary was blocked every time here.
+
+---
+
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
 
 **Timestamp:** 2026-12-19 20:05 EST
