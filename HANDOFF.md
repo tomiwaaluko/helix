@@ -5,6 +5,49 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 second review: endpoint, liveness, assets)
+
+**Timestamp:** 2026-12-19 20:08 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+abb2683 Tighten SBX-02: local pipes only, Python-side owner liveness, consistent asset discovery
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** re-review fixes at `b7d5a96`. Still not run live (no Docker daemon call), not
+pushed, no PR. No holdout access, no aggregate lint.
+
+**What shipped:** `validate_endpoint` (Windows: only `npipe:////./pipe/<name>`; elsewhere an
+absolute `unix://` socket; parsed, validated before any command, again in `acquire` and
+`pinned_env`); Docker CLI 29.4.3 precedence kept and re-verified. `procinfo.py` plus recorded
+owner pid and start time: `run-cleanup --recover` decides liveness in Python (the shell no
+longer asserts it, rehearse.sh passes the Windows pid), token cleanup is unchanged, all cleanups
+share one OS file lock. One asset extractor for markup, `Link` headers, flight data and CSS,
+including `.otf`, with the exact query fetched and only the fragment dropped. Bug fix found
+along the way: the verifier container did not mount `runstate.py`, `ignore.py` or `procinfo.py`.
+
+**Evidence:** `make sandbox-check` 318 passed plus 29 static checks; `ruff` clean; `mypy --strict`
+clean for both `--platform win32` and `--platform linux`; a 17-case mutation pass over the new
+guards killed 15 at first, a new `remember_page` test then killed the Link-header wiring one, and
+the last survivor is the `fcntl` branch, which cannot execute on this Windows host.
+The locking, liveness and endpoint tests use real local processes and files only.
+
+**What's next:** captain runs `bash infra/sandbox/rehearse.sh` after the promotion run; then push
+and PR. Live-only risks: the apt install in the verifier image, `compose build verifier`,
+`/proc/$$/winpid` on your Git Bash, and the POSIX lock and `/proc` branches (untested on this host).
+
+**Open questions / gotchas:**
+- A run whose owner cannot be identified at `run-acquire` is refused up front; a crashed run whose
+  owner liveness later reads as unknown can only be recovered by its token or by hand.
+- `--recover` while the owner is alive, unknown or inconsistent is refused by design.
+- The `fcntl` and POSIX `procinfo` paths are covered by the same tests but only run on Linux/macOS.
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 review round: ownership, pinning, build context)
 
 **Timestamp:** 2026-12-19 19:52 EST
