@@ -517,3 +517,11 @@ def test_real_checkout_snapshot_is_exactly_the_head_tree_under_the_roots(tmp_pat
         rules = dockerignore.parse_rules((ROOT / f"{dockerfile}.dockerignore").read_text())
         assert any(dockerignore.included(f, rules) for f in files)
         assert not [f for f in files if f.startswith(("evals/", "data/", "worker/", ".git/"))]
+
+
+@pytest.mark.parametrize("name", ["stray_dir", "cmd/extra_empty_dir", "infra/docker/nested/empty"])
+def test_an_archive_directory_the_commit_does_not_imply_is_refused(tmp_path, name):
+    proc, _, calls = run_forged(
+        tmp_path, passthrough(lambda: member(name + "/", None, tarfile.DIRTYPE))
+    )
+    assert_refused(proc, calls, "director")

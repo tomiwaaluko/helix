@@ -82,6 +82,15 @@ case "$cmd" in
       esac
       shift
     done
+    if [ -z "$id" ] && [ -n "$lab" ]; then
+      n=$(( $(cat "$FAKE_STATE/_psl" 2>/dev/null || echo 0) + 1 ))
+      echo "$n" > "$FAKE_STATE/_psl"
+      [ "${FAKE_PS_FAIL:-}" != always ] || { echo "daemon busy" >&2; exit 1; }
+      [ "$n" -gt "${FAKE_PS_FAIL_FIRST:-0}" ] || { echo "daemon busy" >&2; exit 1; }
+      [ "$n" -gt "${FAKE_PS_DELAY:-0}" ] || exit 0
+    elif [ -n "$id" ] && [ -n "${FAKE_PS_ID_FAIL_FIRST:-}" ] && [ ! -e "$FAKE_STATE/_psid" ]; then
+      : > "$FAKE_STATE/_psid"; echo "daemon busy" >&2; exit 1
+    fi
     for f in "$FAKE_STATE"/[0-9a-f]*[0-9a-f]; do
       [ -f "$f" ] || continue
       cid=$(basename "$f")
@@ -450,3 +459,87 @@ def test_zero_or_malformed_deadlines_are_rejected_before_any_docker_call(tmp_pat
     assert proc.returncode != 0
     assert var in proc.stderr and "positive integer" in proc.stderr
     assert calls == []
+
+
+def listings(calls: list[str]) -> list[str]:
+    """Run-label discovery calls: a docker ps filtered by label only, never by container ID."""
+    return [c for c in calls if c.startswith("docker ps") and "label=" in c and "id=" not in c]
+
+
+def run_label(proc: subprocess.CompletedProcess) -> str:
+    m = re.search(r"run id: ([0-9a-f]{16})", proc.stdout)
+    assert m, proc.stdout
+    return f"{LABEL_KEY}={m.group(1)}"
+
+
+LABEL_KEY = "io.helix.image-smoke"
+
+
+def assert_recovered(proc, calls, tmp_path):
+    ids = created_ids(calls, tmp_path)
+    assert len(ids) == 1, "the fake created exactly one container behind the failed reply"
+    assert marked_removed(tmp_path) == ids
+    rm_at = calls.index(f"docker rm -f {ids[0]}")
+    assert any(
+        c.startswith("docker ps") and f"id={ids[0]}" in c and f"label={LABEL_KEY}=" in c
+        for c in calls[:rm_at]
+    ), "the per-ID ownership check must precede the removal of a recovered container"
+    assert "UNCONFIRMED" not in proc.stderr
+
+
+def test_a_transient_listing_failure_is_retried_and_the_container_recovered(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_CREATE_AMBIGUOUS="1", FAKE_PS_FAIL_FIRST="1")
+    assert proc.returncode != 0, "the failed create still fails the run"
+    assert len(listings(calls)) == 2, "one failed listing, one that succeeds"
+    assert_recovered(proc, calls, tmp_path)
+
+
+def test_a_persistent_listing_failure_is_bounded_and_reported_by_run_label(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_CREATE_AMBIGUOUS="1", FAKE_PS_FAIL="always")
+    assert proc.returncode != 0
+    assert len(listings(calls)) == 3, "discovery stays inside the bounded cleanup budget"
+    assert "UNCONFIRMED" in proc.stderr
+    assert f"docker ps -a --filter label={run_label(proc)}" in proc.stderr
+    assert not [c for c in calls if c.startswith("docker rm")], "nothing unverified is removed"
+
+
+def test_a_listing_failure_after_a_clean_run_is_still_surfaced(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_PS_FAIL="always")
+    assert proc.returncode != 0
+    assert "UNCONFIRMED" in proc.stderr
+    assert len(listings(calls)) == 3
+
+
+def test_delayed_visibility_is_polled_until_the_container_appears(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_CREATE_AMBIGUOUS="1", FAKE_PS_DELAY="2")
+    assert proc.returncode != 0
+    assert len(listings(calls)) == 3, "two empty listings, then the container is visible"
+    assert_recovered(proc, calls, tmp_path)
+
+
+def test_visibility_beyond_the_budget_is_reported_not_assumed_absent(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_CREATE_AMBIGUOUS="1", FAKE_PS_DELAY="10")
+    assert proc.returncode != 0
+    assert len(listings(calls)) == 3
+    assert "UNCONFIRMED" in proc.stderr and f"label={run_label(proc)}" in proc.stderr
+    assert marked_removed(tmp_path) == []
+
+
+def test_a_refused_create_with_nothing_to_find_is_also_reported_as_unconfirmed(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_CREATE_FAIL="1")
+    assert proc.returncode != 0
+    assert len(listings(calls)) == 3
+    assert "UNCONFIRMED" in proc.stderr
+
+
+def test_a_failed_per_id_ownership_check_keeps_the_id_and_is_retried(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_PS_ID_FAIL_FIRST="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ids = created_ids(calls, tmp_path)
+    assert ids and marked_removed(tmp_path) == ids
+
+
+def test_a_clean_run_needs_only_one_listing(tmp_path):
+    proc, calls = run_smoke(tmp_path)
+    assert proc.returncode == 0
+    assert len(listings(calls)) == 1

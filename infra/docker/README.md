@@ -36,7 +36,8 @@ uncommitted or staged edits cannot reach a build. **Commit first if the image mu
 edits**; the script prints the commit it built and a note when the build roots have uncommitted or
 untracked paths. Before docker is called it checks that every tree entry is a regular blob
 (symlinks and submodules are refused), every archive member is a regular file or directory with a
-safe name, and the extracted files match the commit's blob IDs exactly (`core.autocrlf` is
+safe name, the extracted directories are exactly the parents of the commit's files (no extra or
+empty directories), and the extracted files match the commit's blob IDs exactly (`core.autocrlf` is
 neutralised so line-ending conversion cannot change the bytes). Any mismatch, an empty root or a
 missing ignore file stops the build. The temporary directory is removed afterwards.
 
@@ -138,7 +139,13 @@ never builds, pulls, tags, logs in or pushes; containers are created with `--pul
   (`io.helix.image-smoke=<id>`, printed at start). Before removing a container the script checks it
   still carries that label; a mismatch is never removed. A failed or timed-out removal keeps the
   container ID and is retried (3 bounded rounds at exit). If a `create` reply is lost the
-  container is found again by its label and removed. Anything that survives is printed as
+  container is found again by listing the run label: the listing is retried inside the same 3
+  rounds (a transient failure is retried, a container that only becomes visible later is
+  polled for), every container found is still ownership-checked by ID before removal, and if
+  the listing never succeeds, or a lost create is never found, the run prints
+  `UNCONFIRMED: ... check: docker ps -a --filter label=io.helix.image-smoke=<id>` and exits
+  non-zero (a refused create with nothing to find is reported the same way; the command shows
+  whether anything remains). Anything that survives is printed as
   `UNRECOVERED: container <id> ...` with the `docker rm -f` command, and the run exits non-zero
   even if every check passed. Nothing is removed by name or pattern.
 

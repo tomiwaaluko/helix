@@ -12,7 +12,8 @@
 # (a stray .env, data/, evals/), and uncommitted edits cannot reach the build. The result is checked
 # before docker is called: every tree entry must be a regular blob (symlinks and submodules are
 # refused), every archive member must be a regular file or directory with a safe name, and the
-# extracted files must match the commit's blob IDs exactly. Any mismatch stops the build.
+# extracted files must match the commit's blob IDs exactly, and the extracted directories must be
+# exactly the parents of those files. Any mismatch stops the build.
 # The ignore file still applies on top. Needs a Docker daemon with BuildKit for the build itself;
 # DOCKER and GIT override the binaries. Commit first if the image must contain your edits.
 set -euo pipefail
@@ -55,6 +56,8 @@ tr '\0' '\n' <"$work/tree.z" >"$work/tree.txt"
 bad=$(grep -v -E $'^100(644|755) blob [0-9a-f]{40,64}\t' "$work/tree.txt" || true)
 [[ -z $bad ]] ||
   fail "only regular files may be built (symlinks and submodules are refused): $bad"
+bad=$(awk -F'\t' 'NF != 2' "$work/tree.txt")
+[[ -z $bad ]] || fail "a path in commit $commit contains a tab: $bad"
 sed -E $'s/^[0-9]+ blob ([0-9a-f]+)\t(.*)$/\\2\t\\1/' "$work/tree.txt" | LC_ALL=C sort >"$work/expected.txt"
 
 # core.autocrlf would rewrite line endings in the archive; the blobs' bytes are what we verify.
@@ -68,6 +71,14 @@ bad=$(tar -tf "$work/ctx.tar" | grep -E '(^/|(^|/)\.\.(/|$))' || true)
 tar -xf "$work/ctx.tar" -C "$snap" --no-same-owner || fail "could not extract the archive"
 bad=$(find "$snap" ! -type f ! -type d | head -n 3)
 [[ -z $bad ]] || fail "the snapshot holds non-regular files: $bad"
+
+# Exact membership includes directories: only the parents of the commit's files may exist.
+cut -f1 "$work/expected.txt" |
+  awk -F/ '{ p = ""; for (i = 1; i < NF; i++) { p = (p == "" ? $i : p "/" $i); print p } }' |
+  LC_ALL=C sort -u >"$work/expected_dirs.txt"
+(cd "$snap" && find . -mindepth 1 -type d | sed 's|^\./||' | LC_ALL=C sort) >"$work/actual_dirs.txt"
+cmp -s "$work/expected_dirs.txt" "$work/actual_dirs.txt" ||
+  fail "the archive's directories are not exactly the parents of the commit's files: $(diff "$work/expected_dirs.txt" "$work/actual_dirs.txt" | grep '^[<>]' | head -n 5 | tr '\n' ' ')"
 
 (cd "$snap" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"$work/files.txt"
 (cd "$snap" && "$GIT" hash-object --no-filters --stdin-paths <"$work/files.txt") >"$work/hashes.txt"

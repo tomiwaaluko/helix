@@ -38,12 +38,13 @@
 - **Fix:** `make image-*` call `scripts/image_build.sh`, which resolves HEAD once and builds from
   `git archive <commit> -- <paths>` (roots plus the Dockerfile and its ignore file) with `DOCKER_BUILDKIT=1`
   and `core.autocrlf=false`. Before docker runs it requires every tree entry to be a regular blob (symlinks and
-  submodules refused), every archive member to be a regular file or directory with a safe name, and the extracted
-  files to match the commit's blob IDs. Uncommitted edits are not built; the script says so.
+  submodules refused), every archive member to be a regular file or directory with a safe name, the extracted
+  directories to be exactly the parents of the commit's files, and the extracted files to match the commit's blob
+  IDs. Uncommitted edits are not built; the script says so.
 - **Guard:** `infra/docker/test_build.py` runs the real wrapper against a fake `docker` in throwaway repos and on
   this checkout: no untracked or ignored files, a tracked path replaced by a directory, a symlinked parent,
   staged-only and working-tree edits, `core.autocrlf=true`, symlink and submodule entries in the commit, and forged
-  archives (extra member, symlink, hardlink, traversal names, altered bytes) injected through a `GIT` shim, all
+  archives (extra member, symlink, hardlink, traversal names, altered bytes, extra or empty directories) injected through a `GIT` shim, all
   refused before docker is called. `test_dockerfiles.py` asserts the Makefile never calls `docker build` directly.
 - **Watch for:** a direct `docker build` on the checkout, a Makefile target that bypasses the wrapper, or a
   wrapper edit that reads the working tree again.
@@ -62,10 +63,15 @@
   integers. Each run labels its containers `io.helix.image-smoke=<random id>`; a removal first checks the label
   (a mismatch is refused, never removed), a failed removal keeps the ID for 3 bounded rounds at exit, a lost
   `create` reply is recovered by listing the run label, and any survivor is printed as `UNRECOVERED` with a
-  non-zero exit even when every check passed.
+  non-zero exit even when every check passed. Recovery used to suppress listing failures and scan once, so a
+  transient daemon error or a late-visible container left a container behind unreported; discovery now shares
+  the 3-round cleanup budget (failed listings are counted and retried, an ambiguous create keeps polling until
+  the container appears) and anything unconfirmed is printed as `UNCONFIRMED` with the run-label `docker ps`
+  command and a non-zero exit.
 - **Guard:** `infra/docker/test_smoke.py` (fake docker): hung container deadline, failed-then-succeeding removal,
   permanently failing removal (reported, bounded, non-zero), label mismatch (no `rm`), ambiguous create recovered,
-  zero and malformed deadlines rejected before any docker call, ownership check precedes every removal, a
+  transient, persistent and delayed-visibility listing failures, zero and malformed deadlines rejected before any
+  docker call, ownership check precedes every removal, a
   non-GNU `timeout` stops the run, and no `build`, `pull`, `push`, `login`, `run` or name-based `rm` is issued.
 - **Watch for:** a `docker run`, a `--name`, or a bare `rm -f` in the script.
 

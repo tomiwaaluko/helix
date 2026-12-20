@@ -8,11 +8,12 @@
   `/app/migrations` with `WORKDIR /app`. Per-Dockerfile allow-list ignore files keep `data/`, `evals/`, `worker/` and
   credentials out of the build contexts, and builds run through `scripts/image_build.sh`, which resolves HEAD once
   and builds from `git archive` of that commit (roots plus the Dockerfile and its ignore file), verifying regular
-  blobs, safe archive members and exact blob IDs before docker runs, with BuildKit forced; uncommitted and
+  blobs, safe archive members, exact directories and exact blob IDs before docker runs, with BuildKit forced; uncommitted and
   untracked files cannot reach a build. New `make images`, `image-orchestrator|collector|web`, `image-check`
   (static and offline, no daemon) and `image-smoke` (`scripts/image_smoke.sh`: the real entrypoints fail fast
   without services, loopback-only web publish, ordinary Host checks; positive-integer deadlines, per-run
-  ownership labels, verified and retried removals, unrecovered containers reported with a non-zero exit). On
+  ownership labels, verified and retried removals, bounded retried discovery of lost creates by run label, unrecovered or
+  unconfirmed containers reported with a non-zero exit). On
   Windows use Git Bash (`IMAGE_BASH` selects it per command; the tests find it themselves). Local tags only: no
   registry login, push, Helm or app/API/dependency changes, and the worker image
   is not part of this change. See `infra/docker/README.md`.

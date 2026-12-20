@@ -37,6 +37,9 @@ HARDEN=(--network none --read-only --cap-drop ALL --security-opt no-new-privileg
 
 CIDS=()
 REFUSED=()
+GONE=()
+ADOPTED=0
+AMBIGUOUS=0
 body=""
 CID=""
 OUT=""
@@ -91,13 +94,24 @@ forget() { # id: drop it from CIDS
   CIDS=("${keep[@]:-}")
 }
 
-# Used after a lost create reply or a timeout: adopt every container carrying this run's label.
-adopt_labeled() {
-  local ids id
-  ids=$(dk ps -a -q --no-trunc --filter "label=$OWNER" 2>/dev/null) || return 0
-  for id in $ids; do
+# Lists the containers carrying this run's label. A failure is reported to the caller, never hidden:
+# an unlistable daemon means ownership of a lost create cannot be confirmed.
+OWNED_IDS=""
+list_owned() {
+  local out
+  out=$(dk ps -a -q --no-trunc --filter "label=$OWNER" 2>/dev/null) || return 1
+  OWNED_IDS=$out
+}
+
+# Adopts listed containers this run does not already track (a lost create reply, a timeout, or a
+# container that only became visible later). Removal still verifies the label per ID.
+adopt_listed() {
+  local id
+  for id in $OWNED_IDS; do
     [[ $id =~ ^[0-9a-f]{64}$ ]] || continue
-    contains "$id" "${CIDS[@]:-}" "${REFUSED[@]:-}" || CIDS+=("$id")
+    contains "$id" "${CIDS[@]:-}" "${REFUSED[@]:-}" "${GONE[@]:-}" && continue
+    CIDS+=("$id")
+    ADOPTED=$((ADOPTED + 1))
   done
 }
 
@@ -105,23 +119,32 @@ try_remove() { # id; keeps the ID in CIDS unless it is gone, moves it to REFUSED
   local rc=0
   remove_owned "$1" || rc=$?
   case $rc in
-    0) forget "$1" ;;
+    0) forget "$1"; GONE+=("$1") ;;
     2) forget "$1"; REFUSED+=("$1") ;;
   esac
   return $rc
 }
 
+# Bounded to CLEANUP_ATTEMPTS rounds of: list by run label (a failed listing is retried and counted),
+# adopt, then verify-and-remove every tracked ID. After a create whose outcome is unknown the rounds
+# keep polling until the container shows up, since it may become visible late. Anything that is
+# still unconfirmed or unremovable afterwards is printed and turns the exit status non-zero.
 cleanup() {
-  local rc=$? round id pending left=()
+  local rc=$? round id pending listed=0 left=() unconfirmed=""
   trap - EXIT
   [[ -z $body ]] || rm -f -- "$body"
-  adopt_labeled
   for ((round = 1; round <= CLEANUP_ATTEMPTS; round++)); do
+    if list_owned; then
+      listed=1
+      adopt_listed
+    fi
     pending=("${CIDS[@]:-}")
     for id in "${pending[@]}"; do
-      [[ -n $id ]] && { try_remove "$id" || true; }
+      [[ -z $id ]] || try_remove "$id" || true
     done
-    [[ -n ${CIDS[*]:-} ]] || break
+    if [[ -z ${CIDS[*]:-} && $listed -eq 1 && ( $AMBIGUOUS -eq 0 || $ADOPTED -gt 0 ) ]]; then
+      break
+    fi
     ((round == CLEANUP_ATTEMPTS)) || sleep 1
   done
   for id in "${CIDS[@]:-}"; do
@@ -135,7 +158,15 @@ cleanup() {
     [[ -z $id ]] ||
       echo "UNRECOVERED: refused to remove container $id: it exists but is not owned by this run (label $OWNER); left untouched" >&2
   done
-  if [[ $rc -eq 0 && (-n ${left[*]:-} || -n ${REFUSED[*]:-}) ]]; then
+  if [[ $listed -eq 0 ]]; then
+    unconfirmed="listing containers by label failed in all $CLEANUP_ATTEMPTS bounded attempts"
+  elif [[ $AMBIGUOUS -eq 1 && $ADOPTED -eq 0 ]]; then
+    unconfirmed="a docker create ended without a usable reply and $CLEANUP_ATTEMPTS bounded listings found no container with the label"
+  fi
+  if [[ -n $unconfirmed ]]; then
+    echo "UNCONFIRMED: $unconfirmed, so a container from this run may remain; check: docker ps -a --filter label=$OWNER" >&2
+  fi
+  if [[ $rc -eq 0 && (-n ${left[*]:-} || -n ${REFUSED[*]:-} || -n $unconfirmed) ]]; then
     rc=1
   fi
   exit "$rc"
@@ -143,9 +174,11 @@ cleanup() {
 trap cleanup EXIT
 
 create_container() { # docker-create-args...; sets CID to the new, verified container ID
-  local out
+  local out had_ambiguous=$AMBIGUOUS
+  AMBIGUOUS=1 # a failed or unreadable create may still have made the container
   out=$(dk create --pull never --label "$OWNER" "$@") || fail "docker create failed: $out"
   [[ $out =~ ^[0-9a-f]{64}$ ]] || fail "docker create returned an unexpected ID '$out'"
+  AMBIGUOUS=$had_ambiguous
   CID=$out
   CIDS+=("$CID")
 }
