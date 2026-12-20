@@ -127,8 +127,7 @@ Failure and rollout notes:
 - **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST
   /api/v1/finetune-jobs` commits the job, run, task and embedding row together, then publishes the
   task to NATS. If the publish fails, or the response is lost after the commit, the client sees a
-  `500` although the job exists (and, until it is cancelled, counts toward its eval split's canary
-  use count). Check for the original job (`GET /api/v1/finetune-jobs`) before retrying the `POST`,
+  `500` although the job exists. It counts toward its eval split's canary use count even after cancellation. Check for the original job (`GET /api/v1/finetune-jobs`) before retrying the `POST`,
   or a retry creates a second job. The job can be cancelled from the dashboard either way. Durable
   recovery of an undispatched task is the later S5.2 slice (no outbox here).
 - **Cancel does not interrupt a worker.** A running task keeps computing until it reports, and the
