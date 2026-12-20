@@ -5,6 +5,73 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → captain (S1.5 review fixes: INTEGER range, single outcome decode, JSONB wording, workaround removed)
+
+**Timestamp:** 2026-12-20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+6011826 fix: validate finetune counts against INTEGER and decode the outcome once (S1.5 review)
+```
+```
+On branch t3/finalize-embedding-outcomes
+nothing to commit, working tree clean
+```
+
+**Current task:** review of 60fb3b4 (captain's focused live Postgres suite passed at 60fb3b4). Same
+worktree and branch. Local only: not pushed, no PR.
+
+**What shipped:**
+- P2 range: `failures` and `triplets` are validated against 0..2147483647 (Postgres `INTEGER`)
+  before any write is planned; outside that, or fractional/exponent, is `malformed_output`, so the
+  projection cannot roll back after an accepted completion. Worker numbers are then left null; a
+  readable outcome is still kept. Boundary `2147483647` is stored.
+- P2 outcome: decoded once, from the exact `outcome` key; that one value sets finetune status,
+  raw `outcome`, `metrics.outcome`, embedding status and `promoted_at`. Other known fields are also
+  read from their exact keys only, so `Outcome`/`Triplets`/`OUTCOME` variants are ignored
+  (`{"outcome":"archived","Outcome":"promoted"}` is `archived`; `{"OUTCOME":"promoted"}` is
+  `missing_outcome`).
+- P3 shapes: `config`, `gate`, `paired`, `deltas` stay opaque on purpose (any valid JSON stored as
+  sent; a null/absent `config` becomes `{}`); documented in `FinetuneTaskOutput`, `docs/api.md`,
+  ISSUES and CHANGELOG, and tested (`"gate": false`, `"deltas": {}`, `"config": [1,2]`).
+- P3 JSONB: documented that invalid JSON and whitespace-only bytes never reach the finalizer through
+  a completion (`tasks.output` is JSONB, `CompleteTask` fails with Internal before accepting,
+  nothing is written, the worker can retry). The old unusable-results test now sends the same bytes
+  through the real completion path (valid-JSON cases only); a new test proves invalid JSON is
+  rejected and a retry succeeds; direct finalizer calls with invalid bytes are a separate
+  defensive test.
+- P3 workaround: removed the Application Control hash-change advice from ISSUES.md and HANDOFF.md.
+  The blocked-run evidence stays, and the Windows entry now says to leave a blocked package to the
+  approved Linux runner (CI `go` and `store` jobs in `.github/workflows/ci.yml`).
+- Correction: the test results quoted in the previous entry (the mapping correction) came from
+  runs that changed the executable to get past the block. That was a mistake and has not been repeated; the
+  evidence below is from plain runs only.
+
+**Evidence (plain runs, nothing changed to get past the host policy):** `gofmt -l .` empty;
+`go build ./...`, `go vet ./...` and `go vet -tags integration ./...` clean; the tagged store tests
+compile (`go test -c -tags integration`). Red first: the four new plan tests (count range,
+exact-key outcome, exact-key other fields, opaque metrics) failed on 60fb3b4's code, then pass.
+`go test -count=1 ./cmd/... ./internal/... ./gen/...` all `ok` on the first attempt (including
+`internal/store`, `internal/grpc`, `internal/minio`). The Postgres-backed tests (18 unusable-result
+cases x 2 phases through the real completion path, invalid-JSON rejection, `INTEGER` maximum,
+exact-key outcome, opaque metrics, and the earlier ones) skip here without
+`HELIX_TEST_DATABASE_URL`: they are **not verified live for this revision**. Run them on the
+approved Linux runner: CI `store` job (`make test-store`), or
+`HELIX_TEST_DATABASE_URL=... go test -tags integration ./internal/store/... -run 'Finalize|Cancel|Canary|Submit|Late|Finalizer' -v`.
+Things I could not check without Postgres: that jsonb accepts `1e400` and `2147483648` in
+`tasks.output` (I believe so), and the error code `CompleteTask` returns for invalid JSON (asserted
+as `codes.Internal`, which is what the handler maps every store error to).
+
+**What's next:** CI/captain run of the tagged suite at 6011826; S5.2 and S5.3 unchanged.
+
+**Open questions / gotchas:**
+- Behaviour change to confirm: a negative `failures`/`triplets` used to be written as is; it now
+  yields `malformed_output` and both jobs `failed`, like a count past `INTEGER`. (Fractional and
+  exponent forms such as `7.0` or `1e3` were already rejected by Go's `int` decoding.)
+- Windows host: see ISSUES.md "Windows host"; no workaround is documented or used.
+
+---
+
 ## 2026-12-19 — Devin (T3 Code) → captain (S1.5 correction: embedding outcome mapping and incomplete results)
 
 **Timestamp:** 2026-12-19 EST
