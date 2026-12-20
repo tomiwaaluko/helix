@@ -855,8 +855,8 @@ func (e *env) embeddingRow(fjID string) string {
 	return e.str(`SELECT to_jsonb(j)::text FROM embedding_jobs j WHERE j.finetune_job_id = $1`, fjID)
 }
 
-func (e *env) lateOutcome(fjID string) error {
-	return e.ejs.UpdateEmbeddingJobOutcome(e.ctx, fjID, "promoted", 7, []byte(`{"after":{"mean":0.9}}`), []byte(`{"lr":1}`), "s3://b/artifacts/x", true)
+func (e *env) lateOutcome(ctx context.Context, fjID string) error {
+	return e.ejs.UpdateEmbeddingJobOutcome(ctx, fjID, "promoted", 7, []byte(`{"after":{"mean":0.9}}`), []byte(`{"lr":1}`), "s3://b/artifacts/x", true)
 }
 
 // The finalizer must be refused by the embedding row's own cancellation marker: the finetune row
@@ -867,7 +867,7 @@ func TestEmbeddingOutcome_QueuedBehindACancelCannotOverwriteIt(t *testing.T) {
 	e.exec(`UPDATE embedding_jobs SET status = 'training', metrics = '{"before":{"mean":0.25}}' WHERE finetune_job_id = $1`, sub.Job.ID)
 
 	commit := e.beginCancel(sub.Run.ID)
-	late := async(e, func(context.Context) (struct{}, error) { return struct{}{}, e.lateOutcome(sub.Job.ID) })
+	late := async(e, func(ctx context.Context) (struct{}, error) { return struct{}{}, e.lateOutcome(ctx, sub.Job.ID) })
 	e.waitBlocked(1)
 	commit()
 	if r := await(t, late); r.err != nil {
@@ -896,7 +896,7 @@ func TestEmbeddingOutcome_TerminalFinetuneJobDoesNotUnprotectACancelledEmbedding
 	}
 	before := e.embeddingRow(sub.Job.ID)
 
-	if err := e.lateOutcome(sub.Job.ID); err != nil {
+	if err := e.lateOutcome(e.ctx, sub.Job.ID); err != nil {
 		t.Fatalf("UpdateEmbeddingJobOutcome: %v", err)
 	}
 	if after := e.embeddingRow(sub.Job.ID); after != before {
