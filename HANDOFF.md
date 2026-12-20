@@ -5,6 +5,48 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
+
+**Timestamp:** 2026-12-19 20:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+7b9cfa0 fix: serialize canary counts per eval split; show cancel errors at once (S1.4 review)
+```
+```
+On branch t3/s14-cancel-state
+nothing to commit, working tree clean
+```
+
+**Current task:** CodeRabbit review of PR 25 at head 27d9dde. Local only: not pushed.
+
+**What shipped:**
+- `createFinetuneJob` runs in a transaction and takes `pg_advisory_xact_lock` on the eval split
+  before counting, in both entry points (`CreateFinetuneJob` and `SubmitFinetuneJob`). Concurrent
+  jobs on one split now count each other; other splits do not wait. No schema change.
+- The run page no longer returns the refetch promise from `onSettled` (react-query awaits it
+  before settling a mutation), so a cancel failure appears at once and the button re-enables while
+  the follow-up GET is pending.
+- Docs: rollout notes in `docs/api.md` and `ISSUES.md` ("Before deploying S1.4"): drain old
+  HTTP/gRPC writers, legacy cancelled runs are not reconciled (read-only detection query),
+  rollback restores the old write behaviour, workers are not interrupted (S5.3), and the commit,
+  response and NATS publish gap needs a check of the original job before retrying (S5.2).
+  `docs/data-model.md` and the old "counts low at the same instant" note in `ISSUES.md` updated.
+
+**Evidence:** new `TestCanaryUses_ConcurrentCreationsOnOneSplitGetDistinctCounts` (3 Submit + 3
+Create + 1 other-split job, 300ms insert trigger) failed with `[1 1 1 1 1 1]` before the lock and
+passes, stable at `-count=5`. The pending-GET vitest case failed (`Unable to find role="alert"`)
+before the fix. Store integration and `cmd/orchestrator` pass on the captain's loopback Postgres
+(no `itest_*` schemas left); `internal/api` and `internal/grpc` unit tests pass; `go vet` clean
+with and without `-tags integration`; web lint, prettier, tsc, vitest (127) and build pass.
+`make lint` was not run (it includes the holdout checksum).
+
+**What's next:** S1.5, S5.2, S5.3 as before.
+
+**Open questions / gotchas:**
+- Windows host: test binaries are intermittently blocked by an application-control policy; rerun
+  the package (ISSUES.md "Windows host").
+
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4 review fixes: late checkpoints, embedding finalizer)
 
 **Timestamp:** 2026-12-19 19:10 EST
