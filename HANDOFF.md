@@ -5,6 +5,46 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 final review: URL parentheses, winpid, owner tokens)
+
+**Timestamp:** 2026-12-19 20:21 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+83b4a1d Close SBX-02 final review: quoted URL parentheses, fail-closed winpid, strict owner tokens
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** final re-review fixes at `65cd96b`. Not run live (no Docker daemon call), not
+pushed, no PR. No holdout access, no aggregate lint, no cloud or exposure.
+
+**What shipped:** a quoted asset URL is now taken whole up to its closing quote (parentheses
+kept, even unbalanced) in markup, flight data and CSS `url('...')`/`url("...")`; unquoted text
+keeps balanced parentheses and still ends at the closing `)`. `ownerpid.sh` maps the shell pid
+through `/proc/$$/winpid` and `rehearse.sh` exits 5 if that fails (no `$$` fallback);
+`run-acquire` requires `--pid-kind` and Python rejects a kind that does not fit the OS. Recovery
+validates each owner record on its own (positive int pid, short printable string start token),
+so matching but malformed records are refused.
+
+**Evidence:** `make sandbox-check` 400 passed plus 29 static checks; `ruff` clean; `mypy --strict`
+clean for `--platform win32` and `linux`; the real Git Bash here maps `$$` 755 to winpid 18760
+through `ownerpid.sh`. Mutation checks of the new guards: 20 mutants, all killed except one
+equivalent mutant (`str()` around two already-validated strings).
+
+**What's next:** captain runs `bash infra/sandbox/rehearse.sh` after the promotion run, then push
+and PR. Still live-only: apt install in the verifier image, `compose build verifier`, the POSIX
+lock and `/proc` branches.
+
+**Open questions / gotchas:**
+- On Windows Git Bash with an unreadable `/proc/$$/winpid` the rehearsal refuses to start; it
+  will not guess.
+- A quoted URL with a `#` in its query part is cut at the `#` (that is the fragment).
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 second review: endpoint, liveness, assets)
 
 **Timestamp:** 2026-12-19 20:08 EST
