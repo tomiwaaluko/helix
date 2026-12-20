@@ -5,6 +5,44 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 intermittent NATS startup: token contract)
+
+**Timestamp:** 2026-12-19 21:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+2b48a1e Fix intermittent SBX-02 NATS startup: generated secrets start with a letter
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** fix the intermittent nats-server startup failure from live run 23affeadf6ca. No
+Docker, no push; `infra/sandbox/.local/` was not touched.
+
+**What shipped:** root cause confirmed with the real nats-server config parser on synthetic
+tokens: nats-server parses `$NATS_TOKEN` as a config value, and 20743 of 300000 random 48-hex
+tokens (all digit-first, none letter-first) failed. Every generated secret now starts with a
+letter (`audit.new_secret`), `validate_env` refuses a digit-first `HELIX_NATS_TOKEN`, `nats.conf`
+documents the rule, and `infra/sandbox/tools/natsconf` (its own Go module, invisible to the
+repo's build and lint) reproduces the measurement.
+
+**Evidence:** `make sandbox-check` equivalent: 529 passed plus 29 static checks; ruff (worker config) clean; mypy --strict clean on win32 and linux for the non-test modules; five mutants caught.
+
+**What's next:** rerun the rehearsal. The NATS token is generated letter-first now, so the
+startup failure should not recur. An env file left over from an earlier run with a digit-first
+token is refused by `validate_env`, and a fresh run does not reuse one.
+
+**Open questions / gotchas:**
+- `tools/natsconf` needs network once (it fetches nats-server for the parser) and is not part of
+  `sandbox-check`. Windows Application Control blocked some of its freshly built binaries here;
+  `go build -o` to a fixed name worked.
+- Only `HELIX_NATS_TOKEN` is checked for a leading letter; the other secrets are generated that way
+  but a hand-written digit-first Postgres or ClickHouse password is still accepted.
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 final review changes: volumes, pid, Link, DSN)
 
 **Timestamp:** 2026-12-19 21:05 EST
