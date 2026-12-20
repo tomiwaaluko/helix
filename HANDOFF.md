@@ -5,6 +5,18 @@
 
 ---
 
+## 2026-12-20 00:14 -05:00 — Codex CLI → next session
+
+S1.5 passed independent review and focused Linux/Postgres integration at 40bd6d2. The final docs correction explains JSONB representability and missing/null count defaults. No runtime code changed after the verified commit.
+
+Git snapshot before this entry
+
+    878dcfa docs: clarify finetune JSONB and count defaults
+    On branch t3/finalize-embedding-outcomes
+    nothing to commit, working tree clean
+
+Next: obtain publication approval, open the PR and verify green CI and required reviews before squash merge. Use the Linux runner for live tests.
+
 ## 2026-12-20 — Devin (T3 Code) → captain (S1.5 review fixes: INTEGER range, single outcome decode, JSONB wording, workaround removed)
 
 **Timestamp:** 2026-12-20 EST
