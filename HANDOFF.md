@@ -5,6 +5,55 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: review fixes, still local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+1a17bb8 Build images from tracked-file snapshots and bound the smoke run (S1.7 review)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** review of 0cf71a5 (six findings). Follow-up commit on `t3/s1-7-image-smoke`; not pushed;
+no Docker daemon, build, run, network service, security probe, holdout access or checksum was used. This
+supersedes the "What shipped" and smoke details of the entry below.
+
+**What shipped:**
+- P1 CI: `test_context.py` uses the synthetic `evals/datasets/synthetic_private_split.jsonl`; a test fails if any
+  Python file in `infra/docker` spells the protected dataset filename (the CI guard rejects it).
+- P1 tracked-only: new `scripts/image_build.sh`; `make image-*` call it and never `docker build` directly. It copies
+  tracked files under each image's roots plus the tracked Dockerfile and `.dockerignore` into a temp context, forces
+  BuildKit, fails closed before docker (empty root, tracked file missing, untracked ignore file, submodule), removes
+  the snapshot. `data/`, `evals/`, `worker/` are never copied. Working-tree edits of tracked files are included.
+- P2 smoke bounds: GNU `timeout -k` required and applied to every docker call (Go containers `SMOKE_TIMEOUT`);
+  containers are created (`--pull never`), IDs verified as 64 hex, and the EXIT trap removes exactly those IDs.
+- P2 probe: the crafted-header request is gone from the script, README and my ISSUES entries; a test fails if the
+  header name appears in any file this work owns. Only trusted/untrusted `Host` checks remain.
+- P2 pinning: test fixture pins `DOCKER` and `CURL` to the fakes; real curl runs `-q -s --noproxy '*'` straight at
+  `127.0.0.1`, sending only a `Host` header.
+- P3 README: quoted-variable examples on a shared `helix-local` network (web reaches the orchestrator by name,
+  host ports on loopback), build section rewritten around the wrapper.
+- Docs: CHANGELOG bullet, three new `ISSUES.md` entries (context guard not wired, smoke containers outliving the
+  run, fixtures inheriting `DOCKER`/`CURL`), BuildKit entry folded into the first.
+
+**Evidence:** `python -m pytest infra/docker` 151 passed (~3 min, each smoke test spawns bash on Windows). Mutations
+that failed the intended test: `--others` in the snapshot, dropping `--pull never`, dropping `curl -q`, removing the
+cleanup loop, removing the Go container deadline. `ruff check`/`format --check` (worker config), `bash -n` on both
+scripts and `git diff --check` are clean. The Dockerfiles themselves are still only parsed by the test helper.
+
+**What's next (captain):** `make images` then `make image-smoke` (needs GNU `timeout`; Git Bash has it). The
+first-build risks in the entry below still apply. Worker image, Helm and CI wiring remain separate.
+
+**Open questions / gotchas:**
+- `image_build.sh` builds uncommitted edits to tracked files; it prints "with uncommitted edits" when the paths it
+  copies are dirty. Commit first if you need the image to match a commit.
+- The `make image-check` target runs under `python3.12`; this host has pytest only for 3.14, so I ran
+  `python -m pytest infra/docker`.
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images, local only)
 
 **Timestamp:** 2026-12-20, local session (US Eastern)
