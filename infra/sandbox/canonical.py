@@ -79,7 +79,7 @@ CH_ORDER = {
 # Insert column lists (the allowlist). `spans.duration_ms` is MATERIALIZED, so it is never
 # inserted.
 PG_INSERT_COLUMNS: dict[str, tuple[str, ...]] = {
-    "workflows": ("id", "name", "version", "spec", "registered_by"),
+    "workflows": ("id", "name", "version", "spec", "registered_at", "registered_by"),
     "runs": (
         "id",
         "workflow_id",
@@ -196,6 +196,7 @@ CH_INSERT_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 # Columns whose values are instants: restore_expect carries an offset in ms for them.
 PG_TIME_COLUMNS = {
+    "workflows": ("registered_at",),
     "runs": ("submitted_at", "started_at", "finished_at"),
     "task_attempts": ("started_at", "finished_at"),
     "finetune_jobs": ("created_at", "updated_at"),

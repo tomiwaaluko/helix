@@ -1,0 +1,34 @@
+{
+  "clickhouse.sql": {
+    "bytes": 214079,
+    "sha256": "79ec22b823b0dac07b0dafb1b5cbbab3bf2aec737a9aa9b5576fc394eb768917"
+  },
+  "corpus.jsonl": {
+    "bytes": 247831,
+    "sha256": "0b6de2f5cc0669563ca3716eab9059b43d418df8438b92c8b523b0b06c0fa8ca"
+  },
+  "dataset.jsonl": {
+    "bytes": 6363,
+    "sha256": "121c11cf34309954f7df043705bda528c30b3a339e745ed8cdf097d5ec5b759c"
+  },
+  "evidence.jsonl": {
+    "bytes": 22535,
+    "sha256": "29dd3e540adc4b0e5a697422b5575d55f180fb55ea9fc4d9fcee36e646b5d4a7"
+  },
+  "llm_cache.jsonl": {
+    "bytes": 12152,
+    "sha256": "6596dfafaab06ea55d160448ee20589367b8cd7f052fdd197b0ad179af2945ed"
+  },
+  "manifest.json": {
+    "bytes": 28253,
+    "sha256": "41d045abbdc95e49b77bda349c3dc62457c4ee01d65128611279a37ecb640266"
+  },
+  "postgres.sql": {
+    "bytes": 85717,
+    "sha256": "24044c8ff70aefd29a2d9975c6125fdee623983971d954d975ff0469e9f78df8"
+  },
+  "restore_expect.json": {
+    "bytes": 441850,
+    "sha256": "a4cb12745a10860b20e8353a3b7149debc157f1afabf48a5a87ebd2f45a6e6e2"
+  }
+}
