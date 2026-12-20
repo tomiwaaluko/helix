@@ -14,6 +14,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
 
+from helix.tools.model_policy import load_model
+
 PredictFn = Callable[[list[tuple[str, str]]], Sequence[float]]
 
 
@@ -39,7 +41,7 @@ class Reranker:
     def _load(self) -> PredictFn:
         from sentence_transformers import CrossEncoder
 
-        model = CrossEncoder(self.model_name)
+        model = load_model(self.model_name, "reranker", constructor=CrossEncoder, host_kwargs={})
 
         def predict(pairs: list[tuple[str, str]]) -> Sequence[float]:
             return cast("Sequence[float]", model.predict(pairs))
