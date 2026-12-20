@@ -9,6 +9,8 @@ import (
 
 	clickhousego "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/tomiwaaluko/helix/internal/redact"
 )
 
 // SpanRow is a single row written to the spans table.
@@ -36,7 +38,7 @@ type SpanRow struct {
 func Open(ctx context.Context, dsn string) (driver.Conn, error) {
 	opts, err := clickhousego.ParseDSN(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("parse clickhouse DSN: %w", err)
+		return nil, fmt.Errorf("parse clickhouse DSN: %w", redact.URLError(err, dsn))
 	}
 
 	// Enable async inserts for the spans table at the connection level.
@@ -48,12 +50,12 @@ func Open(ctx context.Context, dsn string) (driver.Conn, error) {
 
 	conn, err := clickhousego.Open(opts)
 	if err != nil {
-		return nil, fmt.Errorf("open clickhouse connection: %w", err)
+		return nil, fmt.Errorf("open clickhouse connection: %w", redact.URLError(err, dsn))
 	}
 
 	if err := conn.Ping(ctx); err != nil {
 		conn.Close() //nolint:errcheck
-		return nil, fmt.Errorf("clickhouse ping: %w", err)
+		return nil, fmt.Errorf("clickhouse ping: %w", redact.URLError(err, dsn))
 	}
 
 	return conn, nil

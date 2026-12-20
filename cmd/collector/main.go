@@ -43,7 +43,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer conn.Close() //nolint:errcheck
-	log.Info("clickhouse connected", "url", clickhouseURL)
+	log.Info("clickhouse connected")
 
 	// 2. Run DDL (idempotent — CREATE TABLE IF NOT EXISTS).
 	if err := ch.RunDDL(ctx, conn); err != nil {

@@ -30,6 +30,7 @@ import (
 	"github.com/tomiwaaluko/helix/internal/dispatch"
 	grpcserver "github.com/tomiwaaluko/helix/internal/grpc"
 	helixminio "github.com/tomiwaaluko/helix/internal/minio"
+	"github.com/tomiwaaluko/helix/internal/redact"
 	"github.com/tomiwaaluko/helix/internal/store"
 
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
@@ -55,14 +56,14 @@ func main() {
 	defer cancel()
 
 	if err := runMigrations(cfg.DatabaseURL); err != nil {
-		log.Error("migrations failed", "err", err)
+		log.Error("migrations failed", "err", redact.URLError(err, cfg.DatabaseURL))
 		os.Exit(1)
 	}
 	log.Info("migrations applied")
 
 	pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL)
 	if err != nil {
-		log.Error("postgres connect failed", "err", err)
+		log.Error("postgres connect failed", "err", redact.URLError(err, cfg.DatabaseURL))
 		os.Exit(1)
 	}
 	defer pg.Close()
@@ -79,11 +80,11 @@ func main() {
 	if cfg.ClickHouseURL != "" {
 		chConn, err := clickhouse.Open(ctx, cfg.ClickHouseURL)
 		if err != nil {
-			log.Warn("clickhouse connect failed — trace endpoint disabled", "err", err)
+			log.Warn("clickhouse connect failed — trace endpoint disabled", "err", redact.URLError(err, cfg.ClickHouseURL))
 		} else {
 			sr := clickhouse.NewSpanReader(chConn)
 			h = h.WithTrace(sr, presigner)
-			log.Info("trace endpoint enabled", "clickhouse_url", cfg.ClickHouseURL)
+			log.Info("trace endpoint enabled")
 
 			// Eval read/write share the same connection.
 			ew := clickhouse.NewEvalWriter(chConn)
@@ -104,7 +105,7 @@ func main() {
 	// Finetune job store (reuses the same DATABASE_URL; shares the connection pool).
 	fjs, fjsErr := store.NewPostgresFinetuneJobStore(ctx, cfg.DatabaseURL)
 	if fjsErr != nil {
-		log.Warn("finetune job store init failed — finetune endpoints disabled", "err", fjsErr)
+		log.Warn("finetune job store init failed — finetune endpoints disabled", "err", redact.URLError(fjsErr, cfg.DatabaseURL))
 	} else {
 		defer fjs.Close()
 		h = h.WithFinetuneJobs(fjs)
@@ -114,7 +115,7 @@ func main() {
 	// Embedding job store (reuses the same DATABASE_URL; shares the connection pool).
 	ejs, ejsErr := store.NewPostgresEmbeddingJobStore(ctx, cfg.DatabaseURL)
 	if ejsErr != nil {
-		log.Warn("embedding job store init failed — embedding endpoints disabled", "err", ejsErr)
+		log.Warn("embedding job store init failed — embedding endpoints disabled", "err", redact.URLError(ejsErr, cfg.DatabaseURL))
 	} else {
 		defer ejs.Close()
 		h = h.WithEmbeddingJobs(ejs)
