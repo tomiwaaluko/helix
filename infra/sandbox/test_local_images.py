@@ -47,7 +47,8 @@ def sbx_calls(local: bool) -> list[list[str]]:
         stripped = line.strip()
         if not stripped.startswith("sbx ") or stripped.startswith("sbx()"):
             continue
-        tokens = shlex.split(stripped)[1:]
+        command = re.split(r"\s*\|{1,2}\s*", stripped)[0]
+        tokens = [t for t in shlex.split(command)[1:] if not re.fullmatch(r"\d*>&?\d*", t)]
         calls.append([t for tok in tokens for t in (up if tok == "${UP[@]}" else [tok])])
     return calls
 
@@ -101,7 +102,10 @@ def run_with(monkeypatch, env_file, args):
 
     def fake(cmd, **kw):
         seen.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        out = ""
+        if "config" in cmd:
+            out = json.dumps({"services": {"a": {"image": "x:1", "pull_policy": "never"}}})
+        return subprocess.CompletedProcess(cmd, 0, out, "")
 
     monkeypatch.setattr(verify.subprocess, "run", fake)
     monkeypatch.setattr(runstate, "validate_endpoint", lambda e, p=None: e)
@@ -112,7 +116,7 @@ def run_with(monkeypatch, env_file, args):
 def test_the_wrapper_adds_the_overlay_to_every_call_of_a_local_images_run(monkeypatch, run_env):
     env_file = run_env(True)
     for call in sbx_calls(local=True):
-        (cmd,) = run_with(monkeypatch, env_file, call)
+        cmd = run_with(monkeypatch, env_file, call)[-1]
         assert cmd[-len(call) - 2 : -len(call)] == ["-f", runstate.LOCAL_IMAGES_FILE]
         assert cmd[: -len(call)].count("-f") == 3
 
@@ -221,7 +225,6 @@ def test_static_audit_accepts_flag():
             "true",
             "fresh-volumes",
         ),
-        ("seed-attempted", "seed-done", "seed-attempted"),
         ("  LOCAL_IMAGES=1\nfi", "  :\nfi", "imply --local-images"),
         ("verifier seed | tee", "verifier seed || true | tee", "failed seed"),
     ],

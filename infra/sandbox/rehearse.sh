@@ -135,11 +135,7 @@ sbx "${UP[@]}"
 sbx exec -T edge nginx -t
 if [ -n "$PACK" ]; then
   "${VERIFY[@]}" fresh-volumes --env-file "$ENV_FILE" | tee -a "$LOG"
-  # One restore per stack: the marker makes a second seed attempt refuse, whatever happened.
-  ( set -o noclobber; : > "$RUN_DIR/seed-attempted" ) || {
-    echo "a seed was already attempted for run $RUN_ID; start a fresh run" >&2
-    exit 6
-  }
+  # One restore per stack: `verify.py compose` itself refuses a second seed call for this run.
 fi
 sbx run --rm -T --no-deps verifier seed | tee -a "$LOG"
 "${VERIFY[@]}" host-audit --env-file "$ENV_FILE" --baseline "$RUN_DIR/host-ports.before.json" | tee -a "$LOG"

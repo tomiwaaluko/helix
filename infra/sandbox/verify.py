@@ -37,7 +37,7 @@ import sys
 import tempfile
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -150,7 +150,10 @@ def env_file_errors(env_file: Path) -> list[str]:
     if not env_file.is_file():
         return [f"{env_file}: not found (it is created by `verify.py run-acquire`)"]
     env = audit.parse_env(env_file.read_text())
-    return audit.validate_env(env) + audit.holdout_errors(os.environ)
+    errors = audit.validate_env(env) + audit.holdout_errors(os.environ)
+    if env.get("SANDBOX_PACK_MODE") == "pack" and not env.get("SANDBOX_PACK_DIR"):
+        errors.append("SANDBOX_PACK_MODE=pack without a staged SANDBOX_PACK_DIR")
+    return errors
 
 
 def project_of(env_file: Path, default: str | None = None) -> str:
@@ -163,6 +166,12 @@ def project_of(env_file: Path, default: str | None = None) -> str:
     raise SandboxError(f"{env_file}: SANDBOX_RUN_ID missing or malformed")
 
 
+def is_pack_run(env_file: Path) -> bool:
+    if not env_file.is_file():
+        return False
+    return audit.parse_env(env_file.read_text()).get("SANDBOX_PACK_MODE") == "pack"
+
+
 def local_images_enabled(env_file: Path) -> bool:
     """A run is local-images-only when its own env file says so (every pack run does)."""
     if not env_file.is_file():
@@ -170,21 +179,118 @@ def local_images_enabled(env_file: Path) -> bool:
     return audit.parse_env(env_file.read_text()).get("SANDBOX_LOCAL_IMAGES") == "1"
 
 
+LOCAL_SERVICES = frozenset(audit.EXPECTED_SERVICES | {"tlsgen", "verifier"})
+ONE_OFF_SERVICES = frozenset({"tlsgen", "verifier"})
+# The only compose command shapes a local-images run may use: per subcommand, its flags (with
+# how many values each takes), whether positionals are required, and which names they may be.
+LOCAL_COMMANDS: dict[str, tuple[dict[str, int], str, frozenset[str] | None]] = {
+    "up": ({"-d": 0, "--wait": 0, "--no-build": 0, "--pull": 1, "--wait-timeout": 1}, "none", None),
+    "run": ({"--rm": 0, "-T": 0, "--no-deps": 0}, "service+command", ONE_OFF_SERVICES),
+    "exec": ({"-T": 0}, "service+command", LOCAL_SERVICES),
+    "stop": ({}, "services", LOCAL_SERVICES),
+    "logs": ({"--no-color": 0, "--tail": 1}, "optional-services", LOCAL_SERVICES),
+    "ps": ({"-a": 0, "--format": 1}, "none", None),
+    "config": ({"--format": 1, "--quiet": 0, "-q": 0}, "none", None),
+    "version": ({"--short": 0}, "none", None),
+}
+
+
+def parse_local_args(args: Sequence[str]) -> tuple[str, dict[str, list[str]], list[str]]:
+    """Parse one compose call against LOCAL_COMMANDS, or refuse it.
+
+    Only `--profile VALUE` may precede the subcommand. Flags come first, each at most once and
+    only if known; a service name (and, for `run` and `exec`, the command after it) follows.
+    """
+    toks, i = list(args), 0
+    while i < len(toks) and toks[i].startswith("-"):
+        if toks[i] != "--profile" or i + 1 >= len(toks):
+            raise SandboxError(f"compose option {toks[i]!r} is not allowed in a local-images run")
+        i += 2
+    if i >= len(toks):
+        raise SandboxError("no compose subcommand given")
+    sub, rest = toks[i], toks[i + 1 :]
+    if sub not in LOCAL_COMMANDS:
+        raise SandboxError(f"compose {sub} is not a supported local-images command")
+    flag_arity, positionals, names = LOCAL_COMMANDS[sub]
+    seen: dict[str, list[str]] = {}
+    j = 0
+    while j < len(rest) and rest[j].startswith("-"):
+        flag = rest[j]
+        if flag not in flag_arity or flag in seen:
+            raise SandboxError(f"compose {sub}: option {flag!r} is unknown or repeated")
+        values = rest[j + 1 : j + 1 + flag_arity[flag]]
+        if len(values) != flag_arity[flag]:
+            raise SandboxError(f"compose {sub}: option {flag!r} needs a value")
+        seen[flag] = values
+        j += 1 + flag_arity[flag]
+    tail = rest[j:]
+    if positionals == "none" and tail:
+        raise SandboxError(f"compose {sub} takes no further arguments here: {tail[0]!r}")
+    if positionals in ("service+command", "services") and not tail:
+        raise SandboxError(f"compose {sub} needs a service")
+    if names is not None and tail:
+        listed = tail[:1] if positionals == "service+command" else tail
+        if any(n not in names for n in listed):
+            raise SandboxError(f"compose {sub}: service {listed[0]!r} is not allowed")
+    return sub, seen, tail
+
+
 def check_local_images_args(args: Sequence[str]) -> None:
-    """In a local-images run no compose call may build or pull: `up` must say so, and `build`,
-    `pull` and `push` are refused outright. One-off `run` calls (tlsgen, verifier) are covered
-    by the overlay file (`pull_policy: never`, no build section) that every call gets."""
-    sub = runstate.compose_subcommand(args)
-    if sub in ("build", "pull", "push"):
-        raise SandboxError(f"compose {sub} is refused: this run uses local images only")
-    if "--build" in args:
-        raise SandboxError("--build is refused: this run uses local images only")
+    """In a local-images run only the supported shapes pass, and every image-starting call
+    (`up`, `run`) is unambiguous about not pulling and not building."""
+    sub, flags, tail = parse_local_args(args)
     if sub == "up":
-        pulls_never = any(
-            a == "--pull" and b == "never" for a, b in zip(args, args[1:], strict=False)
-        )
-        if "--no-build" not in args or not pulls_never:
+        if "--no-build" not in flags or flags.get("--pull") != ["never"]:
             raise SandboxError("compose up needs --no-build --pull never in a local-images run")
+        timeout = flags.get("--wait-timeout")
+        if timeout is not None and not timeout[0].isdigit():
+            raise SandboxError("compose up: --wait-timeout needs a number of seconds")
+    elif sub == "run" and tail[0] not in ONE_OFF_SERVICES:
+        raise SandboxError(f"compose run may only start {sorted(ONE_OFF_SERVICES)}")
+
+
+def is_seed_call(args: Sequence[str]) -> bool:
+    """The one call that authorises a restore: `run ... verifier seed`."""
+    sub, _, tail = parse_local_args(args)
+    return sub == "run" and tail[:2] == ["verifier", "seed"]
+
+
+def claim_seed(env_file: Path) -> None:
+    """Claim this run's single seed, before it starts and for good, even if it then fails."""
+    try:
+        fd = os.open(
+            env_file.parent / "seed-attempted", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+        )
+    except FileExistsError:
+        raise SandboxError(
+            "a seed was already attempted for this run; there is no retry, start a fresh run"
+        ) from None
+    os.close(fd)
+
+
+def effective_local_images_errors(env_file: Path, project: str) -> list[str]:
+    """What compose would really do: render the run's whole config and demand pull_policy never
+    and no build section on every service, before an image-starting call is made."""
+    proc = subprocess.run(
+        [
+            *runstate.compose_args(env_file, project, local_images=True),
+            "--profile",
+            "*",
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=repo_root(),
+        env=runstate.scrubbed_env(os.environ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        cfg = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return ["compose could not render the effective configuration"]
+    return audit.audit_local_images(cfg)
 
 
 def run_compose(
@@ -213,6 +319,14 @@ def run_compose(
     local = local_images_enabled(env_file)
     if local:
         check_local_images_args(args)
+        if is_pack_run(env_file) and is_seed_call(args):
+            claim_seed(env_file)
+        if runstate.compose_subcommand(args) in ("up", "run"):
+            problems = effective_local_images_errors(env_file, project)
+            if problems:
+                raise SandboxError(
+                    "effective compose config would pull or build: " + "; ".join(problems[:3])
+                )
     return subprocess.run(
         runstate.compose_args(env_file, project, local_images=local) + list(args),
         cwd=repo_root(),
@@ -262,6 +376,7 @@ def pack_preparer(pack: str, commit: str) -> runstate.Prepare:
             raise SandboxError(f"pack {pack!r} is not trusted: {e}") from None
         return {
             "SANDBOX_PACK_DIR": audit.PACK_DIR_FMT.format(run_id=run_id),
+            "SANDBOX_PACK_MODE": "pack",
             "SANDBOX_PACK_DIGEST": staged.digest,
             "SANDBOX_PACK_COMMIT": staged.commit,
             "SANDBOX_LOCAL_IMAGES": "1",
@@ -956,12 +1071,33 @@ def read_manifest(seed_dir: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def run_mode(environ: Mapping[str, str]) -> tuple[str, str]:
+    """The run's own mode and pack digest, from the env the host wrote: never from the mount.
+
+    A pack run is `pack` with a digest; anything else is an explicit (or defaulted) smoke run
+    with no digest. Any other combination is refused, so a pack run can never end up on the
+    smoke path (or report the pack phase as n/a) because of what its manifest says.
+    """
+    mode = environ.get("SANDBOX_PACK_MODE", "") or "smoke"
+    digest = environ.get("SANDBOX_PACK_DIGEST", "")
+    if mode not in ("smoke", "pack"):
+        raise SandboxError(f"SANDBOX_PACK_MODE {mode!r} is neither smoke nor pack")
+    if mode == "pack" and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SandboxError("a pack run needs SANDBOX_PACK_DIGEST (64 hex); refusing to guess")
+    if mode == "smoke" and digest:
+        raise SandboxError("SANDBOX_PACK_DIGEST is set in a smoke run; refusing")
+    return mode, digest
+
+
 def cmd_seed(seed_dir: Path, migrations: Path) -> int:
+    mode, digest = run_mode(os.environ)
     cfg = LiveConfig.from_env(os.environ)
     rec = Recorder(secrets=cfg.secrets)
-    if read_manifest(seed_dir).get("pack_format") == canonical.PACK_FORMAT:
-        digest = os.environ.get("SANDBOX_PACK_DIGEST", "")
+    if mode == "pack":
         return seed_pack(cfg, rec, seed_dir, migrations, digest)
+    if "pack_format" in read_manifest(seed_dir):
+        rec.check("seed", "a smoke run is not given a demo pack", False, "mount holds a pack")
+        return rec.finish("seed")
     return seed_smoke(cfg, rec, seed_dir, migrations)
 
 
@@ -1039,8 +1175,18 @@ def gate_facts(store: Store, want_version: int, latest: int) -> list[str]:
 
 
 def ch_actual_schema(store: Store) -> dict[str, list[tuple[str, str]]]:
-    rows = store.ch(canonical.CH_SCHEMA_SQL)["data"]
-    return {str(r["table"]): [(str(n), str(t)) for n, t in r["cols"]] for r in rows}
+    """Columns per table in position order, from flat `table, position, name, type` rows."""
+    placed: dict[str, dict[int, tuple[str, str]]] = {}
+    for row in store.ch(canonical.CH_SCHEMA_SQL)["data"]:
+        try:
+            table, position = str(row["table"]), int(row["position"])
+            column = (str(row["name"]), str(row["type"]))
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("system.columns row lacks table, position, name or type") from None
+        if position in placed.setdefault(table, {}):
+            raise ValueError(f"{table}: column position {position} appears twice")
+        placed[table][position] = column
+    return {t: [cols[p] for p in sorted(cols)] for t, cols in placed.items()}
 
 
 def seed_pack(
@@ -1275,6 +1421,7 @@ class Ctx:
     link_errors: list[str] = field(default_factory=list)
     assets: list[str] = field(default_factory=list)
     restore: dict[str, Any] | None = None
+    mode: str = "smoke"
 
     @property
     def expect(self) -> dict[str, Any]:
@@ -1673,7 +1820,10 @@ def phase_pack(ctx: Ctx) -> None:
     """SBX-03: what was restored equals the reviewed pack, field by field, with zero spend."""
     cfg, rec, p = ctx.cfg, ctx.rec, "pack"
     if ctx.restore is None:
-        rec.check(p, "pack format 1: n/a (the smoke seed has no restore_expect)", True)
+        if ctx.mode == "pack":
+            rec.check(p, "a pack run has its verified restore expectation", False, "missing")
+        else:
+            rec.check(p, "pack format 1: n/a (the smoke seed has no restore_expect)", True)
         return
     pg_rows = {t: cfg.pg_json(packverify.pg_select(t)) for t in canonical.PG_PACK_TABLES}
     ch_rows = {t: cfg.ch(packverify.ch_select(t))["data"] for t in canonical.CH_PACK_TABLES}
@@ -1690,6 +1840,17 @@ def phase_pack(ctx: Ctx) -> None:
         "every timestamp in both stores shares one anchor, set within the last 15 minutes",
         anchor is not None and not any("anchor" in e for e in errors),
         anchor.isoformat() if anchor else "",
+    )
+    union = " UNION ALL ".join(
+        f"SELECT '{t}', count(*)::text FROM {t}" for t in canonical.PG_UNTOUCHED_TABLES
+    )
+    untouched = packverify.untouched_problems({n: int(c) for n, c in cfg.pg_rows(union)})
+    rec.check(
+        p,
+        f"the {len(canonical.PG_UNTOUCHED_TABLES)} application tables the pack never writes "
+        "are still empty",
+        not untouched,
+        untouched[:3],
     )
     calls = cfg.ch("SELECT trace_id, span_id, toString(cost_usd) AS cost_usd FROM llm_calls")[
         "data"
@@ -1916,23 +2077,26 @@ MAIN_PHASES: tuple[tuple[str, Callable[[Ctx], None]], ...] = (
 
 
 def cmd_live(phases: str, manifest_path: Path) -> int:
+    mode, digest = run_mode(os.environ)
     cfg = LiveConfig.from_env(os.environ)
     rec = Recorder(secrets=cfg.secrets)
-    manifest = json.loads(manifest_path.read_text())
     restore: dict[str, Any] | None = None
-    if manifest.get("pack_format") == canonical.PACK_FORMAT:
-        files, errors = packtrust.verify_mount(
-            manifest_path.parent, os.environ.get("SANDBOX_PACK_DIGEST", "")
-        )
+    if mode == "pack":
+        files, errors = packtrust.verify_mount(manifest_path.parent, digest)
         if not rec.check(
-            "pack", "mounted pack still equals the staged digest", not errors, "; ".join(errors[:3])
+            "pack", "mounted pack equals the staged digest", not errors, "; ".join(errors[:3])
         ):
-            return rec.finish("live main")
+            return rec.finish(f"live {phases}")
         manifest, restore = (
             json.loads(files["manifest.json"]),
             json.loads(files["restore_expect.json"]),
         )
-    ctx = Ctx(cfg, rec, Client(cfg, CA_PATH), manifest, restore=restore)
+    else:
+        manifest = read_manifest(manifest_path.parent)
+        if not manifest or "pack_format" in manifest:
+            rec.check("pack", "a smoke run reads a smoke manifest", False, "pack or unreadable")
+            return rec.finish(f"live {phases}")
+    ctx = Ctx(cfg, rec, Client(cfg, CA_PATH), manifest, restore=restore, mode=mode)
     selected = MAIN_PHASES if phases == "main" else (("error-path", phase_error_path),)
     for name, fn in selected:
         try:

@@ -458,6 +458,7 @@ def good_env(**extra: str) -> dict[str, str]:
     rid = env["SANDBOX_RUN_ID"]
     env.update(
         {
+            "SANDBOX_PACK_MODE": "pack",
             "SANDBOX_PACK_DIR": f"./infra/sandbox/.local/runs/{rid}/pack",
             "SANDBOX_PACK_DIGEST": "a" * 64,
             "SANDBOX_PACK_COMMIT": "b" * 40,
@@ -502,6 +503,8 @@ def test_validate_env_pack_dir_must_be_this_runs_staged_copy():
 
 def test_the_verifier_container_sees_only_the_digest():
     env = audit.generate_env()
+    env["SANDBOX_PACK_MODE"] = "pack"
+    env["SANDBOX_PACK_MODE"] = "pack"
     env["SANDBOX_PACK_DIGEST"] = "a" * 64
     assert audit.validate_env(env) == []
     env["SANDBOX_PACK_DIGEST"] = "nope"
@@ -585,6 +588,7 @@ def test_a_pack_run_mounts_exactly_its_staged_copy_read_only():
     cfg, run_id = render(
         {
             "SANDBOX_RUN_ID": rid,
+            "SANDBOX_PACK_MODE": "pack",
             "SANDBOX_PACK_DIR": f"./infra/sandbox/.local/runs/{rid}/pack",
             "SANDBOX_PACK_DIGEST": "a" * 64,
             "SANDBOX_PACK_COMMIT": "b" * 40,
@@ -613,6 +617,7 @@ def test_acquire_records_the_staged_pack_in_the_env_file(tmp_path):
         (run_dir / "pack" / "f").write_text("x")
         os.chmod(run_dir / "pack" / "f", 0o400)
         return {
+            "SANDBOX_PACK_MODE": "pack",
             "SANDBOX_PACK_DIR": audit.PACK_DIR_FMT.format(run_id=run_id),
             "SANDBOX_PACK_DIGEST": "c" * 64,
             "SANDBOX_PACK_COMMIT": "d" * 40,

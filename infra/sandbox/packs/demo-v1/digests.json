@@ -1,7 +1,7 @@
 {
   "clickhouse.sql": {
-    "bytes": 214079,
-    "sha256": "79ec22b823b0dac07b0dafb1b5cbbab3bf2aec737a9aa9b5576fc394eb768917"
+    "bytes": 212313,
+    "sha256": "3885397f9f757bf82c0c3367266132ada79b363c13cd61a87f4dc89168c591b4"
   },
   "corpus.jsonl": {
     "bytes": 247831,
@@ -21,14 +21,14 @@
   },
   "manifest.json": {
     "bytes": 28253,
-    "sha256": "41d045abbdc95e49b77bda349c3dc62457c4ee01d65128611279a37ecb640266"
+    "sha256": "fc39632a96dbc132e11491a613f13dfb76dda12b13ff970fd0c36feacaf67387"
   },
   "postgres.sql": {
     "bytes": 85717,
     "sha256": "24044c8ff70aefd29a2d9975c6125fdee623983971d954d975ff0469e9f78df8"
   },
   "restore_expect.json": {
-    "bytes": 441850,
-    "sha256": "a4cb12745a10860b20e8353a3b7149debc157f1afabf48a5a87ebd2f45a6e6e2"
+    "bytes": 439097,
+    "sha256": "7288970aee350b7be3e6ee92a0549de5dbef65d52d9970d87c0a295dba3dc299"
   }
 }

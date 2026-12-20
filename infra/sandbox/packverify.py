@@ -188,6 +188,7 @@ def compare_rows(
     time_cols: Sequence[str] = (),
     float64_cols: Sequence[str] = (),
     float32_cols: Sequence[str] = (),
+    decimal_cols: Sequence[str] = (),
 ) -> tuple[list[str], set[datetime]]:
     """Row-for-row comparison. Returns mismatches and every anchor the timestamps imply.
 
@@ -212,7 +213,10 @@ def compare_rows(
             continue
         bad: list[str] = []
         for col, exp in want.items():
-            val = row.get(col)
+            if col not in row:
+                bad.append(col)  # an absent column is schema drift, never a SQL NULL
+                continue
+            val = row[col]
             if col in time_cols:
                 if exp is None:
                     if val is not None:
@@ -231,6 +235,9 @@ def compare_rows(
             elif col in float32_cols:
                 if not _float32_equal(exp, val):
                     bad.append(col)
+            elif col in decimal_cols:
+                if not _decimal_equal(exp, val):
+                    bad.append(col)
             elif col == "results":
                 if not _result_equal(exp, _normalise_results(val)):
                     bad.append(col)
@@ -242,6 +249,17 @@ def compare_rows(
         if extra:
             errors.append(f"{table}: row {k[:2]} has unexpected columns {extra}")
     return errors, anchors
+
+
+def _decimal_equal(want: Any, got: Any) -> bool:
+    """Exact decimal equality of two text values ('0' equals '0.000000'); no tolerance."""
+    if not isinstance(want, str) or not isinstance(got, str):
+        return False
+    try:
+        a, b = Decimal(want), Decimal(got)
+    except InvalidOperation:
+        return False
+    return a.is_finite() and b.is_finite() and a == b
 
 
 def _result_equal(want: Any, got: Any) -> bool:
@@ -264,6 +282,7 @@ def table_columns() -> dict[str, dict[str, tuple[str, ...]]]:
         "time": {**canonical.PG_TIME_COLUMNS, **canonical.CH_TIME_COLUMNS},
         "f64": {**canonical.PG_FLOAT_COLUMNS, **canonical.CH_FLOAT64_COLUMNS},
         "f32": {"retrievals": ("query_embedding",)},
+        "dec": dict(canonical.CH_DECIMAL_COLUMNS),
     }
 
 
@@ -290,6 +309,7 @@ def compare_restore(
                 time_cols=cols["time"].get(table, ()),
                 float64_cols=cols["f64"].get(table, ()),
                 float32_cols=cols["f32"].get(table, ()),
+                decimal_cols=cols["dec"].get(table, ()),
             )
             errors += errs
             anchors |= found
@@ -304,6 +324,17 @@ def compare_restore(
                 f"the restore anchor is {int(age)} s old, expected under {MAX_ANCHOR_AGE_S}"
             )
     return errors, anchor
+
+
+def untouched_problems(counts: Mapping[str, int]) -> list[str]:
+    """The application tables the pack never writes must still be empty after the restore."""
+    errors: list[str] = []
+    for table in canonical.PG_UNTOUCHED_TABLES:
+        if table not in counts:
+            errors.append(f"{table} could not be read back")
+        elif counts[table] != 0:
+            errors.append(f"{table} holds {counts[table]} rows")
+    return errors
 
 
 def check_spend(

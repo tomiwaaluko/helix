@@ -217,6 +217,8 @@ PG_JSON_COLUMNS = {
 }
 PG_FLOAT_COLUMNS = {"finetune_jobs": ("before_recall", "after_recall")}
 CH_FLOAT64_COLUMNS = {"eval_events": ("score",)}
+CH_DECIMAL_COLUMNS = {"llm_calls": ("cost_usd",)}
+PG_UNTOUCHED_TABLES = tuple(t for t in PG_APP_TABLES if t not in PG_PACK_TABLES)
 CH_FLOAT32_COLUMNS = {"retrievals": ("query_embedding",)}
 
 # system.columns (name, type) of the four fixture tables, in column order, as created by
@@ -282,12 +284,11 @@ CH_SCHEMA: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
+# Flat rows, grouped by the caller: the check must not depend on how a server serialises tuples.
 CH_SCHEMA_SQL = """
-SELECT table, groupArray(tuple(name, type)) AS cols
-FROM (SELECT table, name, type FROM system.columns
-      WHERE database = 'default' AND table IN ('spans','llm_calls','retrievals','eval_events')
-      ORDER BY table, position)
-GROUP BY table
+SELECT table, position, name, type FROM system.columns
+WHERE database = 'default' AND table IN ('spans','llm_calls','retrievals','eval_events')
+ORDER BY table, position
 """
 
 

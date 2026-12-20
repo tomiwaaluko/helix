@@ -144,20 +144,29 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
 def pack_env_errors(env: Mapping[str, str]) -> list[str]:
     """A pack may only come from this run's own staged directory, pinned to a reviewed commit.
 
-    The host env file carries all three of DIR, DIGEST and COMMIT (and local images only); the
-    verifier container sees just the digest of what it mounted. A pack directory anywhere else,
-    or one without its digest and commit, is refused.
+    The host env file carries MODE=pack and all three of DIR, DIGEST and COMMIT (and local
+    images only); the verifier container sees the mode and the digest of what it mounted. A
+    pack directory anywhere else, or one without its digest and commit, is refused.
     """
     errors: list[str] = []
     present = [k for k in PACK_ENV_KEYS if env.get(k)]
     digest = env.get("SANDBOX_PACK_DIGEST", "")
+    mode = env.get("SANDBOX_PACK_MODE", "")
     if digest and not re.fullmatch(r"[0-9a-f]{64}", digest):
         errors.append("SANDBOX_PACK_DIGEST: must be a sha256 hex digest")
+    if mode not in ("", "smoke", "pack"):
+        errors.append("SANDBOX_PACK_MODE: must be smoke or pack")
+    if mode == "pack" and not digest:
+        errors.append("SANDBOX_PACK_MODE=pack needs SANDBOX_PACK_DIGEST")
+    if digest and mode != "pack":
+        errors.append("SANDBOX_PACK_DIGEST is only valid with SANDBOX_PACK_MODE=pack")
     local = env.get("SANDBOX_LOCAL_IMAGES", "")
     if local not in ("", "1"):
         errors.append("SANDBOX_LOCAL_IMAGES: must be 1 or unset")
     host = bool(env.get("SANDBOX_PACK_DIR") or env.get("SANDBOX_PACK_COMMIT"))
     if host:
+        if mode != "pack":
+            errors.append("a pack directory needs SANDBOX_PACK_MODE=pack")
         if len(present) != len(PACK_ENV_KEYS):
             errors.append(
                 "SANDBOX_PACK_DIR, SANDBOX_PACK_DIGEST and SANDBOX_PACK_COMMIT go together"
@@ -709,7 +718,6 @@ def _audit_rehearse_packs(code: str) -> list[str]:
             "a pack restore needs the fresh-target gate before the first compose call",
         ),
         ("fresh-volumes", "a pack restore needs the fresh-volumes gate before the seed"),
-        ("seed-attempted", "one restore per stack needs the seed-attempted marker"),
         ("--pack-commit", "a pack must be pinned to a reviewed commit"),
     ):
         at = code.find(needle)

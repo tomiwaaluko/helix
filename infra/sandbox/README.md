@@ -154,7 +154,7 @@ is passed through `verify.py redact`.
 demo: 420 documents, 24 two-hop questions, 21 `deep_research` runs replayed offline plus three
 runs whose state is authored (failed, cancelled, running), a 63-event baseline eval
 (`sbx03-baseline-v1`, the real harness and scorers), a finetune job and an embedding job, a disk
-LLM cache (45 entries) and full datastore rows. The smoke seed stays the default and is
+LLM cache (45 entries), 44 restored model calls and full datastore rows. The smoke seed stays the default and is
 byte-identical to SBX-02; a pack is opt-in.
 
 | File | Content |
@@ -175,8 +175,10 @@ reranker (query-word overlap) are deterministic stand-ins. The retrieval profile
 ranking fails `make sandbox-pack-check`, and the answer is a new pack (`demo-v2`), not an edit.
 Scores are the harness's own, unrounded. The remote-shape rows (one `root` task per run,
 `{"result": str(answer)}` output, failed runs with `error {"message":"task failed"}`, the
-original message on the attempt row, a running run whose root task is `ready` with 0 attempts)
-follow `internal/store` and `remote_engine.py`; the three authored runs, the finetune job and the
+original message on the attempt row, a running run whose root task is `ready` with 0 attempts
+and therefore no spans, model calls or retrievals: its decompose call lives in the offline
+evidence and the cache only; a cancelled run keeps the telemetry of the attempt that was in
+flight) follow `internal/store` and `remote_engine.py`; the three authored runs, the finetune job and the
 embedding job are labelled `authored` in the manifest and their rows. `top_k` is 5 per
 subquery so the union fits `retrieval_recall@10`.
 
@@ -229,10 +231,24 @@ PACK_COMMIT=<sha>`):
 4. The verifier mounts that directory read-only (`type: bind`, `create_host_path: false`) and
    `seed` and `live` both repeat the no-follow allowlist and recompute the digest from the mount.
 
+**The run's own mode picks the path, never the mount.** The env file says `SANDBOX_PACK_MODE=pack`
+(or `smoke`, the default) and, for a pack, the digest; the verifier reads both from its
+environment (`run_mode`) before it opens the mount. A pack run verifies the mount against the
+digest first and parses only the verified bytes, so a missing, malformed, empty or other-format
+manifest fails the run: it can neither fall back to the smoke path nor report the pack phase as
+`n/a`. A smoke run that is handed a pack manifest fails too. Inconsistent combinations (pack mode
+without a digest, a digest without pack mode) are refused.
+
 **Local images only.** `--pack` implies `--local-images`, which holds for every compose call, not
 just `up`: an overlay (`compose.local-images.yml`) sets `pull_policy: never` and removes every
 `build` section, `verify.py compose` adds it to each call (including the one-off `tlsgen` and
-verifier runs) and refuses `build`, `pull`, `push` and an `up` without `--no-build --pull never`.
+verifier runs) and accepts only the supported command shapes: `up -d --no-build --pull never
+[--wait [--wait-timeout N]]` (each flag once, no services), `run [--rm -T --no-deps] tlsgen|verifier
+...`, `exec`, `stop`, `logs`, `ps`, `config` and `version`, with `--profile` as the only global
+option. Everything else (`build`, `pull`, `create`, `start`, `-f`, `--pull=always`, a repeated
+`--pull`, an entrypoint override...) is refused before any process starts, and before an `up` or
+`run` the wrapper renders the effective config and requires `pull_policy: never` and no `build`
+on every service.
 `image-check` inspects every image through the pinned local endpoint before any compose action
 and prints the image ids as evidence. A missing image stops the run; nothing is pulled.
 
@@ -251,8 +267,10 @@ and prints the image ids as evidence. A missing image stops the run; nothing is 
   (`YYYY-MM-DD HH:MM:SS.mmm`, UTC) and replaces the single token in both files, ClickHouse is
   written, then Postgres in one transaction. Any failure after the first ClickHouse insert exits 6
   (`partial restore: target spent; run cleanup and start a fresh run`). A second `seed` on the same
-  stack fails the gate, and `rehearse.sh` also keeps a `seed-attempted` marker. There is no append
-  and no repair.
+  stack fails the gate, and `verify.py compose` claims a `seed-attempted` marker in the run
+  directory (exclusive create, before the seed starts, kept even if it fails) at the point where
+  seeding is authorised, so a second `run ... verifier seed` for the run is refused before it
+  reaches Docker. There is no append and no repair.
 - Success prints `RESTORE pg_rows=<n> ch_rows=<m> anchor_ok` and the `restore_expect.json`
   SHA-256, which must be identical across runs of the same pack.
 
@@ -269,7 +287,13 @@ set is non-empty (an empty set is a failure, nothing measured is not zero), ever
 costs zero, and `sum(cost_usd)` is 0. The decoded BFF output of the trace run must equal the
 remote envelope `{"result": str(answer)}` on its own, whatever the database says. Scorer lists are
 compared sorted by scorer and `phase_clickhouse_typed` reads the newest call with an explicit
-`ORDER BY`. With the smoke seed the phase records `format 1: n/a`.
+`ORDER BY`. A column absent from a row is a mismatch (never read as SQL `NULL`), `cost_usd` is
+compared as an exact decimal (`0` equals `0.000000`, no tolerance) and the six application tables
+the pack never writes (`checkpoints`, `dead_letter_queue`, `workers`, `datasets`, `evals`,
+`failure_cases`) are re-read and must still be empty. With the smoke seed the phase records
+`format 1: n/a`; in a pack run a missing restore expectation is a failure. The ClickHouse schema
+is read back as flat `table, position, name, type` rows and grouped by position in the verifier,
+so the check does not depend on how a server serialises tuples.
 
 **Two separate claims.** *Replay*: restore the cache into an empty directory and rerun every
 question with both `completion_fn` and `cost_fn` refusing; 42 + 3 hits, 0 misses, 0 calls, and

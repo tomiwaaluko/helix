@@ -25,6 +25,32 @@
 
 ## Local sandbox
 
+### The mounted manifest decided whether the pack was verified at all
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review fixes)
+- **Symptom:** `seed` and `live` read the mounted `manifest.json` and entered the pack path only
+  if it said `pack_format: 2`. A missing, malformed or format-1 manifest in a pack run therefore
+  fell through to the smoke seed (or to a pack phase reported as `n/a`).
+- **Root cause:** the artifact being verified chose whether to be verified.
+- **Fix:** `verify.run_mode` takes the run's mode and digest from the environment the host
+  wrote (`SANDBOX_PACK_MODE`, `SANDBOX_PACK_DIGEST`); a pack run verifies the mount first and
+  parses only the verified bytes; a smoke run refuses a pack manifest; `phase_pack` fails when
+  a pack run has no restore expectation.
+- **Guard:** `test_fail_closed.py` (eight bad manifests through `cmd_seed` and `cmd_live`, the
+  smoke path spied on, the env contract).
+- **Watch for:** any decision about trust that is read from the thing being trusted.
+
+### ClickHouse schema verification depended on tuple serialisation
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review fixes)
+- **Symptom:** the schema query aggregated `tuple(name, type)` and unpacked each element
+  positionally; a server that returns named tuples as objects makes Python read the keys.
+- **Fix:** the query selects flat `table, position, name, type` rows and `ch_actual_schema`
+  groups them by position (positions may be ints or strings; a missing field or a repeated
+  position is an error).
+- **Guard:** `test_restore_gate.py` flat-row tests, including reversed arrival order.
+- **Watch for:** relying on how any server renders compound values over JSON.
+
 ### `/sys/class/net` inside `unshare --net` still lists the host's interfaces
 
 - **Date / session:** 2026-12-19, Devin (SBX-03)

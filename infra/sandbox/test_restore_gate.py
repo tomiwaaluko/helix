@@ -47,6 +47,7 @@ class FakeStore:
         schema_edit: Any = None,
         fail_ch_insert: int | None = None,
         fail_pg: bool = False,
+        reverse_columns: bool = False,
     ) -> None:
         self.migrations = (
             migrations if migrations is not None else [[str(canonical.PG_VERSION), "f"]]
@@ -54,6 +55,8 @@ class FakeStore:
         self.tables, self.counts = tables, counts or {}
         self.ch_tables = list(ch_tables)
         self.schema_edit, self.fail_ch_insert, self.fail_pg = schema_edit, fail_ch_insert, fail_pg
+        self.reverse_columns = reverse_columns
+        self.column_queries: list[str] = []
         self.log: list[str] = []
         self.ch_inserts: list[str] = []
         self.pg_files: list[str] = []
@@ -95,7 +98,13 @@ class FakeStore:
             schema = {t: [list(c) for c in cols] for t, cols in canonical.CH_SCHEMA.items()}
             if self.schema_edit:
                 self.schema_edit(schema)
-            return {"data": [{"table": t, "cols": cols} for t, cols in schema.items()]}
+            flat = [
+                {"table": t, "position": str(i), "name": n, "type": ty}
+                for t, cols in schema.items()
+                for i, (n, ty) in enumerate(cols, 1)
+            ]
+            self.column_queries.append(sql)
+            return {"data": list(reversed(flat)) if self.reverse_columns else flat}
         return {"data": [{"one": 1}]}
 
 
@@ -229,6 +238,63 @@ def test_clickhouse_schema_mismatch_fails_before_insert():
         schema["other"] = [["a", "String"]]
 
     assert seed(FakeStore(schema_edit=extra_table))[0] == 1
+
+
+def test_clickhouse_schema_is_read_back_as_flat_rows_not_tuples():
+    store = FakeStore()
+    code, _, _ = seed(store)
+    assert code == 0 and len(store.column_queries) == 1
+    sql = store.column_queries[0]
+    for needle in ("table", "position", "name", "type", "FROM system.columns"):
+        assert needle in sql
+    assert "tuple(" not in sql and "groupArray" not in sql, "no tuple serialisation to depend on"
+
+
+def test_the_schema_check_groups_flat_rows_by_position_whatever_order_they_arrive_in():
+    store = FakeStore(reverse_columns=True)
+    assert verify.ch_actual_schema(store) == {
+        t: [tuple(c) for c in cols] for t, cols in canonical.CH_SCHEMA.items()
+    }
+    assert seed(FakeStore(reverse_columns=True))[0] == 0
+
+
+def test_schema_positions_may_be_strings_or_ints():
+    rows = [
+        {"table": "t", "position": 2, "name": "b", "type": "String"},
+        {"table": "t", "position": "10", "name": "c", "type": "UInt8"},
+        {"table": "t", "position": "1", "name": "a", "type": "String"},
+    ]
+
+    class S:
+        def ch(self, sql, **kw):
+            return {"data": rows}
+
+    assert verify.ch_actual_schema(S()) == {  # type: ignore[arg-type]
+        "t": [("a", "String"), ("b", "String"), ("c", "UInt8")]
+    }
+
+
+def test_a_schema_row_that_is_missing_a_field_or_repeats_a_position_fails_the_gate():
+    good = {"table": "spans", "position": "1", "name": "trace_id", "type": "String"}
+
+    class Broken:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def ch(self, sql, **kw):
+            return {"data": self.rows}
+
+    for rows in ([{k: v for k, v in good.items() if k != "type"}], [good, good]):
+        with pytest.raises(ValueError):
+            verify.ch_actual_schema(Broken(rows))  # type: ignore[arg-type]
+
+
+def test_a_flat_response_with_one_column_changed_is_still_caught():
+    def retype(schema):
+        schema["eval_events"][4][1] = "Float32"
+
+    store = FakeStore(schema_edit=retype)
+    assert seed(store)[0] == 1 and store.ch_inserts == []
 
 
 def test_partial_restore_exit6_then_retry_refused():

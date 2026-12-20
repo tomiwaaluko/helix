@@ -12,9 +12,9 @@
   "expect": {
     "clickhouse_counts": {
       "eval_events": 63,
-      "llm_calls": 45,
+      "llm_calls": 44,
       "retrievals": 45,
-      "spans": 203
+      "spans": 201
     },
     "clickhouse_llm_call_row": {
       "completion_tokens": 4,

@@ -106,6 +106,11 @@ def build_spans(rec: RunRec, seed: int, n: int) -> list[Span]:
     """The workflow, task, llm and retrieval spans of one run, with deterministic timing."""
     q = rec.question
     spans: list[Span] = []
+    if rec.state == "running":
+        # A freshly dispatched run: its root task is `ready` with 0 attempts, nobody has claimed
+        # it, so it has no spans, model calls or retrievals. The decompose call stays in the
+        # offline evidence and the cache only.
+        return spans
     root = "workflow" if rec.state in ("replayed", "failed") else None
     d1 = jitter(seed, f"{n}/llm1", 900, 1900)
     dec = Span("decompose", _node("decompose", 0), "task", root, 8, 12 + d1 + 6)
@@ -460,7 +465,7 @@ def _run_rows(
             }
         )
     llm_spans = [s for s in spans if s.kind == "llm"]
-    for s, llm in zip(llm_spans, rec.llms, strict=True):
+    for s, llm in zip(llm_spans, rec.llms[: len(llm_spans)], strict=True):
         ch["llm_calls"].append(
             {
                 "trace_id": trace,

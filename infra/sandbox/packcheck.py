@@ -160,6 +160,22 @@ def world_checks(files: Mapping[str, bytes]) -> list[str]:
     return errors
 
 
+def telemetry_attempt_problems(
+    pg: Mapping[str, list[dict[str, Any]]], ch: Mapping[str, list[dict[str, Any]]]
+) -> list[str]:
+    """No span, model call or retrieval may belong to a run whose root task is still `ready`:
+    a task nobody has claimed has had no attempt, so it cannot have made one."""
+    status = {t["run_id"]: t["status"] for t in pg["tasks"]}
+    errors: list[str] = []
+    for table in ("spans", "llm_calls", "retrievals"):
+        stray = {r["run_id"] for r in ch[table] if status.get(r["run_id"]) == "ready"}
+        errors += [
+            f"{table}: run {rid[:8]} has telemetry but its root task was never claimed"
+            for rid in sorted(stray)
+        ]
+    return errors
+
+
 def bookkeeping(files: Mapping[str, bytes]) -> list[str]:
     """Replayed versus authored runs, one root task each, referential integrity, zero spend."""
     errors: list[str] = []
@@ -215,8 +231,10 @@ def bookkeeping(files: Mapping[str, bytes]) -> list[str]:
         errors.append("a span names a parent that does not exist")
     llm = ch["llm_calls"]
     llm_spans = {(s["trace_id"], s["span_id"]): s for s in spans if s["kind"] == "llm"}
-    if len(llm) != 45 or {(c["trace_id"], c["span_id"]) for c in llm} != set(llm_spans):
-        errors.append("llm_calls must be 45 rows joined one-to-one with the llm spans")
+    want_calls = 2 * len(m["runs_meta"]["replayed"]) + 2  # failed and cancelled made one each
+    if len(llm) != want_calls or {(c["trace_id"], c["span_id"]) for c in llm} != set(llm_spans):
+        errors.append(f"llm_calls must be {want_calls} rows joined one-to-one with the llm spans")
+    errors += telemetry_attempt_problems(pg, ch)
     if any(c["cost_usd"] != "0.000000" for c in llm) or any(
         s["attributes"].get("cost_usd") != "0" or s["attributes"].get("cache_hit") != "false"
         for s in llm_spans.values()

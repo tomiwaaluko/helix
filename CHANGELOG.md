@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Sandbox pack review fixes (SBX-03).** A pack run now selects its path from its own env
+  (`SANDBOX_PACK_MODE` and the digest), never from the mounted manifest, so a missing, malformed
+  or other-format manifest fails closed instead of falling back to the smoke seed or reporting
+  `n/a`. The ClickHouse schema check reads flat `system.columns` rows (no tuple serialisation).
+  Local-image runs accept only the supported compose command shapes and re-render the effective
+  config before `up` and `run`; the one-seed-per-run marker moved into `verify.py compose`. The
+  exact comparison treats a missing column as a mismatch, compares `cost_usd` as an exact
+  decimal and rechecks the six unwritten Postgres tables empty. The running authored run has no
+  telemetry (its root was never claimed): 44 restored model calls, 45 cache entries.
+
 - **Sandbox demo data pack `demo-v1` (SBX-03).** `infra/sandbox/packs/demo-v1/` (about 1 MB):
   420 fictional documents, 24 two-hop questions, 21 `deep_research` runs replayed offline with a
   scripted model through the real workflow, retriever, disk LLM cache and eval harness, three

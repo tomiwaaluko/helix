@@ -1,6 +1,5 @@
 """Isolation witnesses, forbidden environment and the network-denied runner script."""
 
-import os
 import shutil
 import stat
 import subprocess

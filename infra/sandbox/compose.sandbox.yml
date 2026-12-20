@@ -217,6 +217,7 @@ services:
       HELIX_CH_PASSWORD: ${HELIX_CH_PASSWORD:?set HELIX_CH_PASSWORD in the sandbox env file}
       HELIX_NATS_TOKEN: ${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}
       HELIX_API_TOKEN: ${HELIX_API_TOKEN:?set HELIX_API_TOKEN in the sandbox env file}
+      SANDBOX_PACK_MODE: ${SANDBOX_PACK_MODE:-smoke}
       SANDBOX_PACK_DIGEST: ${SANDBOX_PACK_DIGEST:-}
     volumes:
       - ./infra/sandbox/verify.py:/sandbox/verify.py:ro

@@ -122,6 +122,51 @@ def test_relative_timestamp_shift_1ms_fails():
     assert any("different anchors" in e for e in compare(pg, ch)[0])
 
 
+def test_a_missing_column_is_not_a_sql_null():
+    pg, ch = simulate()
+    assert pg["runs"][0]["finished_at"] is not None
+    del pg["runs"][0]["finished_at"]
+    errors, _ = compare(pg, ch)
+    assert any("runs" in e and "finished_at" in e for e in errors)
+    pg, ch = simulate()
+    run = next(r for r in pg["runs"] if r["finished_at"] is None)
+    del run["finished_at"]
+    assert any("finished_at" in e for e in compare(pg, ch)[0]), "even where NULL was expected"
+    pg, ch = simulate()
+    del pg["runs"][0]["output"]
+    assert any("output" in e for e in compare(pg, ch)[0])
+    pg, ch = simulate()
+    del ch["llm_calls"][0]["cost_usd"]
+    assert any("cost_usd" in e for e in compare(pg, ch)[0])
+
+
+def test_a_present_null_still_matches_an_expected_null():
+    pg, ch = simulate()
+    run = next(r for r in pg["runs"] if r["finished_at"] is None)
+    assert "finished_at" in run
+    assert compare(pg, ch)[0] == []
+    pg, ch = simulate()
+    next(r for r in pg["runs"] if r["output"] is not None)["output"] = None
+    assert any("output" in e for e in compare(pg, ch)[0])
+
+
+@pytest.mark.parametrize("cost", ["0.000000", "0", "0.0", "0.00", "-0", "0E-6"])
+def test_cost_is_compared_as_an_exact_decimal_not_as_text(cost):
+    pg, ch = simulate()
+    ch["llm_calls"][0]["cost_usd"] = cost
+    assert compare(pg, ch)[0] == []
+
+
+@pytest.mark.parametrize(
+    "cost", ["0.000001", "1", "-0.000001", "nan", "free", "", None, "0.0000001"]
+)
+def test_any_nonzero_or_unreadable_cost_still_fails(cost):
+    pg, ch = simulate()
+    ch["llm_calls"][0]["cost_usd"] = cost
+    errors = compare(pg, ch)[0]
+    assert any("llm_calls" in e and "cost_usd" in e for e in errors)
+
+
 def test_the_two_stores_must_share_the_anchor():
     pg, _ = simulate(ANCHOR)
     _, ch = simulate(ANCHOR + timedelta(seconds=1))
@@ -268,6 +313,14 @@ class FakeLive:
         self.pg, self.ch_rows = pg, ch
         self.calls, self.spans, self.total = calls, spans, total
         self.queries: list[str] = []
+        self.untouched = {
+            t: 0 for t in canonical.PG_APP_TABLES if t not in canonical.PG_PACK_TABLES
+        }
+
+    def pg_rows(self, sql: str, password: str | None = None) -> list[list[str]]:
+        self.queries.append(sql)
+        names = re.findall(r"SELECT '(\w+)'", sql)
+        return [[n, str(self.untouched[n])] for n in names if n in self.untouched]
 
     def pg_json(self, sql: str) -> Any:
         self.queries.append(sql)
@@ -325,7 +378,39 @@ def test_the_phase_passes_on_a_perfect_restore():
     ctx, rec = make_ctx(good_live(), FakeClient(run_output()))
     verify.phase_pack(ctx)
     assert rec.failures == 0, [r for r in rec.records if not r["ok"]]
-    assert len(rec.records) == 5
+    assert len(rec.records) == 6
+
+
+def test_the_six_tables_the_pack_never_writes_are_rechecked_empty():
+    live = good_live()
+    ctx, rec = make_ctx(live, FakeClient(run_output()))
+    verify.phase_pack(ctx)
+    asked = [q for q in live.queries if "UNION ALL" in q]
+    assert len(asked) == 1
+    for table in canonical.PG_APP_TABLES:
+        assert (f"FROM {table}" in asked[0]) is (table not in canonical.PG_PACK_TABLES)
+    for table in live.untouched:
+        live = good_live()
+        live.untouched[table] = 1
+        ctx, rec = make_ctx(live, FakeClient(run_output()))
+        verify.phase_pack(ctx)
+        failed = [r for r in rec.records if not r["ok"]]
+        assert (
+            len(failed) == 1
+            and "never writes" in failed[0]["check"]
+            and table in failed[0]["detail"]
+        )
+
+
+def test_an_untouched_table_that_cannot_be_read_back_fails():
+    assert packverify.untouched_problems({}) and len(packverify.untouched_problems({})) == 6
+    zero = {t: 0 for t in canonical.PG_APP_TABLES if t not in canonical.PG_PACK_TABLES}
+    assert packverify.untouched_problems(zero) == []
+    assert packverify.untouched_problems({**zero, "datasets": 2}) == ["datasets holds 2 rows"]
+    assert any(
+        "workers" in e
+        for e in packverify.untouched_problems({k: v for k, v in zero.items() if k != "workers"})
+    )
 
 
 def test_bff_envelope_independent_check():

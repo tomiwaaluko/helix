@@ -1550,24 +1550,6 @@
         "status": "ok",
         "total_tokens": 112,
         "trace_id": "0845bcb3b53af98bb5a0fb940ba013f0"
-      },
-      {
-        "completion_tokens": 11,
-        "completion_uri": "",
-        "cost_usd": "0.000000",
-        "duration_ms": 1402,
-        "model": "helix-sandbox/synthetic-v1",
-        "prompt_tokens": 100,
-        "prompt_uri": "",
-        "provider": "synthetic",
-        "run_id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
-        "span_id": "bb77ce788d506b2c",
-        "start_time": {
-          "offset_ms": 571728
-        },
-        "status": "ok",
-        "total_tokens": 111,
-        "trace_id": "04b0566fe03efbb638c2e4cfc194642d"
       }
     ],
     "retrievals": [
@@ -10543,71 +10525,6 @@
         "status_message": "",
         "task_id": "8a2b9e69-f083-5814-a025-bb34e7c37b5c",
         "trace_id": "0845bcb3b53af98bb5a0fb940ba013f0",
-        "worker_id": "4e6d24aa-c9a6-50c1-80fe-080064f3ff2c"
-      },
-      {
-        "attempt_number": 1,
-        "attributes": {
-          "attempt_number": "1",
-          "evidence": "offline-local",
-          "node_id": "decompose#0",
-          "run_id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
-          "synthetic": "true",
-          "task_id": "7bdecb6b-a788-5aeb-9bd6-fc86c357c39c",
-          "worker_id": "4e6d24aa-c9a6-50c1-80fe-080064f3ff2c"
-        },
-        "end_time": {
-          "offset_ms": 570320
-        },
-        "kind": "task",
-        "name": "decompose#0",
-        "parent_span_id": "",
-        "run_id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
-        "service_name": "sbx03-seed",
-        "span_id": "48579c6faee1ab4b",
-        "start_time": {
-          "offset_ms": 571732
-        },
-        "status": "ok",
-        "status_message": "",
-        "task_id": "7bdecb6b-a788-5aeb-9bd6-fc86c357c39c",
-        "trace_id": "04b0566fe03efbb638c2e4cfc194642d",
-        "worker_id": "4e6d24aa-c9a6-50c1-80fe-080064f3ff2c"
-      },
-      {
-        "attempt_number": 1,
-        "attributes": {
-          "attempt_number": "1",
-          "cache_hit": "false",
-          "completion_tokens": "11",
-          "cost_usd": "0",
-          "evidence": "offline-local",
-          "kind": "llm",
-          "model": "helix-sandbox/synthetic-v1",
-          "prompt_tokens": "100",
-          "provider": "synthetic",
-          "replayed": "false",
-          "run_id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
-          "synthetic": "true",
-          "task_id": "7bdecb6b-a788-5aeb-9bd6-fc86c357c39c",
-          "worker_id": "4e6d24aa-c9a6-50c1-80fe-080064f3ff2c"
-        },
-        "end_time": {
-          "offset_ms": 570326
-        },
-        "kind": "llm",
-        "name": "llm_call",
-        "parent_span_id": "48579c6faee1ab4b",
-        "run_id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
-        "service_name": "sbx03-seed",
-        "span_id": "bb77ce788d506b2c",
-        "start_time": {
-          "offset_ms": 571728
-        },
-        "status": "ok",
-        "status_message": "",
-        "task_id": "7bdecb6b-a788-5aeb-9bd6-fc86c357c39c",
-        "trace_id": "04b0566fe03efbb638c2e4cfc194642d",
         "worker_id": "4e6d24aa-c9a6-50c1-80fe-080064f3ff2c"
       }
     ]

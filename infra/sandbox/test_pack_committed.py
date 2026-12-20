@@ -201,7 +201,7 @@ def test_eval_harness_faithful(ch, manifest):
 def test_restored_spend_is_exactly_zero_and_one_to_one(ch):
     spans = {(s["trace_id"], s["span_id"]): s for s in ch["spans"] if s["kind"] == "llm"}
     calls = ch["llm_calls"]
-    assert len(calls) == 45 and {(c["trace_id"], c["span_id"]) for c in calls} == set(spans)
+    assert len(calls) == 44 and {(c["trace_id"], c["span_id"]) for c in calls} == set(spans)
     assert {c["cost_usd"] for c in calls} == {"0.000000"}
     assert {s["attributes"]["cost_usd"] for s in spans.values()} == {"0"}
     assert {s["attributes"]["cache_hit"] for s in spans.values()} == {"false"}
@@ -214,8 +214,27 @@ def test_call_counts_two_per_success_and_one_per_authored_state(ch, manifest):
         per_run[c["run_id"]] = per_run.get(c["run_id"], 0) + 1
     for rid in manifest["runs_meta"]["replayed"]:
         assert per_run[rid] == 2
-    for rid in manifest["runs_meta"]["authored"].values():
-        assert per_run[rid] == 1
+    authored = manifest["runs_meta"]["authored"]
+    assert per_run[authored["failed"]] == 1 and per_run[authored["cancelled"]] == 1
+    assert authored["running"] not in per_run, "a run nobody has claimed has no model call"
+    assert sum(per_run.values()) == 44
+
+
+def test_the_running_run_has_no_telemetry_because_its_root_was_never_claimed(pg, ch, manifest):
+    running = manifest["runs_meta"]["authored"]["running"]
+    root = next(t for t in pg["tasks"] if t["run_id"] == running)
+    assert root["status"] == "ready" and root["attempts"] == 0
+    for table in ("spans", "llm_calls", "retrievals"):
+        assert [r for r in ch[table] if r["run_id"] == running] == [], table
+    assert manifest["expect"]["clickhouse_counts"]["llm_calls"] == 44
+
+
+def test_no_telemetry_may_name_an_attempt_of_a_root_that_was_never_claimed(pg, ch, files):
+    assert packcheck.telemetry_attempt_problems(pg, ch) == []
+    running = next(r for r in pg["runs"] if r["status"] == "running")
+    bad = [*ch["spans"], {**ch["spans"][0], "run_id": running["id"], "attempt_number": 1}]
+    problems = packcheck.telemetry_attempt_problems(pg, {**ch, "spans": bad})
+    assert problems and "never claimed" in problems[0]
 
 
 def test_timestamps_are_offsets_from_one_anchor(pg, ch, manifest):
