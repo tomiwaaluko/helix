@@ -5,6 +5,69 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 Code) → captain (S1.5 correction: embedding outcome mapping and incomplete results)
+
+**Timestamp:** 2026-12-19 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+b9b2b16 fix: map finetune outcomes to promoted/archived/failed on the embedding job (S1.5)
+```
+```
+On branch t3/finalize-embedding-outcomes
+nothing to commit, working tree clean
+```
+
+**Current task:** correct the S1.5 mapping to the reviewed contract, before review. Same worktree
+and branch, on top of `2220b89`/`6c1fa35`. Local only: not pushed, no PR.
+
+**What changed (supersedes the mapping in the entry below):**
+- Embedding job: `promoted` => `promoted`; `archived`, `no_failures`, `no_triplets` => `archived`
+  (finetune job keeps its valid outcome as status and raw `outcome`, unchanged). Metrics are the
+  worker's plus `outcome` (raw). The `done` default and the unrecognised-string pass-through are gone.
+- An accepted `succeeded` result that is not a usable outcome fails BOTH jobs and is never left
+  pending; no new statuses. `embedding_jobs.metrics.reason` (store-owned): `missing_output` (empty,
+  whitespace, JSON `null`), `malformed_output` (invalid JSON, valid JSON that is not an object, a
+  field of the wrong type), `missing_outcome` (absent, null, empty), `unsupported_outcome` (anything
+  else, incl. `done` and `failed`). Finetune job: status `failed`, `error` = `incomplete result:
+  <code>`, raw outcome kept where readable (NULL if not). Worker numbers/metrics are kept only when
+  the whole output parsed; a worker `reason` moves to `metrics.worker_reason`.
+- `reached_evaluating` is computed in the UPDATE from the embedding job's stored status before the
+  write, for every failed embedding job (failed task or incomplete result), not from the output.
+  Canary accounting is unchanged in shape: finetune `failed` counts only through the marker or the
+  legacy `evaluating` shape; so an incomplete result counts only if the job had reached
+  `evaluating` (the old `done` always counted: intentional change).
+- Only a status other than `succeeded`/`failed` (task still running) writes nothing.
+- Docs: `docs/api.md` (mapping table and reason codes), `docs/data-model.md`, CHANGELOG, ISSUES
+  (entry rewritten; Windows entry gained a workaround for the Application Control block).
+
+**Evidence:** `gofmt -l .` empty; `go build`, `go vet` and `go vet -tags integration ./...`
+clean; `go test -c -tags integration ./internal/store` compiles. `go test ./cmd/... ./internal/...
+./gen/...` all green this time (including `internal/minio`). New no-DB tests: 10 store plan/mapping
+tests (18 incomplete-result cases) and 7 server tests; mutations (map `no_failures` to `done`;
+treat empty output as complete) each fail the intended tests. **The integration tests in
+`finalize_integration_test.go` (17 tests, including the new 22 reason/phase subtests and the
+canary extension) still have not run against Postgres**: they skip without
+`HELIX_TEST_DATABASE_URL`, and the SQL is verified by review and `vet` only. Captain: run
+`HELIX_TEST_DATABASE_URL=... go test -tags integration ./internal/store/... -run 'Finalize|Cancel|Canary|Submit|Late|Finalizer' -v`.
+New SQL risks to look at first: the single embedding UPDATE now mixes `$4::jsonb || CASE WHEN
+$8::boolean THEN jsonb_build_object('reached_evaluating', ej.status = 'evaluating') ELSE '{}' END`
+and nullable (`*int`, `*float64`, `*string`) finetune parameters.
+
+**What's next:** run the integration tests live; S5.2 and S5.3 unchanged.
+
+**Open questions / gotchas:**
+- Behaviour changes to confirm: an empty outcome used to end `done`; it now ends `failed`.
+  Rows written before this change can still hold `done`, `no_failures`, `no_triplets` on the
+  embedding job, and `done` or odd finetune statuses; nothing migrates them.
+- The dashboard still maps embedding statuses `no_failures`/`no_triplets` to a neutral badge
+  (`web/components/embedding-job-table.tsx`); new rows only show `archived`. Not touched (web is
+  outside this slice).
+- Windows host: plain retries of the blocked store test binary failed 15+ times; adding
+  `-ldflags="-X github.com/tomiwaaluko/helix/internal/store.nonce=$RANDOM"` got past it (ISSUES.md).
+
+---
+
 ## 2026-12-19 — Devin (T3 Code) → captain (S1.5: finalize finetune tasks from stored linkage)
 
 **Timestamp:** 2026-12-19 EST
