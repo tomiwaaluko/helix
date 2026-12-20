@@ -7,6 +7,7 @@ values.
 
 from __future__ import annotations
 
+import html
 import ipaddress
 import json
 import re
@@ -16,7 +17,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 REQUIRED_SECRETS = ("HELIX_PG_PASSWORD", "HELIX_CH_PASSWORD", "HELIX_NATS_TOKEN", "HELIX_API_TOKEN")
 REQUIRED_SETTINGS = (
@@ -553,34 +554,66 @@ def _audit_rehearse(code: str) -> list[str]:
         errors.append("rehearse.sh: the exit trap must be armed only after run-acquire succeeds")
     if "run-cleanup" not in code or "CLEANUP FAILED" not in code:
         errors.append("rehearse.sh: cleanup must go through run-cleanup and report failure")
-    if "kill -0" not in code or "--owner-dead" not in code:
-        errors.append("rehearse.sh: --down must verify the owner is gone before cleaning")
+    if "--recover" not in code:
+        errors.append(
+            "rehearse.sh: --down must use run-cleanup --recover (liveness is decided in Python)"
+        )
+    if re.search(r"\bkill\s+-0\b|--owner-dead", code):
+        errors.append("rehearse.sh: owner liveness must not be asserted from the shell")
+    if re.search(r'--owner-pid\s+"?\$\$', code):
+        errors.append("rehearse.sh: $$ is an MSYS pid on Git Bash; pass the Windows pid instead")
+    if "/winpid" not in code:
+        errors.append(
+            "rehearse.sh: pass the Windows pid of the owner on Git Bash (/proc/$$/winpid)"
+        )
     return errors
 
 
 # ── referenced assets ──
 
+_EXT = r"(?:js|mjs|css|woff2?|ttf|otf|eot|png|jpe?g|gif|svg|ico|webp|avif|json|webmanifest|txt|map)"
+_QUERY = r"(?:\?[A-Za-z0-9_\-.~%&=+,:;@/?!$*]*)?"
 _ASSET = re.compile(
-    r"(?:/_next/)?(static/[A-Za-z0-9_@~%+./\[\]-]*?"
-    r"\.(?:js|css|woff2?|ttf|png|jpe?g|svg|ico|webp|avif|json))(?![A-Za-z0-9_])"
+    r"(?:/_next/)?(static/[A-Za-z0-9_@~%+./\[\]-]*?\." + _EXT + _QUERY + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
 )
-_CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")\s]+)['\"]?\s*\)")
+_CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")\s]+)['\"]?\s*\)", re.IGNORECASE)
+_CSS_IMPORT = re.compile(r"@import\s+['\"]([^'\"]+)['\"]", re.IGNORECASE)
 ASSET_LIMIT = 2000
+BS = chr(92)
 
 FetchFn = Callable[[str], tuple[int, list[tuple[str, str]], bytes]]
 
 
+def _is_css(path: str) -> bool:
+    return urlsplit(path).path.lower().endswith(".css")
+
+
+def page_asset_text(headers: Iterable[tuple[str, str]], body: str) -> str:
+    """Markup plus `Link` preload headers, so both are searched the same way."""
+    links = [value for key, value in headers if key.lower() == "link"]
+    return "\n".join([*links, body])
+
+
 def extract_assets(text: str, base: str = "/") -> list[str]:
-    """Same-origin /_next/static/ paths referenced by a page, script list or stylesheet."""
+    """Same-origin /_next/static/ paths (with their exact query) referenced by a page,
+    script list, `Link` header or stylesheet. Only the fragment is dropped.
+
+    HTML entities and the JSON escapes used in the flight data are decoded first so that
+    `&amp;`, `&#38;` and the JSON unicode escape of an ampersand in a query all become the
+    `&` the browser requests.
+    """
+    text = html.unescape(text).replace(BS + "u0026", "&").replace(BS + "/", "/")
     found = {"/_next/" + m.group(1) for m in _ASSET.finditer(text)}
-    if base.endswith(".css"):
-        for m in _CSS_URL.finditer(text):
-            ref = m.group(1)
+    if _is_css(base):
+        refs = [m.group(1) for m in _CSS_URL.finditer(text)]
+        refs += [m.group(1) for m in _CSS_IMPORT.finditer(text)]
+        for ref in refs:
             if ref.startswith(("data:", "http:", "https:", "//")):
                 continue
-            resolved = urljoin(base, ref).split("?", 1)[0].split("#", 1)[0]
-            if resolved.startswith("/_next/static/"):
-                found.add(resolved)
+            parts = urlsplit(urljoin(base, ref))
+            if parts.path.startswith("/_next/static/"):
+                found.add(parts.path + (f"?{parts.query}" if parts.query else ""))
     return sorted(found)
 
 
@@ -601,8 +634,8 @@ def collect_assets(
     """
     report = AssetReport()
     queue: list[str] = []
-    for page, html in sorted(pages.items()):
-        refs = extract_assets(html)
+    for page, markup in sorted(pages.items()):
+        refs = extract_assets(markup)
         report.per_page[page] = len(refs)
         if not refs:
             report.errors.append(f"{page}: references no static assets")
@@ -617,7 +650,7 @@ def collect_assets(
         if status != 200:
             report.errors.append(f"{path}: HTTP {status}")
             continue
-        if path.endswith(".css"):
+        if _is_css(path):
             more = extract_assets(body.decode(errors="replace"), base=path)
             queue += [r for r in more if r not in report.fetched and r not in queue]
     return report

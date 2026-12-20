@@ -589,8 +589,8 @@ def test_shipped_rehearse_script_passes_the_ownership_audit():
     [
         ("trap cleanup EXIT\n", "trap cleanup EXIT\n  sbx down -v\n"),
         ('eval "$ACQUIRED"', 'eval "$("${VERIFY[@]}" run-acquire --owner-pid "$$" --shell)"'),
-        ("kill -0", "true #"),
-        ("--owner-dead", "--force"),
+        ("--recover", "--force"),
+        ('--owner-pid "$OWNER_PID"', '--owner-pid "$$"'),
         ("CLEANUP FAILED", "cleanup problem"),
     ],
 )
@@ -612,3 +612,112 @@ def test_rehearse_audit_flags_swallowed_cleanup_failure():
         'elif "${VERIFY[@]}" run-cleanup --run "$RUN_ID" --token "$RUN_TOKEN" || true; then',
     )
     assert any("swallows" in e for e in audit.audit_scripts({"rehearse.sh": text}))
+
+
+# ── asset discovery is consistent across forms; queries are fetched exactly ──
+
+BS = chr(92)
+EXTENSIONS = ["js", "mjs", "css", "woff", "woff2", "ttf", "otf", "eot", "png", "jpg", "jpeg",
+              "gif", "svg", "ico", "webp", "avif", "json", "webmanifest"]  # fmt: skip
+
+
+@pytest.mark.parametrize("ext", EXTENSIONS)
+def test_every_static_extension_is_found_in_preload_absolute_and_bare_forms(ext):
+    want = f"/_next/static/media/a1b2.{ext}"
+    preload = f'<link rel="preload" href="{want}" as="font" crossorigin=""/>'
+    absolute = f'<script src="{want}"></script>'
+    bare = f'self.__next_f.push([1,"static/media/a1b2.{ext}"])'
+    for text in (preload, absolute, bare):
+        assert audit.extract_assets(text) == [want], text
+
+
+def test_otf_font_preload_is_discovered_and_fetched():
+    page = '<link rel="preload" href="/_next/static/media/brand.otf" as="font" type="font/otf"/>'
+    fetch, calls = fake_site({"/_next/static/media/brand.otf": (200, b"otf")})
+    report = audit.collect_assets({"/runs": page}, fetch)
+    assert calls == ["/_next/static/media/brand.otf"] and report.errors == []
+
+
+def test_link_response_headers_are_scanned_like_markup():
+    headers = [
+        ("Content-Type", "text/html"),
+        ("Link", "</_next/static/media/a.woff2>; rel=preload; as=font"),
+    ]
+    text = audit.page_asset_text(headers, "<p>no markup assets</p>")
+    assert audit.extract_assets(text) == ["/_next/static/media/a.woff2"]
+    assert audit.extract_assets(audit.page_asset_text([("Server", "nginx")], "")) == []
+
+
+def test_query_strings_are_kept_exactly_and_only_the_fragment_is_dropped():
+    text = (
+        '<link rel="stylesheet" href="/_next/static/css/app.css?dpl=dpl_Ab12&amp;x=1"/>'
+        '<script src="/_next/static/chunks/a.js?v=2#frag"></script>'
+        '<script src="/_next/static/chunks/b.js#only-fragment"></script>'
+        '<script src="/_next/static/chunks/e.js?q=a&#38;r=b"></script>'
+        '["static/chunks/c.js?dpl=zz' + BS + 'u0026k=v"]'
+    )
+    assert audit.extract_assets(text) == [
+        "/_next/static/chunks/a.js?v=2",
+        "/_next/static/chunks/b.js",
+        "/_next/static/chunks/c.js?dpl=zz&k=v",
+        "/_next/static/chunks/e.js?q=a&r=b",
+        "/_next/static/css/app.css?dpl=dpl_Ab12&x=1",
+    ]
+
+
+def test_the_same_asset_in_every_form_collapses_to_one_normalized_path():
+    text = (
+        '<script src="/_next/static/chunks/m.js?dpl=1"></script>'
+        '"static/chunks/m.js?dpl=1" \\"/_next/static/chunks/m.js?dpl=1\\"'
+    )
+    assert audit.extract_assets(text) == ["/_next/static/chunks/m.js?dpl=1"]
+
+
+def test_different_queries_are_different_assets_and_are_fetched_with_the_query():
+    text = "".join(f'<script src="/_next/static/chunks/m.js?v={n}"></script>' for n in (1, 2))
+    fetch, calls = fake_site(
+        {"/_next/static/chunks/m.js?v=1": (200, b"1"), "/_next/static/chunks/m.js?v=2": (200, b"2")}
+    )
+    report = audit.collect_assets({"/runs": text}, fetch)
+    assert sorted(calls) == ["/_next/static/chunks/m.js?v=1", "/_next/static/chunks/m.js?v=2"]
+    assert report.errors == [] and report.per_page == {"/runs": 2}
+    missing_query = audit.collect_assets(
+        {"/runs": text}, fake_site({"/_next/static/chunks/m.js": (200, b"")})[0]
+    )
+    assert len(missing_query.errors) == 2, (
+        "a fetch without the query must not satisfy a query asset"
+    )
+
+
+def test_css_references_keep_queries_drop_fragments_and_follow_imports():
+    css = (
+        "@font-face{src:url(../media/f.woff2?v=3#iefix) format('woff2'),"
+        "url('/_next/static/media/g.otf?x=1')}"
+        '@import "../css/more.css?dpl=9";'
+        "a{background:url(data:image/png;base64,AAA)}b{x:url(//cdn.example/x.png)}"
+    )
+    assert audit.extract_assets(css, base="/_next/static/css/a.css?dpl=1") == [
+        "/_next/static/css/more.css?dpl=9",
+        "/_next/static/media/f.woff2?v=3",
+        "/_next/static/media/g.otf?x=1",
+    ]
+
+
+def test_css_with_a_query_still_triggers_the_css_closure():
+    page = '<link rel="stylesheet" href="/_next/static/css/app.css?dpl=1"/>'
+    fetch, calls = fake_site(
+        {
+            "/_next/static/css/app.css?dpl=1": (200, b"a{src:url(../media/f.otf?v=2)}"),
+            "/_next/static/media/f.otf?v=2": (200, b"font"),
+        }
+    )
+    report = audit.collect_assets({"/runs": page}, fetch)
+    assert report.errors == [] and calls == [
+        "/_next/static/css/app.css?dpl=1",
+        "/_next/static/media/f.otf?v=2",
+    ]
+
+
+def test_json_escaped_slashes_in_flight_data_are_decoded():
+    text = '"' + BS + "/_next" + BS + "/static" + BS + "/chunks" + BS + '/j.js?v=1"'
+    assert audit.extract_assets(text) == ["/_next/static/chunks/j.js?v=1"]

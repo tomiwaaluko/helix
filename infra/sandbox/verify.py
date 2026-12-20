@@ -5,7 +5,8 @@ Host side (needs only Python and the docker CLI):
   run-acquire  take exclusive ownership of the sandbox, pin one local Docker endpoint,
                and write this run's private env file
   run-status   print a field of the current lock (used by --down)
-  run-cleanup  remove exactly this run's resources and surface any failure
+  run-cleanup  remove exactly this run's resources and surface any failure; --token for the
+               owner, --recover only if this tool itself finds the owner process gone
   compose      run `docker compose` for a run: its project, the two files, its env file,
                the pinned endpoint
   static       render the compose config and audit it; needs no Docker daemon
@@ -40,6 +41,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import audit
 import ignore
@@ -224,11 +226,15 @@ def cmd_run_status(field_name: str) -> int:
     return 0
 
 
-def cmd_run_cleanup(run_id: str, token: str | None, owner_dead: bool) -> int:
+def _no_docker(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    raise SandboxError("no pinned docker endpoint for this run; refusing to call docker")
+
+
+def cmd_run_cleanup(run_id: str, token: str | None, recover: bool) -> int:
     local = local_dir()
     endpoint = runstate.pinned_endpoint(local / "runs" / run_id / "sandbox.env")
-    runner = pinned_runner(endpoint) if endpoint else host_runner
-    errors = runstate.cleanup_run(local, run_id, runner, token=token, owner_dead=owner_dead)
+    runner = pinned_runner(endpoint) if endpoint else _no_docker
+    errors = runstate.cleanup_run(local, run_id, runner, token=token, recover=recover)
     for e in errors:
         print(f"CLEANUP FAILED: {e}", file=sys.stderr)
     if not errors:
@@ -393,8 +399,12 @@ def preflight_checks(env_file: Path) -> Recorder:
     env = audit.parse_env(env_file.read_text())
     rec.secrets = secret_values(env)
     endpoint = runstate.pinned_endpoint(env_file)
-    local = bool(endpoint and endpoint.startswith(runstate.LOCAL_SCHEMES))
-    rec.check(phase, "run is pinned to one local docker endpoint", local, endpoint or "none")
+    try:
+        local = bool(endpoint) and bool(runstate.validate_endpoint(endpoint or ""))
+        why = endpoint or "none"
+    except SandboxError as e:
+        local, why = False, str(e)
+    rec.check(phase, "run is pinned to one local docker endpoint", local, why)
     if not local or endpoint is None:
         return rec
     check_compose_version(rec, phase)
@@ -831,6 +841,9 @@ class Ctx:
             self.collect(f"{method} {path} [{resp.status}]", resp)
         return resp
 
+    def remember_page(self, path: str, resp: Resp) -> None:
+        self.pages[path] = audit.page_asset_text(resp.headers, resp.text)
+
     def upstream(self, method: str, path: str, *, host: str, **kw: Any) -> Resp:
         resp = self.client.plain(method, path, host=host, port=WEB_PORT, **kw)
         self.collect(f"upstream {method} {path} [{resp.status}]", resp)
@@ -1084,7 +1097,7 @@ def phase_reads(ctx: Ctx) -> None:
         ok = r.status == 200 and "text/html" in (r.header("content-type") or "")
         rec.check(p, f"page {path}", ok, f"status={r.status}")
         if ok:
-            ctx.pages[path] = r.text
+            ctx.remember_page(path, r)
     r = ctx.edge("HEAD", "/api/runs")
     rec.check(p, "HEAD /api/runs is not a 5xx", r.status < 500, f"status={r.status}")
 
@@ -1302,7 +1315,7 @@ def phase_ratelimit(ctx: Ctx) -> None:
         audit.expect_ratelimit(statuses, RATE_BURST),
         f"leading_200={leading} 429s={statuses.count(429)}",
     )
-    asset = next((a for a in ctx.assets if a.endswith(".js")), None)
+    asset = next((a for a in ctx.assets if urlsplit(a).path.endswith(".js")), None)
     if asset:
         codes = [ctx.edge("GET", asset, limited=False, collect=False).status for _ in range(30)]
         rec.check(
@@ -1393,7 +1406,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run", required=True)
     group = s.add_mutually_exclusive_group(required=True)
     group.add_argument("--token")
-    group.add_argument("--owner-dead", action="store_true")
+    group.add_argument("--recover", action="store_true")
     s = sub.add_parser("compose")
     s.add_argument("--env-file", required=True)
     s.add_argument("args", nargs=argparse.REMAINDER)
@@ -1431,7 +1444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ns.cmd == "run-status":
             return cmd_run_status(ns.field)
         if ns.cmd == "run-cleanup":
-            return cmd_run_cleanup(ns.run, ns.token, ns.owner_dead)
+            return cmd_run_cleanup(ns.run, ns.token, ns.recover)
         if ns.cmd == "compose":
             args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
             return run_compose(env_path(), args).returncode

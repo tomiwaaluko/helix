@@ -10,11 +10,14 @@
   fail without them; placeholders, dev defaults and weak values are refused everywhere),
   enables NATS auth, and disables Qdrant, Redis and MinIO. Each rehearsal takes an exclusive
   lock and gets its own env file, compose project and ownership labels, resolves and pins
-  one local Docker endpoint before any daemon call, and cleans up only its own resources
-  (`--down` and the exit trap cannot remove another run, and a cleanup failure is reported
-  and keeps the lock). The image build context is an allow-list that denies dotenv, key and
+  one local Docker endpoint (only a local Windows named pipe on Windows) before any daemon
+  call, and cleans up only its own resources: the owner cleans up with its token, while
+  `--down` recovers a run only if Python itself finds the recorded owner process gone, and
+  all cleanups are serialized by an OS lock (a cleanup failure is reported and keeps the
+  lock). The image build context is an allow-list that denies dotenv, key and
   credential files. The verifier uses the stock `psql` client instead of a hand-written
-  Postgres client and scans every asset referenced by every exercised page. Compose
+  Postgres client and scans every asset referenced by every exercised page (including `.otf`, `Link`
+  preloads and exact query strings). Compose
   >= 2.24.4 is required. The edge refuses unknown or
   missing SNI at the TLS layer, answers 421 for any Host other than the canonical
   authority, redirects HTTP to a fixed origin, allows only `GET`/`HEAD`, overwrites

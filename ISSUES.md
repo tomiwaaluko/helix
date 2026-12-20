@@ -64,6 +64,59 @@
 - **Watch for:** any new script that calls docker or compose directly instead of through
   `verify.py compose` and `run-cleanup`.
 
+### The verifier container could not import the modules `verify.py` had grown to need
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** (found by a new offline test, before any live run) the compose overlay mounted
+  only `verify.py`, `audit.py` and `wire.py` into the verifier, but the previous round added
+  `import runstate` and `import ignore` to `verify.py`, so `verify.py seed` and `live` would have
+  died with `ModuleNotFoundError` inside the container.
+- **Fix:** mount `ignore.py`, `runstate.py` and `procinfo.py` too.
+- **Guard:** `test_every_module_verify_py_needs_is_mounted_into_the_verifier_container` walks the
+  transitive local imports of `verify.py` and requires a mount for each; it fails on the
+  previous compose file.
+
+### An endpoint "allow-list" by string prefix accepted a pipe on another machine
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** `startswith("npipe://")` would have accepted `npipe://server/pipe/docker_engine`
+  and `unix://` on Windows, and a pipe name with `..`.
+- **Fix:** `runstate.validate_endpoint` parses the URL: on Windows only
+  `npipe:////./pipe/<name>` (empty netloc, no query or fragment, name without separators);
+  elsewhere only an absolute `unix:///path`. `pinned_env` and `acquire` validate again, and
+  `DOCKER_HOST` is validated before any command. Precedence was re-verified against Docker CLI
+  29.4.3: `DOCKER_HOST` > `DOCKER_CONTEXT` > configured current context
+  (`docker context show` prints `default` when `DOCKER_HOST` is set).
+- **Guard:** `test_runstate.py` (accept and reject tables for both platforms, no-call-before-
+  validation, and a test that compares resolution with the installed CLI's own answers).
+
+### Owner liveness was asserted by the shell, with the wrong pid, and `os.kill(pid, 0)` kills on Windows
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** `--down` trusted `kill -0 "$pid"` in bash. On Git Bash `$$` is an MSYS pid that is
+  not the Windows pid (observed: bash `$$` 1071, winpid 30524, Python's parent pid something
+  else again), and a Python port using `os.kill(pid, 0)` would call `TerminateProcess` on Windows.
+- **Fix:** `procinfo.probe_process` (Windows `OpenProcess`/`GetExitCodeProcess`/`GetProcessTimes`
+  through ctypes, POSIX `/proc` or `ps`) returns missing, present with a start token, or unknown.
+  `run-acquire` records pid plus start time (rehearse.sh passes `/proc/$$/winpid`) and refuses an
+  owner it cannot identify. `cleanup_run(recover=True)` proceeds only on a definitive "dead"
+  (missing, or same pid with a different start time) and refuses alive, unknown, tampered or
+  disagreeing records. Token cleanup never consults liveness. All cleanups share one OS file lock.
+- **Guard:** `test_runstate.py` (liveness table, racing recoveries run `compose down` once,
+  cross-process lock) and `test_procinfo.py` (real local processes).
+
+### Asset discovery missed `.otf` and dropped query strings
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** the extractor listed a fixed set of extensions without `.otf` and, for stylesheet
+  references, fetched `path` instead of `path?query`, so a versioned asset could be skipped or
+  fetched as a different URL.
+- **Fix:** one regex for markup, bare flight-data paths, `Link` headers and CSS `url()` and
+  `@import`; wider extension list; entities and JSON escapes decoded first; the exact query is
+  fetched and only the fragment is removed.
+- **Guard:** per-extension tests, query and fragment tests, and a fake-edge test of
+  `phase_disclosure`.
+
 ### An allow-listed build context still shipped untracked dotenv files
 
 - **Date / session:** 2026-12-19, Devin (SBX-02 review round)

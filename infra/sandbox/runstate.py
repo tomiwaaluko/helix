@@ -3,7 +3,8 @@
 One rehearsal owns the sandbox at a time. Acquiring it creates a lock file with
 O_EXCL, a private run directory (fresh secrets, owner record) and a unique compose
 project, so a second run, `--down` or an exit trap can never act on another run's
-resources. Nothing here talks to Docker except through the injected runner.
+resources. Nothing here talks to Docker except through the injected runner, and owner
+liveness is decided here from a recorded process identity, never from a caller's claim.
 """
 
 from __future__ import annotations
@@ -15,22 +16,26 @@ import re
 import secrets
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+import sys
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import audit
+import procinfo
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+Probe = Callable[[int], procinfo.ProcState]
 
 COMPOSE_FILES = ("infra/compose/docker-compose.yml", "infra/sandbox/compose.sandbox.yml")
 MIN_COMPOSE = (2, 24, 4)
 RUN_LABEL = "io.helix.sandbox.run"
 PROJECT_LABEL = "com.docker.compose.project"
 RUN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
-LOCAL_SCHEMES = ("unix://", "npipe://")
 DOCKER_OVERRIDES = (
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
@@ -38,6 +43,8 @@ DOCKER_OVERRIDES = (
     "DOCKER_CERT_PATH",
     "DOCKER_TLS",
 )
+PIPE_PATH_RE = re.compile(r"^//\./pipe/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+UNSAFE_CHARS_RE = re.compile(r"[\s\\\x00-\x1f\x7f]")
 
 
 class SandboxError(Exception):
@@ -93,7 +100,10 @@ def scrubbed_env(environ: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def pinned_env(environ: Mapping[str, str], endpoint: str) -> dict[str, str]:
+def pinned_env(
+    environ: Mapping[str, str], endpoint: str, platform: str = sys.platform
+) -> dict[str, str]:
+    validate_endpoint(endpoint, platform)
     env = {k: v for k, v in scrubbed_env(environ).items() if k not in DOCKER_OVERRIDES}
     env["DOCKER_HOST"] = endpoint
     return env
@@ -102,30 +112,56 @@ def pinned_env(environ: Mapping[str, str], endpoint: str) -> dict[str, str]:
 # ── Docker endpoint ──
 
 
-def resolve_endpoint(environ: Mapping[str, str], runner: Runner) -> tuple[str, str]:
+def _not_local(endpoint: str, why: str) -> SandboxError:
+    return SandboxError(f"docker endpoint {endpoint!r} is not a local {why}; refusing to run")
+
+
+def validate_endpoint(endpoint: str, platform: str = sys.platform) -> str:
+    """Accept only a local endpoint, judged on the parsed URL and before any daemon call.
+
+    Windows: only `npipe:////./pipe/<name>` (the local `.` pipe host; a pipe on another
+    machine or any path trickery is refused). Elsewhere: only an absolute `unix://` socket
+    path with no host, query or `..` segment.
+    """
+    if not endpoint:
+        raise SandboxError("could not resolve a local docker endpoint")
+    if UNSAFE_CHARS_RE.search(endpoint):
+        raise _not_local(endpoint, "endpoint (whitespace, backslash or control character)")
+    try:
+        parts = urlsplit(endpoint)
+        host, port, user = parts.hostname, parts.port, parts.username
+    except ValueError:
+        raise _not_local(endpoint, "endpoint (unparseable)") from None
+    if parts.netloc or host or port or user or parts.query or parts.fragment:
+        raise _not_local(endpoint, "socket or pipe (it names a host, user, query or fragment)")
+    if platform == "win32":
+        if parts.scheme != "npipe" or not PIPE_PATH_RE.match(parts.path):
+            raise _not_local(endpoint, "Windows named pipe (expected npipe:////./pipe/<name>)")
+    else:
+        segments = parts.path.split("/")
+        if parts.scheme != "unix" or not parts.path.startswith("/") or ".." in segments:
+            raise _not_local(endpoint, "unix socket (expected unix:///absolute/path)")
+    return endpoint
+
+
+def resolve_endpoint(
+    environ: Mapping[str, str], runner: Runner, platform: str = sys.platform
+) -> tuple[str, str]:
     """Resolve the one endpoint the docker CLI would use, then require it to be local.
 
-    Docker's own precedence applies: DOCKER_HOST overrides any context; otherwise the
-    effective context (DOCKER_CONTEXT, then the configured current context) decides. Only
-    CLI-side `context` commands run here, never a daemon call.
+    Docker CLI 29.4.3 precedence (checked against the installed CLI): DOCKER_HOST overrides
+    everything, including DOCKER_CONTEXT; otherwise the effective context (DOCKER_CONTEXT,
+    then the configured current context) decides. Only CLI-side `context` commands run
+    here, never a daemon call, and a DOCKER_HOST is validated before any command at all.
     """
     host = environ.get("DOCKER_HOST", "")
     if host:
-        endpoint, source = host, "DOCKER_HOST"
-    else:
-        name = runner(["docker", "context", "show"]).stdout.strip()
-        inspect = runner(
-            ["docker", "context", "inspect", name, "--format", "{{.Endpoints.docker.Host}}"]
-        )
-        endpoint, source = inspect.stdout.strip(), f"context {name}"
-    if not endpoint:
-        raise SandboxError("could not resolve a local docker endpoint")
-    if not endpoint.startswith(LOCAL_SCHEMES):
-        raise SandboxError(
-            f"docker endpoint {endpoint!r} (from {source}) is not a local socket or pipe; "
-            "refusing to run"
-        )
-    return endpoint, source
+        return validate_endpoint(host, platform), "DOCKER_HOST"
+    name = runner(["docker", "context", "show"]).stdout.strip()
+    inspect = runner(
+        ["docker", "context", "inspect", name, "--format", "{{.Endpoints.docker.Host}}"]
+    )
+    return validate_endpoint(inspect.stdout.strip(), platform), f"context {name}"
 
 
 # ── run ownership ──
@@ -161,15 +197,31 @@ def _write_private(path: Path, text: str) -> None:
         f.write(text)
 
 
-def acquire(local: Path, owner_pid: int, endpoint: str) -> Run:
-    """Take exclusive ownership of the sandbox, or raise without touching anything."""
-    local.mkdir(parents=True, exist_ok=True)
-    run_id, token = secrets.token_hex(6), secrets.token_hex(16)
-    try:
-        _write_private(
-            _lock_path(local),
-            json.dumps({"run_id": run_id, "owner_pid": owner_pid, "created": _now()}),
+def acquire(
+    local: Path,
+    owner_pid: int,
+    endpoint: str,
+    *,
+    probe: Probe = procinfo.probe_process,
+    platform: str = sys.platform,
+) -> Run:
+    """Take exclusive ownership of the sandbox, or raise without touching anything.
+
+    The owner process must be identifiable now (present, with a start token), otherwise its
+    death could never be established later and the run would be unrecoverable.
+    """
+    validate_endpoint(endpoint, platform)
+    state = probe(owner_pid)
+    if state.state != "present" or not state.start:
+        raise SandboxError(
+            f"cannot establish the identity of owner process {owner_pid} ({state.state}); "
+            "refusing to take the sandbox"
         )
+    run_id, token = secrets.token_hex(6), secrets.token_hex(16)
+    identity = {"owner_pid": owner_pid, "owner_start": state.start, "created": _now()}
+    local.mkdir(parents=True, exist_ok=True)
+    try:
+        _write_private(_lock_path(local), json.dumps({"run_id": run_id, **identity}))
     except FileExistsError:
         held = read_lock(local) or {}
         raise SandboxError(
@@ -183,19 +235,14 @@ def acquire(local: Path, owner_pid: int, endpoint: str) -> Run:
         env = audit.generate_env()
         env["SANDBOX_RUN_ID"] = run_id
         _write_private(run_dir / "sandbox.env", audit.render_env(env))
-        _write_private(
-            run_dir / "owner.json",
-            json.dumps(
-                {
-                    "run_id": run_id,
-                    "token": token,
-                    "owner_pid": owner_pid,
-                    "endpoint": endpoint,
-                    "state": "active",
-                    "created": _now(),
-                }
-            ),
-        )
+        owner = {
+            "run_id": run_id,
+            "token": token,
+            "endpoint": endpoint,
+            "state": "active",
+            **identity,
+        }
+        _write_private(run_dir / "owner.json", json.dumps(owner))
     except BaseException:
         shutil.rmtree(run_dir, ignore_errors=True)
         _lock_path(local).unlink(missing_ok=True)
@@ -216,6 +263,69 @@ def pinned_endpoint(env_file: Path) -> str | None:
     return str(owner["endpoint"]) if owner else None
 
 
+# ── serialized cleanup ──
+
+
+def _lock_nonblocking(f: Any) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(f: Any) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def cleanup_guard(local: Path) -> Iterator[None]:
+    """Exclusive, non-blocking, OS-level lock: at most one cleanup or recovery at a time.
+
+    The lock dies with the process, so a crashed cleanup never wedges the next one.
+    """
+    local.mkdir(parents=True, exist_ok=True)
+    with open(local / "cleanup.lock", "a+b") as f:
+        f.write(b"x")
+        f.flush()
+        try:
+            _lock_nonblocking(f)
+        except OSError:
+            raise SandboxError("another sandbox cleanup is in progress") from None
+        try:
+            yield
+        finally:
+            _unlock(f)
+
+
+def owner_liveness(lock: Mapping[str, Any], owner: Mapping[str, Any], probe: Probe) -> str:
+    """'alive' | 'dead' | 'unknown', from the recorded owner identity and a fresh probe."""
+    for key in ("owner_pid", "owner_start"):
+        if lock.get(key) != owner.get(key):
+            return "disagree"
+    pid, start = owner.get("owner_pid"), owner.get("owner_start")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or not start:
+        return "unknown"
+    state = probe(pid)
+    if state.state == "missing":
+        return "dead"
+    if state.state != "present" or not state.start:
+        return "unknown"
+    return "alive" if state.start == str(start) else "dead"
+
+
 def _ids(runner: Runner, kind: str, label: str) -> tuple[set[str], str]:
     base = {
         "ps": ["ps", "-a", "-q"],
@@ -234,9 +344,28 @@ def cleanup_run(
     runner: Runner,
     *,
     token: str | None = None,
-    owner_dead: bool = False,
+    recover: bool = False,
+    probe: Probe = procinfo.probe_process,
 ) -> list[str]:
-    """Remove exactly this run's resources. Returns errors; an empty list means fully clean."""
+    """Remove exactly this run's resources. Returns errors; an empty list means fully clean.
+
+    Two ways to prove the right to clean up:
+    - `token`: the owner's own secret from run-acquire. Works while the owner is alive.
+    - `recover`: no secret; allowed only if the recorded owner process is definitively gone,
+      which is decided here from a fresh probe (ambiguity refuses).
+    Every attempt, whichever way, runs under one OS-level guard, so recoveries and owner
+    cleanups can never interleave.
+    """
+    try:
+        with cleanup_guard(local):
+            return _cleanup_locked(local, run_id, runner, token, recover, probe)
+    except SandboxError as e:
+        return [str(e)]
+
+
+def _cleanup_locked(
+    local: Path, run_id: str, runner: Runner, token: str | None, recover: bool, probe: Probe
+) -> list[str]:
     if not RUN_ID_RE.match(run_id):
         return [f"invalid run id {run_id!r}"]
     lock = read_lock(local)
@@ -247,9 +376,19 @@ def cleanup_run(
     owner = _owner(env_file)
     if owner is None:
         return [f"run {run_id} has no ownership record; nothing was removed"]
-    proven = (token is not None and hmac.compare_digest(token, str(owner["token"]))) or owner_dead
-    if not proven:
-        return [f"ownership of run {run_id} not proven (token mismatch or owner still alive)"]
+    if token is not None:
+        if not hmac.compare_digest(token, str(owner.get("token", ""))):
+            return [f"token for run {run_id} does not match; nothing was removed"]
+    elif recover:
+        verdict = owner_liveness(lock, owner, probe)
+        if verdict == "disagree":
+            return [f"lock and owner record of run {run_id} disagree about the owner; refusing"]
+        if verdict == "alive":
+            return [f"owner of run {run_id} is still alive; recovery refused"]
+        if verdict != "dead":
+            return [f"owner liveness of run {run_id} cannot be established; recovery refused"]
+    else:
+        return [f"no proof of ownership for run {run_id} (give its token, or --recover)"]
 
     project = project_name(run_id)
     run_label = f"{RUN_LABEL}={run_id}"

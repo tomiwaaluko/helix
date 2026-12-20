@@ -36,18 +36,27 @@ host ──(nothing published)──X
   exclusive create, a private run directory and a unique compose project
   `helix-sbx-<run id>`. Every service, network and volume is labelled
   `io.helix.sandbox.run=<run id>`. A second run is refused while the lock exists and touches
-  nothing. The exit trap is armed only after the lock is held and cleans up only its own run
-  (it must present the run token). `--down` removes only the run that holds the lock and
-  refuses while that run's process is alive. Cleanup refuses to run `compose down` if the
-  project contains a resource without the run label, and afterwards it lists leftovers by
-  label: any failure is printed, the exit status is non-zero (3 when the rehearsal itself
-  passed), and the lock is kept until a later `--down` succeeds.
-- **One Docker endpoint.** `run-acquire` resolves the endpoint exactly as the docker CLI
-  would (`DOCKER_HOST` overrides any context, otherwise the effective context), requires a
-  local `unix://` or `npipe://` socket, and exits before any daemon call if it is not. The
-  endpoint is recorded in the run and forced through `DOCKER_HOST` for every later docker
-  and compose call (`DOCKER_CONTEXT`, TLS variables and `COMPOSE_*` are dropped), so a
-  context switch mid-run cannot redirect cleanup.
+  nothing. The owner process is recorded as pid plus start time (the Windows pid on Git
+  Bash, since `$$` is an MSYS pid) and acquisition fails if it cannot be identified.
+- **Cleanup has two proofs, both checked in Python.** The owner's exit trap presents the run
+  token and may clean up while it is itself alive. `--down` (`run-cleanup --recover`) has no
+  secret: Python probes the recorded process and proceeds only if it is definitively gone
+  (missing, or the pid now has a different start time). Alive, unknown, a missing or
+  tampered record, or a lock and owner record that disagree all refuse. The shell cannot
+  assert liveness. Every cleanup or recovery runs under an exclusive, non-blocking OS file
+  lock (`cleanup.lock`, released automatically if the process dies), so attempts never
+  interleave. Cleanup refuses to run `compose down` if the project contains a resource
+  without the run label, lists leftovers by label afterwards, prints any failure, exits
+  non-zero (3 when the rehearsal itself passed) and keeps the lock until a later `--down`
+  succeeds.
+- **One local Docker endpoint.** `run-acquire` resolves the endpoint with Docker CLI 29.4.3
+  precedence (`DOCKER_HOST` overrides any context, including `DOCKER_CONTEXT`; otherwise the
+  effective context) and validates the parsed URL before any daemon call. On Windows only
+  `npipe:////./pipe/<name>` is accepted (no pipe host, no other machine, no path tricks, no
+  `unix://`); elsewhere only an absolute `unix:///path` socket. The endpoint is recorded,
+  re-validated and forced through `DOCKER_HOST` for every later docker and compose call
+  (`DOCKER_CONTEXT`, TLS variables and `COMPOSE_*` are dropped), so a context switch mid-run
+  cannot redirect cleanup.
 - The image build context is an allow-list (`Dockerfile.dockerignore`) that also denies
   `.env*`, `.npmrc`, key, certificate and credential files. `static` and `preflight` fail if
   any untracked file would still enter it.
@@ -61,7 +70,7 @@ Compose >= 2.24.4 (for `!reset` and `!override`), and bash. The rehearsal also n
 |---|---|---|
 | `make sandbox-check` | not needed | unit tests, then `verify.py static` (renders the compose config and audits it) |
 | `make sandbox-rehearse` | **required** | the full rehearsal below, then tears the stack down |
-| `make sandbox-down` | required | removes the resources of the run that holds the lock, if that run has exited; never another run |
+| `make sandbox-down` | required | removes the resources of the run that holds the lock, only if Python finds its owner process gone; never another run |
 
 Equivalent direct calls:
 
@@ -76,7 +85,7 @@ bash infra/sandbox/rehearse.sh --down     # optionally: --down --run <id>
 (pinned local endpoint, compose >= 2.24.4, Linux containers, build context clean, no
 `HELIX_HOLDOUT_UNLOCK`), a host loopback port snapshot, `tlsgen`, `build verifier`,
 `up -d --build --wait`, `nginx -t`, `seed`, `host-audit`, `live --phases main`,
-`stop orchestrator`, `live --phases error-path`, then `run-cleanup` unless `--keep`.
+`stop orchestrator`, `live --phases error-path`, then `run-cleanup --token` unless `--keep`.
 
 The first run pulls base images and builds the orchestrator, dashboard and verifier images
 (the verifier is python plus the stock `psql` client), so it needs network access to Docker
@@ -104,7 +113,7 @@ JSON line per run in `.local/evidence-<ts>.jsonl` plus the sanitized log
 | host | name, name with port, upper case, trailing dot accepted; other names, wrong port, IPs 421; app middleware still 403s an untrusted Host and ignores `x-middleware-subrequest` |
 | reads | 9 dashboard pages 200; BFF JSON with exact field checks on fixture rows; HEAD never 5xx; typed ClickHouse read (column types, values, fresh timestamps, row counts) |
 | mutations | POST, PUT, PATCH, DELETE, OPTIONS refused at the edge with `read-only sandbox`; Postgres row hashes, ClickHouse counts and NATS message count unchanged before and after; upstream CSRF control also rejected |
-| disclosure | every one of the 9 exercised pages is parsed for referenced `/_next/static/` assets (plus assets referenced from fetched stylesheets); each must return 200, with no cap and no exemption (a page with no assets, a non-200 asset or reaching the 2000-asset ceiling is a FAIL). Headers and bodies of all pages and assets are scanned: no secret value, dev default or bearer token, no `Authorization`, `X-Powered-By` or versioned `Server` header; `/.env` not served |
+| disclosure | every one of the 9 exercised pages is parsed for referenced `/_next/static/` assets (markup, `Link` preload headers, JSON flight data and fetched stylesheets, every asset type including `.otf`, each fetched with its exact query and only the fragment dropped); each must return 200, with no cap and no exemption (a page with no assets, a non-200 asset or reaching the 2000-asset ceiling is a FAIL). Headers and bodies of all pages and assets are scanned: no secret value, dev default or bearer token, no `Authorization`, `X-Powered-By` or versioned `Server` header; `/.env` not served |
 | ratelimit | burst of about 21 then 429; static assets exempt even while limited; recovers after refill |
 | error-path | with the orchestrator stopped the edge returns a fixed `503 {"error":"upstream unavailable"}`, and neither it nor the app's own 5xx carries a secret, DSN or stack trace |
 

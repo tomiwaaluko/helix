@@ -5,7 +5,8 @@
 #   bash infra/sandbox/rehearse.sh --keep          run and leave the stack up for inspection
 #   bash infra/sandbox/rehearse.sh --down [--run ID]
 #                                                  remove the resources of a finished, kept or
-#                                                  crashed run; refuses a run that is still active
+#                                                  crashed run; the Python side refuses unless it
+#                                                  finds the owning process gone
 #
 # Needs Docker Desktop with Linux containers, Python 3.12 and bash. Nothing is published
 # to the host, no host networking is used and no cloud or external endpoint is touched.
@@ -46,18 +47,15 @@ if [ "$DOWN" = 1 ]; then
     echo "run $RUN_ARG does not hold the sandbox lock (holder: $HOLDER); refusing" >&2
     exit 4
   fi
-  OWNER_PID="$("${VERIFY[@]}" run-status --field owner_pid)"
-  if [ -n "$OWNER_PID" ] && kill -0 "$OWNER_PID" 2>/dev/null; then
-    echo "run $HOLDER is still active (pid $OWNER_PID); refusing to remove it" >&2
-    exit 4
-  fi
-  "${VERIFY[@]}" run-cleanup --run "$HOLDER" --owner-dead
+  "${VERIFY[@]}" run-cleanup --run "$HOLDER" --recover
   exit $?
 fi
 
 "${VERIFY[@]}" static
 
-ACQUIRED="$("${VERIFY[@]}" run-acquire --owner-pid "$$" --shell)"
+# On Git Bash $$ is an MSYS pid; the Windows pid is what the Python side can look up.
+OWNER_PID="$(cat "/proc/$$/winpid" 2>/dev/null || echo "$$")"
+ACQUIRED="$("${VERIFY[@]}" run-acquire --owner-pid "$OWNER_PID" --shell)"
 eval "$ACQUIRED"
 RUN_DIR="$(dirname "$ENV_FILE")"
 

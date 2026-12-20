@@ -1,16 +1,29 @@
-"""Offline regression tests: run ownership, scoped cleanup and Docker endpoint pinning.
+"""Offline regression tests: endpoint validation, run ownership, owner liveness, serialized cleanup.
 
-Docker is never invoked. Runners are fakes that record every command they are given.
+Docker is never invoked. Runners are fakes that record every command they are given, and
+process liveness comes from an injected probe.
 """
 
 import json
+import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import Sequence
+from pathlib import Path
 
 import audit
+import procinfo
 import pytest
 import runstate
+
+WIN = sys.platform == "win32"
+LOCAL_ENDPOINT = (
+    "npipe:////./pipe/dockerDesktopLinuxEngine" if WIN else "unix:///var/run/docker.sock"
+)
+ALIVE = procinfo.ProcState("present", "100")
+GONE = procinfo.ProcState("missing", None)
+UNKNOWN = procinfo.ProcState("unknown", None)
 
 
 def done(stdout: str = "", rc: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -38,50 +51,182 @@ class FakeDocker:
         return done()
 
 
-# ── Docker endpoint resolution and pinning ──
+class Probe:
+    """Fake process table: pid -> state. Unknown pids are missing."""
+
+    def __init__(self, table: dict[int, procinfo.ProcState] | None = None):
+        self.table = table if table is not None else {111: ALIVE}
+        self.calls: list[int] = []
+
+    def __call__(self, pid: int) -> procinfo.ProcState:
+        self.calls.append(pid)
+        return self.table.get(pid, GONE)
+
+
+def acquire(tmp_path, pid=111, probe=None, endpoint=LOCAL_ENDPOINT):
+    return runstate.acquire(tmp_path / ".local", pid, endpoint, probe=probe or Probe({pid: ALIVE}))
+
+
+def project_calls(fake: FakeDocker) -> list[list[str]]:
+    return [c for c in fake.calls if c[:2] == ["docker", "compose"]]
+
+
+# ── endpoint validation: only a local Windows named pipe (or a local unix socket off Windows) ──
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "npipe:////./pipe/docker_engine",
+        "npipe:////./pipe/dockerDesktopLinuxEngine",
+        "npipe:////./pipe/my-engine.v2",
+    ],
+)
+def test_windows_accepts_only_local_named_pipes(endpoint):
+    assert runstate.validate_endpoint(endpoint, "win32") == endpoint
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "npipe://./pipe/docker_engine",
+        "npipe://server/pipe/docker_engine",
+        "npipe:////server/pipe/docker_engine",
+        "npipe:////./pipe/../docker_engine",
+        "npipe:////./pipe/a/b",
+        "npipe:////./pipe/",
+        "npipe:////./pipe/x?y=1",
+        "npipe:////./pipe/x#frag",
+        "npipe://user@host/pipe/x",
+        "npipe:////./pipe/x y",
+        "npipe:////./pipe/x\\y",
+        "npipe:////./PIPE/x/../../y",
+        "unix:///var/run/docker.sock",
+        "tcp://127.0.0.1:2375",
+        "tcp://localhost:2375",
+        "ssh://me@vps",
+        "http://localhost:2375",
+        "",
+    ],
+)
+def test_windows_rejects_remote_pipes_and_everything_else(endpoint):
+    with pytest.raises(runstate.SandboxError, match="local"):
+        runstate.validate_endpoint(endpoint, "win32")
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["unix:///var/run/docker.sock", "unix:///run/user/1000/docker.sock"]
+)
+def test_posix_accepts_only_absolute_local_unix_sockets(endpoint):
+    assert runstate.validate_endpoint(endpoint, "linux") == endpoint
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "unix://host/var/run/docker.sock",
+        "unix://var/run/docker.sock",
+        "unix:///var/run/../docker.sock",
+        "unix:///var/run/docker.sock?x=1",
+        "npipe:////./pipe/docker_engine",
+        "tcp://127.0.0.1:2375",
+        "fd://",
+    ],
+)
+def test_posix_rejects_non_unix_and_malformed_sockets(endpoint):
+    with pytest.raises(runstate.SandboxError, match="local"):
+        runstate.validate_endpoint(endpoint, "linux")
+
+
+def test_validation_happens_before_any_daemon_call_everywhere():
+    for endpoint in ("tcp://localhost:2375", "npipe://server/pipe/x", "ssh://me@vps"):
+        with pytest.raises(runstate.SandboxError):
+            runstate.pinned_env({"PATH": "/bin"}, endpoint)
+    fake = FakeDocker()
+    with pytest.raises(runstate.SandboxError):
+        runstate.resolve_endpoint({"DOCKER_HOST": "npipe://server/pipe/x"}, fake, "win32")
+    assert fake.calls == []
+
+
+# ── endpoint resolution follows the verified docker CLI 29.4.3 precedence ──
 
 
 def test_docker_host_env_wins_over_any_context():
     fake = FakeDocker()
     env = {"DOCKER_HOST": "npipe:////./pipe/dockerDesktopLinuxEngine", "DOCKER_CONTEXT": "remote"}
-    endpoint, source = runstate.resolve_endpoint(env, fake)
-    assert endpoint == "npipe:////./pipe/dockerDesktopLinuxEngine"
-    assert source == "DOCKER_HOST"
+    endpoint, source = runstate.resolve_endpoint(env, fake, "win32")
+    assert (endpoint, source) == ("npipe:////./pipe/dockerDesktopLinuxEngine", "DOCKER_HOST")
     assert fake.calls == []
 
 
 def test_context_is_resolved_through_docker_context_show():
     fake = FakeDocker(
-        {"context show": "desktop-linux\n", "context inspect desktop-linux": "unix:///d.sock\n"}
+        {
+            "context show": "desktop-linux\n",
+            "context inspect desktop-linux": "npipe:////./pipe/dockerDesktopLinuxEngine\n",
+        }
     )
-    assert runstate.resolve_endpoint({}, fake) == ("unix:///d.sock", "context desktop-linux")
+    got = runstate.resolve_endpoint({}, fake, "win32")
+    assert got == ("npipe:////./pipe/dockerDesktopLinuxEngine", "context desktop-linux")
     assert [c[:3] for c in fake.calls] == [
         ["docker", "context", "show"],
         ["docker", "context", "inspect"],
     ]
 
 
-@pytest.mark.parametrize(
-    "host", ["tcp://10.0.0.5:2375", "tcp://localhost:2375", "ssh://me@vps", "fd://", "", "unknown"]
-)
-def test_non_local_docker_host_is_rejected_before_any_docker_call(host):
-    fake = FakeDocker()
-    with pytest.raises(runstate.SandboxError, match="local"):
-        runstate.resolve_endpoint({"DOCKER_HOST": host} if host else {}, fake_with(host, fake))
-    assert not any(c[1] in ("info", "ps", "compose", "volume", "network") for c in fake.calls)
-
-
-def fake_with(host: str, fake: FakeDocker) -> FakeDocker:
-    if not host:
-        fake.answers = {"context show": "x\n", "context inspect x": "\n"}
-    return fake
-
-
-def test_remote_context_is_rejected_and_makes_no_daemon_call():
+def test_remote_context_is_rejected_and_makes_only_cli_side_calls():
     fake = FakeDocker({"context show": "prod\n", "context inspect prod": "ssh://root@vps\n"})
     with pytest.raises(runstate.SandboxError, match="not a local"):
-        runstate.resolve_endpoint({"DOCKER_CONTEXT": "prod"}, fake)
+        runstate.resolve_endpoint({"DOCKER_CONTEXT": "prod"}, fake, "win32")
     assert all(c[1] == "context" for c in fake.calls)
+
+
+@pytest.mark.parametrize("host", ["tcp://10.0.0.5:2375", "ssh://me@vps", "fd://", "unknown"])
+def test_non_local_docker_host_is_rejected_without_any_call(host):
+    fake = FakeDocker()
+    with pytest.raises(runstate.SandboxError, match="local"):
+        runstate.resolve_endpoint({"DOCKER_HOST": host}, fake, "win32")
+    assert fake.calls == []
+
+
+def test_empty_context_endpoint_is_rejected():
+    fake = FakeDocker({"context show": "x\n"})
+    with pytest.raises(runstate.SandboxError, match="local"):
+        runstate.resolve_endpoint({}, fake, "win32")
+
+
+def run_cli(env: dict[str, str]):
+    """Runs the real docker CLI's context commands (client side only, no daemon) with `env`."""
+    import os
+
+    merged = {**os.environ, **env}
+    for gone in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+        if gone not in env:
+            merged.pop(gone, None)
+    return lambda cmd: subprocess.run(cmd, capture_output=True, text=True, env=merged, check=False)
+
+
+@pytest.mark.skipif(not (WIN and shutil.which("docker")), reason="needs the Windows docker CLI")
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"DOCKER_CONTEXT": "default"},
+        {"DOCKER_HOST": "npipe:////./pipe/helixtest"},
+        {"DOCKER_HOST": "npipe:////./pipe/helixtest", "DOCKER_CONTEXT": "desktop-linux"},
+    ],
+)
+def test_resolution_matches_the_installed_docker_cli(env):
+    runner = run_cli(env)
+    shown = runner(["docker", "context", "show"]).stdout.strip()
+    expected = runner(
+        ["docker", "context", "inspect", shown, "--format", "{{.Endpoints.docker.Host}}"]
+    ).stdout.strip()
+    endpoint, _ = runstate.resolve_endpoint(env, runner, "win32")
+    assert endpoint == expected
+
+
+# ── environment pinning ──
 
 
 def test_pinned_env_forces_one_endpoint_and_drops_overrides():
@@ -95,8 +240,10 @@ def test_pinned_env_forces_one_endpoint_and_drops_overrides():
         "HELIX_PG_PASSWORD": "stale",
         "SANDBOX_EDGE_LISTEN": "0.0.0.0",
     }
-    out = runstate.pinned_env(env, "unix:///d.sock")
-    assert out == {"PATH": "/bin", "DOCKER_HOST": "unix:///d.sock"}
+    assert runstate.pinned_env(env, LOCAL_ENDPOINT) == {
+        "PATH": "/bin",
+        "DOCKER_HOST": LOCAL_ENDPOINT,
+    }
 
 
 def test_scrubbed_env_drops_compose_sandbox_and_secret_inputs():
@@ -109,7 +256,7 @@ def test_scrubbed_env_drops_compose_sandbox_and_secret_inputs():
     assert runstate.scrubbed_env(src) == {"PATH": "/bin"}
 
 
-# ── compose version floor ──
+# ── compose version floor and subcommand parsing ──
 
 
 @pytest.mark.parametrize(
@@ -129,26 +276,47 @@ def test_compose_minimum_is_2_24_4(text, ok):
     assert runstate.MIN_COMPOSE == (2, 24, 4)
 
 
+@pytest.mark.parametrize(
+    ("args", "sub"),
+    [
+        (["config", "--format", "json"], "config"),
+        (["--profile", "*", "config"], "config"),
+        (["--profile", "unused", "up", "-d"], "up"),
+        (["-f", "x.yml", "ps"], "ps"),
+        (["--build"], ""),
+        ([], ""),
+    ],
+)
+def test_compose_subcommand_skips_global_flags(args, sub):
+    assert runstate.compose_subcommand(args) == sub
+
+
 # ── per-run ownership ──
 
 
-def acquire(tmp_path, pid=111):
-    return runstate.acquire(tmp_path / ".local", pid, "unix:///d.sock")
-
-
-def test_acquire_creates_private_run_with_fresh_valid_env(tmp_path):
+def test_acquire_creates_private_run_with_fresh_valid_env_and_owner_identity(tmp_path):
     run = acquire(tmp_path)
     env = audit.parse_env(run.env_file.read_text())
     assert audit.validate_env(env) == []
     assert env["SANDBOX_RUN_ID"] == run.run_id
     assert runstate.project_name(run.run_id) == f"helix-sbx-{run.run_id}"
     owner = json.loads((run.env_file.parent / "owner.json").read_text())
-    assert (
-        owner["token"] == run.token
-        and owner["endpoint"] == "unix:///d.sock"
-        and owner["owner_pid"] == 111
-    )
-    assert runstate.read_lock(tmp_path / ".local")["run_id"] == run.run_id
+    assert owner["token"] == run.token and owner["endpoint"] == LOCAL_ENDPOINT
+    assert owner["owner_pid"] == 111 and owner["owner_start"] == "100"
+    lock = runstate.read_lock(tmp_path / ".local")
+    assert lock["run_id"] == run.run_id and lock["owner_start"] == "100"
+
+
+@pytest.mark.parametrize("state", [GONE, UNKNOWN, procinfo.ProcState("present", None)])
+def test_acquire_refuses_an_owner_it_cannot_identify_and_creates_nothing(tmp_path, state):
+    with pytest.raises(runstate.SandboxError, match="identity"):
+        runstate.acquire(tmp_path / ".local", 111, LOCAL_ENDPOINT, probe=Probe({111: state}))
+    assert not (tmp_path / ".local").exists() or not list((tmp_path / ".local").glob("*"))
+
+
+def test_acquire_validates_the_endpoint_itself(tmp_path):
+    with pytest.raises(runstate.SandboxError, match="local"):
+        runstate.acquire(tmp_path / ".local", 111, "tcp://evil:2375", probe=Probe())
 
 
 def test_second_acquire_is_refused_and_leaves_the_first_run_untouched(tmp_path):
@@ -166,7 +334,7 @@ def test_concurrent_acquire_has_exactly_one_winner(tmp_path):
 
     def go() -> None:
         try:
-            results.append(runstate.acquire(tmp_path / ".local", 1, "unix:///d.sock"))
+            results.append(acquire(tmp_path))
         except runstate.SandboxError as e:
             results.append(e)
 
@@ -181,17 +349,15 @@ def test_concurrent_acquire_has_exactly_one_winner(tmp_path):
 
 def test_unique_project_and_labels_per_run(tmp_path):
     first = acquire(tmp_path)
-    runstate.cleanup_run(tmp_path / ".local", first.run_id, FakeDocker(), token=first.token)
+    assert (
+        runstate.cleanup_run(tmp_path / ".local", first.run_id, FakeDocker(), token=first.token)
+        == []
+    )
     second = acquire(tmp_path)
-    assert first.run_id != second.run_id
     assert runstate.project_name(first.run_id) != runstate.project_name(second.run_id)
 
 
-# ── scoped cleanup ──
-
-
-def project_calls(fake: FakeDocker) -> list[list[str]]:
-    return [c for c in fake.calls if c[:2] == ["docker", "compose"]]
+# ── scoped cleanup with the token (the owner cleaning its own run) ──
 
 
 def test_cleanup_removes_only_its_own_project_and_secrets(tmp_path):
@@ -207,6 +373,26 @@ def test_cleanup_removes_only_its_own_project_and_secrets(tmp_path):
     assert not run.env_file.exists() and runstate.read_lock(local) is None
 
 
+def test_token_cleanup_works_while_the_owner_is_alive_and_never_probes(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    probe = Probe({111: ALIVE})
+    assert runstate.cleanup_run(local, run.run_id, FakeDocker(), token=run.token, probe=probe) == []
+    assert probe.calls == []
+
+
+@pytest.mark.parametrize("state", [ALIVE, UNKNOWN, GONE])
+def test_token_cleanup_ignores_liveness_entirely(tmp_path, state):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    assert (
+        runstate.cleanup_run(
+            local, run.run_id, FakeDocker(), token=run.token, probe=Probe({111: state})
+        )
+        == []
+    )
+
+
 def test_cleanup_with_wrong_token_or_other_run_deletes_nothing(tmp_path):
     local = tmp_path / ".local"
     run = acquire(tmp_path)
@@ -214,19 +400,13 @@ def test_cleanup_with_wrong_token_or_other_run_deletes_nothing(tmp_path):
         ({"token": "0" * 32}, run.run_id),
         ({"token": run.token}, "f" * 12),
         ({}, run.run_id),
+        ({"token": "0" * 32, "recover": True}, run.run_id),
     ):
         fake = FakeDocker()
-        errors = runstate.cleanup_run(local, run_id, fake, **kwargs)
+        errors = runstate.cleanup_run(local, run_id, fake, probe=Probe({111: GONE}), **kwargs)
         assert errors, kwargs
         assert fake.calls == [], "a refused cleanup must not touch docker"
     assert run.env_file.exists() and runstate.read_lock(local)["run_id"] == run.run_id
-
-
-def test_owner_dead_flag_allows_cleanup_of_the_lock_holder_only(tmp_path):
-    local = tmp_path / ".local"
-    run = acquire(tmp_path)
-    assert runstate.cleanup_run(local, "e" * 12, FakeDocker(), owner_dead=True)
-    assert runstate.cleanup_run(local, run.run_id, FakeDocker(), owner_dead=True) == []
 
 
 def test_foreign_resources_in_the_project_are_never_deleted(tmp_path):
@@ -255,7 +435,7 @@ def test_failed_compose_down_is_surfaced_and_keeps_ownership(tmp_path):
     assert runstate.read_lock(local)["run_id"] == run.run_id
     assert json.loads((run.env_file.parent / "owner.json").read_text())["state"] == "cleanup-failed"
     with pytest.raises(runstate.SandboxError):
-        acquire(tmp_path)
+        acquire(tmp_path, pid=111)
 
 
 def test_leftover_resources_after_down_are_a_cleanup_failure(tmp_path):
@@ -267,31 +447,187 @@ def test_leftover_resources_after_down_are_a_cleanup_failure(tmp_path):
     assert runstate.read_lock(local) is not None and run.env_file.exists()
 
 
-def test_cleanup_can_be_retried_after_a_failure(tmp_path):
+# ── recovery: owner liveness is decided here, never asserted by the caller ──
+
+
+def test_recovery_has_no_caller_assertion_parameter(tmp_path):
+    run = acquire(tmp_path)
+    with pytest.raises(TypeError):
+        runstate.cleanup_run(tmp_path / ".local", run.run_id, FakeDocker(), owner_dead=True)  # type: ignore[call-arg]
+
+
+def test_recovery_proceeds_when_the_owner_process_is_gone(tmp_path):
     local = tmp_path / ".local"
     run = acquire(tmp_path)
-    assert runstate.cleanup_run(local, run.run_id, FakeDocker(fail={"compose -p"}), token=run.token)
-    assert runstate.cleanup_run(local, run.run_id, FakeDocker(), owner_dead=True) == []
+    probe = Probe({111: GONE})
+    assert runstate.cleanup_run(local, run.run_id, FakeDocker(), recover=True, probe=probe) == []
+    assert probe.calls == [111] and runstate.read_lock(local) is None
+
+
+def test_recovery_proceeds_when_the_pid_was_reused_by_a_different_process(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    reused = Probe({111: procinfo.ProcState("present", "999")})
+    assert runstate.cleanup_run(local, run.run_id, FakeDocker(), recover=True, probe=reused) == []
+
+
+def test_recovery_refuses_a_live_owner_and_touches_nothing(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    fake = FakeDocker()
+    errors = runstate.cleanup_run(local, run.run_id, fake, recover=True, probe=Probe({111: ALIVE}))
+    assert any("alive" in e for e in errors)
+    assert fake.calls == [] and run.env_file.exists() and runstate.read_lock(local) is not None
+
+
+@pytest.mark.parametrize(
+    "state", [UNKNOWN, procinfo.ProcState("present", None)], ids=["unknown", "no-start-time"]
+)
+def test_recovery_is_conservative_when_liveness_is_ambiguous(tmp_path, state):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    fake = FakeDocker()
+    errors = runstate.cleanup_run(local, run.run_id, fake, recover=True, probe=Probe({111: state}))
+    assert any("cannot be established" in e for e in errors)
+    assert fake.calls == [] and runstate.read_lock(local) is not None
+
+
+@pytest.mark.parametrize("field", ["owner_pid", "owner_start"])
+def test_recovery_refuses_when_the_recorded_owner_identity_is_missing_or_tampered(tmp_path, field):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    owner_path = run.env_file.parent / "owner.json"
+    owner = json.loads(owner_path.read_text())
+    owner[field] = None
+    owner_path.write_text(json.dumps(owner))
+    fake = FakeDocker()
+    assert runstate.cleanup_run(local, run.run_id, fake, recover=True, probe=Probe({111: GONE}))
+    assert fake.calls == []
+
+
+def test_recovery_refuses_when_lock_and_owner_record_disagree(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    lock = runstate.read_lock(local)
+    lock["owner_pid"] = 222
+    (local / "rehearsal.lock").write_text(json.dumps(lock))
+    fake = FakeDocker()
+    errors = runstate.cleanup_run(
+        local, run.run_id, fake, recover=True, probe=Probe({111: GONE, 222: GONE})
+    )
+    assert any("disagree" in e for e in errors) and fake.calls == []
+
+
+def test_recovery_can_be_retried_after_a_failed_attempt(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    gone = Probe({111: GONE})
+    assert runstate.cleanup_run(
+        local, run.run_id, FakeDocker(fail={"compose -p"}), recover=True, probe=gone
+    )
+    assert runstate.cleanup_run(local, run.run_id, FakeDocker(), recover=True, probe=gone) == []
     assert runstate.read_lock(local) is None
-    assert acquire(tmp_path).run_id != run.run_id
+
+
+# ── serialized cleanup ──
+
+
+def test_a_second_cleanup_is_refused_while_one_is_in_progress(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    seen: list[list[str]] = []
+
+    def slow(cmd):
+        if cmd[:2] == ["docker", "compose"]:
+            entered.set()
+            assert release.wait(10)
+        seen.append(list(cmd))
+        return done()
+
+    first: list[list[str]] = []
+    t = threading.Thread(
+        target=lambda: first.append(runstate.cleanup_run(local, run.run_id, slow, token=run.token))
+    )
+    t.start()
+    assert entered.wait(10)
+    second_docker = FakeDocker()
+    errors = runstate.cleanup_run(
+        local, run.run_id, second_docker, recover=True, probe=Probe({111: GONE})
+    )
+    assert any("in progress" in e for e in errors) and second_docker.calls == []
+    release.set()
+    t.join()
+    assert first == [[]]
+    assert sum(1 for c in seen if c[:2] == ["docker", "compose"]) == 1
+
+
+def test_racing_recoveries_run_compose_down_exactly_once(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    downs: list[list[str]] = []
+    gate = threading.Barrier(6)
+
+    def runner(cmd):
+        if cmd[:2] == ["docker", "compose"]:
+            downs.append(list(cmd))
+        return done()
+
+    outcomes: list[list[str]] = []
+
+    def attempt() -> None:
+        gate.wait()
+        outcomes.append(
+            runstate.cleanup_run(local, run.run_id, runner, recover=True, probe=Probe({111: GONE}))
+        )
+
+    threads = [threading.Thread(target=attempt) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(downs) == 1
+    assert sum(1 for o in outcomes if o == []) == 1
+    assert runstate.read_lock(local) is None
+
+
+def test_the_cleanup_guard_excludes_other_processes_and_releases_on_exit(tmp_path):
+    local = tmp_path / ".local"
+    code = (
+        "import sys, pathlib, runstate\n"
+        "with runstate.cleanup_guard(pathlib.Path(sys.argv[1])):\n"
+        "    print('locked', flush=True)\n"
+        "    sys.stdin.readline()\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", code, str(local)],
+        cwd=Path(__file__).parent,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "locked"
+        with pytest.raises(runstate.SandboxError, match="in progress"):
+            with runstate.cleanup_guard(local):
+                pass
+    finally:
+        child.stdin.write("\n")
+        child.stdin.flush()
+        child.wait(timeout=20)
+    with runstate.cleanup_guard(local):
+        pass
+
+
+def test_the_cleanup_guard_is_not_reentrant(tmp_path):
+    local = tmp_path / ".local"
+    with runstate.cleanup_guard(local):
+        with pytest.raises(runstate.SandboxError, match="in progress"):
+            with runstate.cleanup_guard(local):
+                pass
 
 
 def test_pin_is_read_from_the_run_not_re_resolved(tmp_path):
     run = acquire(tmp_path)
-    assert runstate.pinned_endpoint(run.env_file) == "unix:///d.sock"
+    assert runstate.pinned_endpoint(run.env_file) == LOCAL_ENDPOINT
     assert runstate.pinned_endpoint(tmp_path / "no-owner" / "sandbox.env") is None
-
-
-@pytest.mark.parametrize(
-    ("args", "sub"),
-    [
-        (["config", "--format", "json"], "config"),
-        (["--profile", "*", "config"], "config"),
-        (["--profile", "unused", "up", "-d"], "up"),
-        (["-f", "x.yml", "ps"], "ps"),
-        (["--build"], ""),
-        ([], ""),
-    ],
-)
-def test_compose_subcommand_skips_global_flags(args, sub):
-    assert runstate.compose_subcommand(args) == sub

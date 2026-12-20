@@ -1,6 +1,7 @@
 """Tests for the verify.py CLI plumbing. Docker-dependent tests need only the CLI, not a daemon."""
 
 import json
+import os
 import shutil
 import socket
 import ssl
@@ -12,6 +13,7 @@ import audit
 import pytest
 import runstate
 import verify
+from test_runstate import ALIVE, LOCAL_ENDPOINT, Probe
 
 HERE = Path(__file__).parent
 ROOT = HERE.parent.parent
@@ -35,8 +37,8 @@ def test_compose_args_are_canonical():
     ]  # fmt: skip
 
 
-def acquire_run(tmp_path, endpoint="unix:///d.sock"):
-    return runstate.acquire(tmp_path / ".local", 1234, endpoint)
+def acquire_run(tmp_path, endpoint=LOCAL_ENDPOINT):
+    return runstate.acquire(tmp_path / ".local", 1234, endpoint, probe=Probe({1234: ALIVE}))
 
 
 def test_run_compose_refuses_placeholder_env_without_calling_docker(tmp_path, monkeypatch):
@@ -73,7 +75,7 @@ def test_run_compose_needs_an_ownership_record_before_any_daemon_command(tmp_pat
 
 
 def test_run_compose_pins_the_endpoint_and_scopes_to_the_run_project(tmp_path, monkeypatch):
-    run = acquire_run(tmp_path, endpoint="npipe:////./pipe/dockerDesktopLinuxEngine")
+    run = acquire_run(tmp_path)
     seen = {}
 
     def fake_run(cmd, **kw):
@@ -89,7 +91,7 @@ def test_run_compose_pins_the_endpoint_and_scopes_to_the_run_project(tmp_path, m
     cmd = seen["cmd"]
     assert cmd[cmd.index("-p") + 1] == runstate.project_name(run.run_id)
     assert seen["cwd"] == verify.repo_root()
-    assert seen["env"]["DOCKER_HOST"] == "npipe:////./pipe/dockerDesktopLinuxEngine"
+    assert seen["env"]["DOCKER_HOST"] == LOCAL_ENDPOINT
     for gone in ("DOCKER_CONTEXT", "COMPOSE_FILE", "HELIX_PG_PASSWORD"):
         assert gone not in seen["env"]
 
@@ -133,14 +135,14 @@ def test_acquire_rejects_a_remote_endpoint_before_creating_any_state(tmp_path, m
 
 def test_acquire_prints_shell_assignments_with_a_posix_env_path(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(verify, "local_dir", lambda: tmp_path / ".local")
-    monkeypatch.setenv("DOCKER_HOST", "unix:///d.sock")
+    monkeypatch.setenv("DOCKER_HOST", LOCAL_ENDPOINT)
     monkeypatch.delenv("HELIX_HOLDOUT_UNLOCK", raising=False)
-    assert verify.cmd_run_acquire(77, shell=True) == 0
+    assert verify.cmd_run_acquire(os.getpid(), shell=True) == 0
     lines = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
     assert set(lines) == {"RUN_ID", "ENV_FILE", "RUN_TOKEN"}
     assert "\\" not in lines["ENV_FILE"] and lines["ENV_FILE"].endswith("/sandbox.env")
     with pytest.raises(verify.SandboxError, match=lines["RUN_ID"]):
-        verify.cmd_run_acquire(78, shell=True)
+        verify.cmd_run_acquire(os.getpid(), shell=True)
 
 
 def test_acquire_refuses_when_the_holdout_is_unlocked(tmp_path, monkeypatch):
@@ -419,3 +421,127 @@ def test_every_sandbox_text_file_uses_lf_endings():
     assert files
     crlf = [p.relative_to(HERE).as_posix() for p in files if b"\r" in p.read_bytes()]
     assert crlf == [], f"CR line endings break bind-mounted scripts and templates: {crlf}"
+
+
+# ── disclosure phase wiring, with a fake edge client (no network at all) ──
+
+SECRET = "s" * 48
+
+
+class FakeEdgeClient:
+    def __init__(self, routes: dict[str, tuple[int, list[tuple[str, str]], bytes]]):
+        self.routes = routes
+        self.requests: list[tuple[str, str]] = []
+
+    def edge(self, method, path, **kw):
+        self.requests.append((method, path))
+        status, headers, body = self.routes.get(
+            path, (404, [("Content-Type", "text/plain")], b"nope")
+        )
+        return verify.Resp(status, headers, body)
+
+
+def disclosure_ctx(routes, page_html, headers=None):
+    manifest = json.loads((HERE / "seed" / "manifest.json").read_text())
+    lines: list[str] = []
+    cfg = verify.LiveConfig(
+        "sandbox.helix.test", 8443, 8081, "127.0.0.1", SECRET, "c" * 48, "n" * 48, "a" * 48
+    )
+    ctx = verify.Ctx(
+        cfg,
+        verify.Recorder(secrets=cfg.secrets, out=lines.append),
+        FakeEdgeClient(routes),
+        manifest,
+    )
+    for page in verify.page_paths(manifest):
+        ctx.remember_page(page, verify.Resp(200, headers or [], page_html.encode()))
+    return ctx, lines
+
+
+PAGE_HTML = (
+    '<link rel="preload" href="/_next/static/media/brand.otf?v=3" as="font"/>'
+    '<link rel="stylesheet" href="/_next/static/css/app.css?dpl=d1&amp;x=2"/>'
+    '<script src="/_next/static/chunks/main.js?dpl=d1"></script>'
+)
+OK_ROUTES = {
+    "/_next/static/media/brand.otf?v=3": (200, [("Content-Type", "font/otf")], b"otf"),
+    "/_next/static/css/app.css?dpl=d1&x=2": (200, [("Content-Type", "text/css")], b"a{}"),
+    "/_next/static/chunks/main.js?dpl=d1": (200, [("Content-Type", "text/javascript")], b"js"),
+}
+
+
+def test_remember_page_keeps_markup_and_link_preload_headers():
+    ctx, _ = disclosure_ctx({}, "<p>x</p>")
+    resp = verify.Resp(200, [("Link", "</_next/static/media/p.woff2>; rel=preload")], b"<p>x</p>")
+    ctx.remember_page("/extra", resp)
+    assert audit.extract_assets(ctx.pages["/extra"]) == ["/_next/static/media/p.woff2"]
+
+
+def test_disclosure_fetches_every_page_asset_with_its_exact_query_and_scans_it():
+    ctx, lines = disclosure_ctx(OK_ROUTES, PAGE_HTML)
+    verify.phase_disclosure(ctx)
+    fetched = [path for method, path in ctx.client.requests if "/_next/" in path]
+    assert sorted(fetched) == sorted(OK_ROUTES)
+    assert not [line for line in lines if line.startswith("FAIL")], lines
+    assert any("all 3 referenced assets returned 200" in line for line in lines)
+    assert set(ctx.assets) == set(OK_ROUTES)
+
+
+def test_disclosure_fails_on_a_secret_inside_any_asset_even_a_script():
+    routes = dict(OK_ROUTES)
+    routes["/_next/static/chunks/main.js?dpl=d1"] = (200, [], f"var t='{SECRET}'".encode())
+    ctx, lines = disclosure_ctx(routes, PAGE_HTML)
+    verify.phase_disclosure(ctx)
+    fails = [line for line in lines if line.startswith("FAIL")]
+    assert any("no secret value" in line for line in fails), lines
+    assert SECRET not in " ".join(lines), "the secret itself must never be printed"
+
+
+def test_disclosure_fails_on_a_non_200_asset_and_on_forbidden_asset_headers():
+    routes = dict(OK_ROUTES)
+    routes["/_next/static/media/brand.otf?v=3"] = (404, [], b"missing")
+    routes["/_next/static/css/app.css?dpl=d1&x=2"] = (200, [("X-Powered-By", "Next.js")], b"a{}")
+    ctx, lines = disclosure_ctx(routes, PAGE_HTML)
+    verify.phase_disclosure(ctx)
+    fails = " ".join(line for line in lines if line.startswith("FAIL"))
+    assert "returned 200" in fails and "X-Powered-By" in fails
+
+
+def test_disclosure_fails_when_a_page_was_not_captured_or_has_no_assets():
+    ctx, lines = disclosure_ctx(OK_ROUTES, PAGE_HTML)
+    del ctx.pages["/runs"]
+    verify.phase_disclosure(ctx)
+    assert any(line.startswith("FAIL") and "captured" in line for line in lines)
+    ctx2, lines2 = disclosure_ctx(OK_ROUTES, "<p>no assets here</p>")
+    verify.phase_disclosure(ctx2)
+    assert any(line.startswith("FAIL") and "references static assets" in line for line in lines2)
+
+
+def test_every_module_verify_py_needs_is_mounted_into_the_verifier_container():
+    import ast
+    import re
+
+    def local_imports(path: Path) -> set[str]:
+        found = set()
+        for node in ast.walk(ast.parse(path.read_text())):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names.append(node.module)
+            for name in names:
+                top = name.split(".")[0]
+                if (HERE / f"{top}.py").is_file():
+                    found.add(top)
+        return found
+
+    needed: set[str] = set()
+    todo = {"verify"}
+    while todo:
+        mod = todo.pop()
+        if mod not in needed:
+            needed.add(mod)
+            todo |= local_imports(HERE / f"{mod}.py")
+    compose = (HERE / "compose.sandbox.yml").read_text()
+    verifier = compose[compose.index("  verifier:") :]
+    mounted = set(re.findall(r"\./infra/sandbox/(\w+)\.py:/sandbox/\1\.py:ro", verifier))
+    assert needed <= mounted, f"verifier container is missing: {sorted(needed - mounted)}"
+    assert "audit" in needed and "runstate" in needed and "procinfo" in needed

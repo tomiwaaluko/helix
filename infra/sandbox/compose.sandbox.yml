@@ -221,6 +221,9 @@ services:
       - ./infra/sandbox/verify.py:/sandbox/verify.py:ro
       - ./infra/sandbox/audit.py:/sandbox/audit.py:ro
       - ./infra/sandbox/wire.py:/sandbox/wire.py:ro
+      - ./infra/sandbox/ignore.py:/sandbox/ignore.py:ro
+      - ./infra/sandbox/runstate.py:/sandbox/runstate.py:ro
+      - ./infra/sandbox/procinfo.py:/sandbox/procinfo.py:ro
       - ./infra/sandbox/seed:/sandbox/seed:ro
       - ./migrations:/migrations:ro
       - tls_ca:/etc/helix-ca:ro
