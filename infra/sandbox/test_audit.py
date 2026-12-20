@@ -638,14 +638,13 @@ def test_otf_font_preload_is_discovered_and_fetched():
     assert calls == ["/_next/static/media/brand.otf"] and report.errors == []
 
 
-def test_link_response_headers_are_scanned_like_markup():
+def test_link_response_headers_are_read_as_exact_angle_delimited_targets():
     headers = [
         ("Content-Type", "text/html"),
         ("Link", "</_next/static/media/a.woff2>; rel=preload; as=font"),
     ]
-    text = audit.page_asset_text(headers, "<p>no markup assets</p>")
-    assert audit.extract_assets(text) == ["/_next/static/media/a.woff2"]
-    assert audit.extract_assets(audit.page_asset_text([("Server", "nginx")], "")) == []
+    assert audit.link_assets(headers) == (["/_next/static/media/a.woff2"], [])
+    assert audit.link_assets([("Server", "nginx")]) == ([], [])
 
 
 def test_query_strings_are_kept_exactly_and_only_the_fragment_is_dropped():

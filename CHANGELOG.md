@@ -21,8 +21,10 @@
   the owner pid is mapped through `/proc/$$/winpid` and the rehearsal refuses to start if it
   cannot be, and recovery rejects a malformed owner start token even when both records match. The HTTPS default server answers 421 for a foreign Host (nginx routes by Host after the
   handshake) while still refusing unknown SNI, and cleanup takes the project down with every
-  profile enabled and removes any remaining volume or network that carries both its run and
-  project labels. Compose
+  profile enabled but without `-v`, then deletes volumes and networks itself by exact name only
+  when both its run and project labels match, refusing to touch a volume or network at a
+  configured name that lacks either label. Owner pids are bounded to a Windows DWORD, `Link`
+  preload targets are parsed exactly, and datastore DSNs are detected even without credentials. Compose
   >= 2.24.4 is required. The edge refuses unknown or
   missing SNI at the TLS layer, answers 421 for any Host other than the canonical
   authority, redirects HTTP to a fixed origin, allows only `GET`/`HEAD`, overwrites

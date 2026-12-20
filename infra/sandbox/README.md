@@ -51,9 +51,12 @@ host ──(nothing published)──X
   assert liveness. Every cleanup or recovery runs under an exclusive, non-blocking OS file
   lock (`cleanup.lock`, released automatically if the process dies), so attempts never
   interleave. Cleanup refuses to run `compose down` if the project contains a resource
-  without the run label, takes the project down with every profile enabled (so volumes used
-  only by `tlsgen` and the verifier go too), removes by id any leftover volume or network that
-  carries both the run label and the project label, lists leftovers by label afterwards, prints any failure, exits
+  without the run label, or any volume or network at a name this project would use
+  (`helix-sbx-<run id>_*`) that lacks either label. It then takes the project down with every
+  profile enabled and **without `-v`**, because compose would delete any volume at a configured
+  name whether or not it carries labels. Volumes (and leftover networks) are removed one by one,
+  by exact name, only when two separate listings show both the run label and the project label;
+  afterwards it lists leftovers by label and by configured name, prints any failure, exits
   non-zero (3 when the rehearsal itself passed) and keeps the lock until a later `--down`
   succeeds.
 - **One local Docker endpoint.** `run-acquire` resolves the endpoint with Docker CLI 29.4.3
@@ -120,7 +123,7 @@ JSON line per run in `.local/evidence-<ts>.jsonl` plus the sanitized log
 | host | name, name with port, upper case, trailing dot accepted; other names, wrong port, IPs 421 (from the sandbox block for a wrong port, from the HTTPS `default_server` for a foreign name, which also refuses unknown or missing SNI at the handshake); app middleware still 403s an untrusted Host and ignores `x-middleware-subrequest` |
 | reads | 9 dashboard pages 200; BFF JSON with exact field checks on fixture rows; HEAD never 5xx; typed ClickHouse read (column types, values, fresh timestamps, row counts) |
 | mutations | POST, PUT, PATCH, DELETE, OPTIONS refused at the edge with `read-only sandbox`; Postgres row hashes, ClickHouse counts and NATS message count unchanged before and after; upstream CSRF control also rejected |
-| disclosure | every one of the 9 exercised pages is parsed for referenced `/_next/static/` assets (markup, `Link` preload headers, JSON flight data and fetched stylesheets, every asset type including `.otf`, each fetched with its exact query, parentheses included when the URL is quoted, and only the fragment dropped); each must return 200, with no cap and no exemption (a page with no assets, a non-200 asset or reaching the 2000-asset ceiling is a FAIL). Headers and bodies of all pages and assets are scanned: no secret value, dev default or bearer token, no `Authorization`, `X-Powered-By` or versioned `Server` header; `/.env` not served |
+| disclosure | every one of the 9 exercised pages is parsed for referenced `/_next/static/` assets (markup, `Link` preload headers, JSON flight data and fetched stylesheets, every asset type including `.otf`, each fetched with its exact query, parentheses included when the URL is quoted, and only the fragment dropped); each must return 200, with no cap and no exemption (a page with no assets, a non-200 asset or reaching the 2000-asset ceiling is a FAIL). `Link` response headers are cut at their `<...>` targets (parentheses, commas and a final `)` kept) before the fragment is dropped. Headers and bodies of all pages and assets are scanned: no secret value, dev default or bearer token, no datastore DSN or internal endpoint (`postgres://`, `nats://`, `clickhouse://`, `redis://`, or an internal host and port, with or without credentials), no `Authorization`, `X-Powered-By` or versioned `Server` header; `/.env` not served |
 | ratelimit | burst of about 21 then 429; static assets exempt even while limited; recovers after refill |
 | error-path | with the orchestrator stopped the edge returns a fixed `503 {"error":"upstream unavailable"}`, and neither it nor the app's own 5xx carries a secret, DSN or stack trace |
 

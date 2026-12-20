@@ -211,8 +211,8 @@ def acquire(
     death could never be established later and the run would be unrecoverable.
     """
     validate_endpoint(endpoint, platform)
-    state = probe(owner_pid)
-    if state.state != "present" or not valid_start(state.start) or not valid_pid(owner_pid):
+    state = probe(owner_pid) if valid_pid(owner_pid) else procinfo.ProcState("unknown")
+    if state.state != "present" or not valid_start(state.start):
         raise SandboxError(
             f"cannot establish the identity of owner process {owner_pid} ({state.state}); "
             "refusing to take the sandbox"
@@ -314,7 +314,8 @@ START_TOKEN_RE = re.compile(r"[0-9A-Za-z](?:[0-9A-Za-z :._-]{0,62}[0-9A-Za-z])?"
 
 
 def valid_pid(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    """A pid that fits a Windows DWORD, so it can never wrap onto another process."""
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= procinfo.MAX_PID
 
 
 def valid_start(value: object) -> bool:
@@ -342,24 +343,40 @@ def owner_liveness(lock: Mapping[str, Any], owner: Mapping[str, Any], probe: Pro
     return "alive" if state.start == owner["owner_start"] else "dead"
 
 
-def _ids(runner: Runner, kind: str, label: str) -> tuple[set[str], str]:
-    base = {
-        "ps": ["ps", "-a", "-q"],
-        "volume": ["volume", "ls", "-q"],
-        "network": ["network", "ls", "-q"],
-    }
-    proc = runner(["docker", *base[kind], "--filter", f"label={label}"])
+_LIST = {
+    "ps": ["ps", "-a", "-q"],
+    "volume": ["volume", "ls", "--format", "{{.Name}}"],
+    "network": ["network", "ls", "--format", "{{.Name}}"],
+}
+
+
+def _list(runner: Runner, kind: str, *filters: str) -> tuple[set[str], str]:
+    cmd = ["docker", *_LIST[kind]]
+    for f in filters:
+        cmd += ["--filter", f]
+    proc = runner(cmd)
     if proc.returncode != 0:
-        return set(), f"cannot list {kind} resources for {label}"
+        return set(), f"cannot list {kind} resources for {' '.join(filters)}"
     return set(proc.stdout.split()), ""
+
+
+def _ids(runner: Runner, kind: str, label: str) -> tuple[set[str], str]:
+    return _list(runner, kind, f"label={label}")
+
+
+def _named(runner: Runner, kind: str, project: str) -> tuple[set[str], str]:
+    """Volumes or networks whose name is one this project would use (`<project>_...`),
+    whatever their labels are. The name filter is a substring match, so re-check the prefix."""
+    found, err = _list(runner, kind, f"name={project}_")
+    return {n for n in found if n.startswith(f"{project}_")}, err
 
 
 def _remove_owned_leftovers(
     runner: Runner, kind: str, run_label: str, project_label: str
 ) -> list[str]:
-    """Remove volumes or networks that still carry BOTH this run's label and its project
-    label after `compose down`. Anything with only one of the two is not provably ours and
-    is left alone (the final leftover check then reports it)."""
+    """Remove, by exact name, the volumes or networks that carry BOTH this run's label and
+    its project label (two separate listings, intersected here). Anything with only one of
+    the two, or none, is not provably ours and is left alone; the final checks report it."""
     in_run, err1 = _ids(runner, kind, run_label)
     in_project, err2 = _ids(runner, kind, project_label)
     errors = [e for e in (err1, err2) if e]
@@ -434,14 +451,24 @@ def _cleanup_locked(
         foreign = sorted(in_project - ours)
         if foreign:
             errors.append(f"foreign {kind} resources in project {project}: {', '.join(foreign)}")
+        if kind != "ps":
+            named, err3 = _named(runner, kind, project)
+            if err3:
+                errors.append(err3)
+            stray = sorted(named - (in_project & ours) - set(foreign))
+            if stray:
+                errors.append(
+                    f"{kind} at a configured name without both ownership labels "
+                    f"(never deleted): {', '.join(stray)}"
+                )
     if errors:
         return errors + ["compose down was not run"]
 
-    # `--profile '*'` so volumes and networks used only by profile-gated services (tlsgen,
-    # verifier) are part of the project being taken down.
-    down = runner(
-        [*compose_args(env_file, project), "--profile", "*", "down", "-v", "--remove-orphans"]
-    )
+    # `--profile '*'` so containers and networks of profile-gated services (tlsgen, verifier)
+    # are taken down too. There is deliberately no `-v`: compose would delete any volume
+    # at a configured name, labelled or not. Volumes are removed below, one by one, and only
+    # after both ownership labels have been matched.
+    down = runner([*compose_args(env_file, project), "--profile", "*", "down", "--remove-orphans"])
     if down.returncode != 0:
         errors.append(f"compose down failed (exit {down.returncode}): {down.stderr.strip()[:200]}")
     for kind in ("volume", "network"):
@@ -453,6 +480,15 @@ def _cleanup_locked(
                 errors.append(err)
             if left:
                 errors.append(f"leftover {kind} after cleanup: {', '.join(sorted(left))}")
+    for kind in ("volume", "network"):
+        named, err = _named(runner, kind, project)
+        if err:
+            errors.append(err)
+        if named:
+            errors.append(
+                f"{kind} still at a configured name after cleanup (never deleted without "
+                f"both ownership labels): {', '.join(sorted(named))}"
+            )
     if errors:
         owner["state"] = "cleanup-failed"
         (run_dir / "owner.json").write_text(json.dumps(owner))

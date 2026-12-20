@@ -825,6 +825,8 @@ class Ctx:
     pacer: Pacer = field(default_factory=Pacer)
     blobs: dict[str, bytes | str] = field(default_factory=dict)
     pages: dict[str, str] = field(default_factory=dict)
+    page_links: dict[str, list[str]] = field(default_factory=dict)
+    link_errors: list[str] = field(default_factory=list)
     assets: list[str] = field(default_factory=list)
 
     @property
@@ -858,7 +860,10 @@ class Ctx:
         return resp
 
     def remember_page(self, path: str, resp: Resp) -> None:
-        self.pages[path] = audit.page_asset_text(resp.headers, resp.text)
+        self.pages[path] = resp.text
+        links, errors = audit.link_assets(resp.headers)
+        self.page_links[path] = links
+        self.link_errors += [f"{path}: {e}" for e in errors]
 
     def upstream(self, method: str, path: str, *, host: str, **kw: Any) -> Resp:
         resp = self.client.plain(method, path, host=host, port=WEB_PORT, **kw)
@@ -1279,7 +1284,8 @@ def phase_disclosure(ctx: Ctx) -> None:
         resp = ctx.client.edge("GET", path)
         return resp.status, resp.headers, resp.body
 
-    report = audit.collect_assets(ctx.pages, fetch)
+    report = audit.collect_assets(ctx.pages, fetch, extra_refs=ctx.page_links)
+    report.errors += ctx.link_errors
     for path, (status, headers, body) in report.fetched.items():
         ctx.collect(f"asset {path} [{status}]", Resp(status, headers, body))
     ctx.assets = [path for path, (status, _, _) in report.fetched.items() if status == 200]
@@ -1315,6 +1321,13 @@ def phase_disclosure(ctx: Ctx) -> None:
         f"no secret value, dev default or bearer token in {len(ctx.blobs)} collected responses",
         not findings,
         findings[:5],
+    )
+    dsns = audit.find_dsns(ctx.blobs)
+    rec.check(
+        p,
+        f"no datastore DSN or endpoint (with or without credentials) in {len(ctx.blobs)} responses",
+        not dsns,
+        dsns[:5],
     )
 
 
@@ -1365,12 +1378,13 @@ def phase_error_path(ctx: Ctx) -> None:
         leaks = audit.scan_secrets(
             {label: resp.body, f"{label} headers": str(resp.headers)}, cfg.secrets
         )
+        dsns = audit.find_dsns({label: resp.body, f"{label} headers": str(resp.headers)})
         trace = STACK_MARKERS.search(resp.text)
         rec.check(
             p,
-            f"{label} error body has no secret, DSN or stack trace",
-            not leaks and not trace,
-            leaks or (trace.group(0) if trace else ""),
+            f"{label} error body has no secret, datastore DSN or endpoint, or stack trace",
+            not leaks and not dsns and not trace,
+            leaks or dsns or (trace.group(0) if trace else ""),
         )
 
 

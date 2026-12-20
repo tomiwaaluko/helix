@@ -64,6 +64,26 @@
 - **Watch for:** any new script that calls docker or compose directly instead of through
   `verify.py compose` and `run-cleanup`.
 
+### `compose down -v` deletes volumes by name, a pid above 2**32 wraps, and Link targets and DSNs were read loosely
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 final review, live 101+4)
+- **Symptom:** (review, not observed live) `down -v` removes any volume at a name the project
+  declares, even one with neither ownership label; an owner pid such as 4294967407 would wrap to
+  111 in a Windows DWORD and name a live process; a `Link` target ending in `)` or containing a
+  nested parenthesis was cut by the general regex; the error-path label claimed it checked for a
+  DSN but only looked for secrets and stack traces, so `nats://nats:4222` would pass.
+- **Fix:** `run-cleanup` takes the project down without `-v` and deletes volumes itself, one by one,
+  only after listings by run label and by project label both contain them; it refuses to run next
+  to a volume or network at a configured name lacking either label and reports one that appears
+  later. `valid_pid` and `probe_process` bound the pid to 1..0xFFFFFFFF before anything probes it.
+  `link_targets` cuts exact `<...>` targets (quoted parameters respected) before the fragment is
+  removed. `find_dsns` detects datastore schemes and internal host:port endpoints with or without
+  credentials and is used by the disclosure and error-path phases; labels say what they check.
+- **Guard:** `test_runstate.py` (an unlabelled volume at a configured name is never deleted, also
+  when it appears during cleanup; the fake daemon asserts `-v` is never passed),
+  `test_links_dsn.py` (Link targets, DSN table, error-path and disclosure wiring, oversized pids),
+  and the script audit now rejects `down -v` and `volume rm|prune` outside the cleanup code.
+
 ### First live rehearsal: foreign Host got 404, and cleanup left the `tls_ca` volume
 
 - **Date / session:** 2026-12-19, Devin (SBX-02 live-run fix)

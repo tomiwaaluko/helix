@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+MAX_PID = 0xFFFFFFFF  # a Windows DWORD; ctypes would otherwise wrap larger values onto a live pid
 STILL_ACTIVE = 259
 ERROR_INVALID_PARAMETER = 87
 
@@ -90,7 +91,7 @@ def _probe_posix(pid: int) -> ProcState:
         return ProcState("missing")
     except PermissionError:
         pass
-    except OSError:
+    except (OSError, OverflowError):
         return ProcState("unknown")
     start, zombie = _start_posix(pid)
     if zombie:
@@ -98,10 +99,12 @@ def _probe_posix(pid: int) -> ProcState:
     return ProcState("present", start)
 
 
-def probe_process(pid: int) -> ProcState:
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+def probe_process(pid: int, platform: str = sys.platform) -> ProcState:
+    """Probe one pid. Anything that is not a plain int in 1..MAX_PID is `unknown` and is
+    never handed to the OS (a pid above 2**32 would wrap to a different, live process)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid <= MAX_PID:
         return ProcState("unknown")
     try:
-        return _probe_windows(pid) if sys.platform == "win32" else _probe_posix(pid)
-    except OSError:
+        return _probe_windows(pid) if platform == "win32" else _probe_posix(pid)
+    except (OSError, OverflowError):
         return ProcState("unknown")

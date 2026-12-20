@@ -548,6 +548,10 @@ _SCRIPT_FORBIDDEN = (
         "host networking or privilege",
     ),
     (re.compile(r"\bsudo\b"), "uses sudo"),
+    (
+        re.compile(r"\bdown\b[^\n]*(?:\s-v\b|\s--volumes\b)|\bvolume\s+(?:rm|prune)\b"),
+        "deletes volumes outside the label-validated cleanup",
+    ),
     (re.compile(r"\s-p\s+\d+:\d+|--publish"), "publishes a port"),
     (re.compile(r"HELIX_HOLDOUT_UNLOCK|eval-final"), "touches the holdout"),
 )
@@ -641,10 +645,75 @@ def _is_css(path: str) -> bool:
     return urlsplit(path).path.lower().endswith(".css")
 
 
-def page_asset_text(headers: Iterable[tuple[str, str]], body: str) -> str:
-    """Markup plus `Link` preload headers, so both are searched the same way."""
-    links = [value for key, value in headers if key.lower() == "link"]
-    return "\n".join([*links, body])
+def link_targets(header: str) -> list[str]:
+    """Exact `<URI-Reference>` targets of a Link header value (RFC 8288), nothing else.
+
+    A target runs from `<` to the first `>`, so parentheses, commas and a final `)` inside
+    it are untouched. `<` inside a quoted parameter such as title="a > b" is skipped.
+    """
+    out: list[str] = []
+    quoted, i = False, 0
+    while i < len(header):
+        c = header[i]
+        if quoted:
+            if c == BS:
+                i += 1
+            elif c == '"':
+                quoted = False
+        elif c == '"':
+            quoted = True
+        elif c == "<":
+            end = header.find(">", i + 1)
+            if end < 0:
+                break
+            out.append(header[i + 1 : end])
+            i = end
+        i += 1
+    return out
+
+
+def link_assets(headers: Iterable[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """Same-origin /_next/static/ targets of every Link header, with their exact query.
+
+    The target is cut out first and only then resolved, so the fragment is the only thing
+    removed. Returns (paths, errors); a target that cannot be parsed is an error, never
+    silently dropped. Other targets (icons, images, foreign hosts) are not assets here.
+    """
+    paths: set[str] = set()
+    errors: list[str] = []
+    for key, value in headers:
+        if key.lower() != "link":
+            continue
+        for target in link_targets(value):
+            try:
+                parts = urlsplit(urljoin("/", target))
+            except ValueError:
+                errors.append("Link header target cannot be parsed")
+                continue
+            if not parts.netloc and parts.path.startswith("/_next/static/"):
+                paths.add(parts.path + (f"?{parts.query}" if parts.query else ""))
+    return sorted(paths), errors
+
+
+_DSN = re.compile(
+    r"\b(?:postgres(?:ql)?|clickhouse|nats|redis|tls)://"
+    r"|\bhttps?://(?:clickhouse|nats|postgres|redis|minio|qdrant)\b"
+    r"|\b(?:postgres|clickhouse|nats|redis):(?:5432|9000|8123|4222|8222|6379)\b",
+    re.IGNORECASE,
+)
+
+
+def find_dsns(blobs: Mapping[str, bytes | str]) -> list[str]:
+    """Datastore DSNs and internal endpoints in any text, with or without credentials.
+
+    Findings name the blob only; the DSN itself may carry a password and is never echoed.
+    """
+    found = []
+    for name, blob in blobs.items():
+        text = blob.decode(errors="replace") if isinstance(blob, bytes) else blob
+        if _DSN.search(text):
+            found.append(f"{name}: datastore DSN or endpoint")
+    return found
 
 
 def extract_assets(text: str, base: str = "/") -> list[str]:
@@ -684,17 +753,21 @@ class AssetReport:
 
 
 def collect_assets(
-    pages: Mapping[str, str], fetch: FetchFn, limit: int = ASSET_LIMIT
+    pages: Mapping[str, str],
+    fetch: FetchFn,
+    limit: int = ASSET_LIMIT,
+    extra_refs: Mapping[str, Iterable[str]] | None = None,
 ) -> AssetReport:
     """Fetch every asset referenced by every page (and by fetched stylesheets), once each.
 
-    Every response is kept for scanning. A non-200 response, a page that references no
-    asset, or exceeding `limit` is an error; nothing is skipped silently.
+    `extra_refs` holds per-page references found outside the markup (Link headers), already
+    exact. Every response is kept for scanning. A non-200 response, a page that references
+    no asset, or exceeding `limit` is an error; nothing is skipped silently.
     """
     report = AssetReport()
     queue: list[str] = []
     for page, markup in sorted(pages.items()):
-        refs = extract_assets(markup)
+        refs = sorted({*extract_assets(markup), *((extra_refs or {}).get(page, ()))})
         report.per_page[page] = len(refs)
         if not refs:
             report.errors.append(f"{page}: references no static assets")

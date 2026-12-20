@@ -243,6 +243,10 @@ def test_shipped_scripts_pass_the_script_audit():
         "docker-compose up",
         "docker run --rm alpine",
         "docker run --network host x",
+        "sbx down -v --remove-orphans",
+        "compose down --volumes",
+        "docker volume rm helix_tls_ca",
+        "docker volume prune -f",
         "sudo systemctl start x",
         "HELIX_HOLDOUT_UNLOCK=1 make eval-final",
     ],
@@ -472,11 +476,15 @@ OK_ROUTES = {
 }
 
 
-def test_remember_page_keeps_markup_and_link_preload_headers():
+def test_remember_page_keeps_markup_and_exact_link_preload_targets():
     ctx, _ = disclosure_ctx({}, "<p>x</p>")
-    resp = verify.Resp(200, [("Link", "</_next/static/media/p.woff2>; rel=preload")], b"<p>x</p>")
+    resp = verify.Resp(
+        200, [("Link", "</_next/static/media/p.woff2?v=(a)>; rel=preload")], b"<p>x</p>"
+    )
     ctx.remember_page("/extra", resp)
-    assert audit.extract_assets(ctx.pages["/extra"]) == ["/_next/static/media/p.woff2"]
+    assert ctx.pages["/extra"] == "<p>x</p>"
+    assert ctx.page_links["/extra"] == ["/_next/static/media/p.woff2?v=(a)"]
+    assert ctx.link_errors == []
 
 
 def test_disclosure_fetches_every_page_asset_with_its_exact_query_and_scans_it():
