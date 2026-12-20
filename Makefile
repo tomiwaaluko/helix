@@ -1,6 +1,7 @@
 .PHONY: seed eval eval-full eval-final finetune test test-eval-smoke lint fmt dev dev-down \
         seed-bright check-bright proto build orchestrator collector worker test-integration test-store \
-        web web-install web-build web-lint web-test web-gate
+        web web-install web-build web-lint web-test web-gate \
+        images image-orchestrator image-collector image-web image-check image-smoke
 
 # Boot Qdrant + Postgres + NATS (M1 stack)
 dev:
@@ -142,6 +143,30 @@ web-test: web-install
 
 # Full dashboard gate: types, lint, typecheck, unit tests, production build.
 web-gate: web-lint web-test web-build
+
+# ── Container images (infra/docker/; see infra/docker/README.md) ──────────────
+# Local tags only (helix-<name>:$(IMAGE_TAG)); nothing here logs in or pushes. The build
+# targets need a Docker daemon with BuildKit (per-Dockerfile ignore files are ignored by
+# the legacy builder). image-check is static: Python and pytest only, no daemon.
+IMAGE_TAG ?= local
+
+images: image-orchestrator image-collector image-web
+
+image-orchestrator:
+	DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.go --target orchestrator -t helix-orchestrator:$(IMAGE_TAG) .
+
+image-collector:
+	DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.go --target collector -t helix-collector:$(IMAGE_TAG) .
+
+image-web:
+	DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.web --target web -t helix-web:$(IMAGE_TAG) .
+
+image-check:
+	python3.12 -m pytest infra/docker -q
+
+# Runs the built images (needs a daemon and `make images`); needs no external services.
+image-smoke:
+	IMAGE_TAG=$(IMAGE_TAG) bash scripts/image_smoke.sh
 
 # BRIGHT biology mini-experiment
 # Downloads BRIGHT, builds corpus (~10.5k docs) and BM25 index, indexes into Qdrant.

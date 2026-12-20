@@ -23,6 +23,38 @@
 
 ---
 
+## Container images
+
+### The legacy Docker builder ignores per-Dockerfile ignore files
+
+- **Date / session:** 2026-12-20, Devin (T3 Code)
+- **Symptom:** none yet (found while writing S1.7); `docker build` without BuildKit would send the whole repo,
+  including untracked `.env` files, `data/`, `evals/` and `.git`, as context, because the images'
+  allow-lists live in `infra/docker/Dockerfile.go.dockerignore` and `Dockerfile.web.dockerignore`
+  and there is deliberately no root `.dockerignore`.
+- **Root cause:** `<Dockerfile>.dockerignore` is a BuildKit feature.
+- **Fix:** the `image-*` Makefile targets set `DOCKER_BUILDKIT=1`; `infra/docker/README.md` says to do the same by hand.
+- **Guard:** `make image-check` asserts the flag in each recipe, that each ignore file starts from deny-all, that
+  credential-shaped paths stay out of both contexts, and that no untracked file would enter either one.
+- **Watch for:** a build that prints a context of hundreds of MB, or one that does not mention the Dockerfile's own ignore file.
+
+### A published port cannot reach `next start -H 127.0.0.1`
+
+- **Date / session:** 2026-12-20, Devin (T3 Code)
+- **Symptom:** (design trap) `web/package.json` `start` binds `127.0.0.1`; inside a container that is the
+  container's own loopback, so `docker run -p ...` yields a connection reset.
+- **Root cause:** Docker forwards published ports to the container interface, not its loopback.
+- **Fix:** the web image's entrypoint runs `next start -H 0.0.0.0 -p 3000` directly (no app change); exposure is
+  limited on the host side with `-p 127.0.0.1:3000:3000`, with the Host-header guard in `web/middleware.ts` as
+  the second line. The Go services keep their `127.0.0.1` default and need `BIND_ADDR=0.0.0.0` in a container
+  (as Helm already sets).
+- **Guard:** `scripts/image_smoke.sh` (run by the captain, needs a daemon) checks `docker port` is loopback only,
+  that evil and LAN `Host` values get 403, and that `x-middleware-subrequest` does not skip the guard;
+  `infra/docker/test_dockerfiles.py` pins the entrypoint flags.
+- **Watch for:** `-p 3000:3000` (all interfaces) in docs or compose files, or `--network host`.
+
+---
+
 ## Dashboard
 
 ### A request header skipped the whole Next.js middleware
