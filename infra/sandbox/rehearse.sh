@@ -53,9 +53,15 @@ fi
 
 "${VERIFY[@]}" static
 
-# On Git Bash $$ is an MSYS pid; the Windows pid is what the Python side can look up.
-OWNER_PID="$(cat "/proc/$$/winpid" 2>/dev/null || echo "$$")"
-ACQUIRED="$("${VERIFY[@]}" run-acquire --owner-pid "$OWNER_PID" --shell)"
+# On Git Bash the shell's own pid is an MSYS pid that Windows cannot look up. ownerpid.sh
+# maps it through /proc/<pid>/winpid and fails closed when that is impossible.
+. "$HERE/ownerpid.sh"
+if ! OWNER_INFO="$(sandbox_owner_pid "$(uname -s)" "/proc/$$/winpid" "$$")"; then
+  echo "cannot establish a pid the sandbox can track for this shell; refusing to start" >&2
+  exit 5
+fi
+read -r PID_KIND OWNER_PID <<< "$OWNER_INFO"
+ACQUIRED="$("${VERIFY[@]}" run-acquire --owner-pid "$OWNER_PID" --pid-kind "$PID_KIND" --shell)"
 eval "$ACQUIRED"
 RUN_DIR="$(dirname "$ENV_FILE")"
 

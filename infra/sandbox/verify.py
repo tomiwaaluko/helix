@@ -205,10 +205,26 @@ def cmd_redact(env_file: Path | None) -> int:
 # ── run ownership commands ──
 
 
-def cmd_run_acquire(owner_pid: int, shell: bool) -> int:
+def check_pid_kind(pid_kind: str, platform: str) -> None:
+    """The shell must say what kind of pid it is passing, and it must fit this OS."""
+    if pid_kind not in ("winpid", "native"):
+        raise SandboxError(f"unknown pid kind {pid_kind!r}; expected winpid or native")
+    if platform == "win32" and pid_kind != "winpid":
+        raise SandboxError(
+            "on Windows the owner pid must be the Windows pid mapped through "
+            "/proc/$$/winpid (kind winpid), not the shell's MSYS pid; refusing"
+        )
+    if platform != "win32" and pid_kind == "winpid":
+        raise SandboxError("pid kind winpid is only valid on Windows; refusing")
+
+
+def cmd_run_acquire(
+    owner_pid: int, shell: bool, pid_kind: str, platform: str = sys.platform
+) -> int:
     errors = audit.holdout_errors(os.environ)
     if errors:
         raise SandboxError("; ".join(errors))
+    check_pid_kind(pid_kind, platform)
     endpoint, source = runstate.resolve_endpoint(os.environ, host_runner)
     run = runstate.acquire(local_dir(), owner_pid, endpoint)
     if shell:
@@ -1399,6 +1415,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("run-acquire")
     s.add_argument("--owner-pid", type=int, required=True)
+    s.add_argument("--pid-kind", choices=("winpid", "native"), required=True)
     s.add_argument("--shell", action="store_true")
     s = sub.add_parser("run-status")
     s.add_argument("--field", default="run_id")
@@ -1440,7 +1457,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if ns.cmd == "run-acquire":
-            return cmd_run_acquire(ns.owner_pid, ns.shell)
+            return cmd_run_acquire(ns.owner_pid, ns.shell, ns.pid_kind)
         if ns.cmd == "run-status":
             return cmd_run_status(ns.field)
         if ns.cmd == "run-cleanup":

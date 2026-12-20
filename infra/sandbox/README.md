@@ -36,13 +36,18 @@ host ──(nothing published)──X
   exclusive create, a private run directory and a unique compose project
   `helix-sbx-<run id>`. Every service, network and volume is labelled
   `io.helix.sandbox.run=<run id>`. A second run is refused while the lock exists and touches
-  nothing. The owner process is recorded as pid plus start time (the Windows pid on Git
-  Bash, since `$$` is an MSYS pid) and acquisition fails if it cannot be identified.
+  nothing. The owner process is recorded as pid plus start time. On Git Bash `$$` is an MSYS pid
+  that Windows cannot look up, so `ownerpid.sh` maps it through `/proc/$$/winpid` and
+  `rehearse.sh` refuses to start (exit 5) if that file is missing or not a plain positive
+  number: there is no fallback to `$$`. The shell also states the pid kind (`winpid` or
+  `native`) and Python refuses a kind that does not fit the OS. Acquisition fails if the
+  owner cannot be identified.
 - **Cleanup has two proofs, both checked in Python.** The owner's exit trap presents the run
   token and may clean up while it is itself alive. `--down` (`run-cleanup --recover`) has no
   secret: Python probes the recorded process and proceeds only if it is definitively gone
-  (missing, or the pid now has a different start time). Alive, unknown, a missing or
-  tampered record, or a lock and owner record that disagree all refuse. The shell cannot
+  (missing, or the pid now has a different start time). Alive, unknown, a lock and owner
+  record that disagree, or either record holding a malformed pid or a start token that is
+  not a short printable string (even if both records match) all refuse. The shell cannot
   assert liveness. Every cleanup or recovery runs under an exclusive, non-blocking OS file
   lock (`cleanup.lock`, released automatically if the process dies), so attempts never
   interleave. Cleanup refuses to run `compose down` if the project contains a resource
@@ -113,7 +118,7 @@ JSON line per run in `.local/evidence-<ts>.jsonl` plus the sanitized log
 | host | name, name with port, upper case, trailing dot accepted; other names, wrong port, IPs 421; app middleware still 403s an untrusted Host and ignores `x-middleware-subrequest` |
 | reads | 9 dashboard pages 200; BFF JSON with exact field checks on fixture rows; HEAD never 5xx; typed ClickHouse read (column types, values, fresh timestamps, row counts) |
 | mutations | POST, PUT, PATCH, DELETE, OPTIONS refused at the edge with `read-only sandbox`; Postgres row hashes, ClickHouse counts and NATS message count unchanged before and after; upstream CSRF control also rejected |
-| disclosure | every one of the 9 exercised pages is parsed for referenced `/_next/static/` assets (markup, `Link` preload headers, JSON flight data and fetched stylesheets, every asset type including `.otf`, each fetched with its exact query and only the fragment dropped); each must return 200, with no cap and no exemption (a page with no assets, a non-200 asset or reaching the 2000-asset ceiling is a FAIL). Headers and bodies of all pages and assets are scanned: no secret value, dev default or bearer token, no `Authorization`, `X-Powered-By` or versioned `Server` header; `/.env` not served |
+| disclosure | every one of the 9 exercised pages is parsed for referenced `/_next/static/` assets (markup, `Link` preload headers, JSON flight data and fetched stylesheets, every asset type including `.otf`, each fetched with its exact query, parentheses included when the URL is quoted, and only the fragment dropped); each must return 200, with no cap and no exemption (a page with no assets, a non-200 asset or reaching the 2000-asset ceiling is a FAIL). Headers and bodies of all pages and assets are scanned: no secret value, dev default or bearer token, no `Authorization`, `X-Powered-By` or versioned `Server` header; `/.env` not served |
 | ratelimit | burst of about 21 then 429; static assets exempt even while limited; recovers after refill |
 | error-path | with the orchestrator stopped the edge returns a fixed `503 {"error":"upstream unavailable"}`, and neither it nor the app's own 5xx carries a secret, DSN or stack trace |
 

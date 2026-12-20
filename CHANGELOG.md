@@ -17,7 +17,9 @@
   lock). The image build context is an allow-list that denies dotenv, key and
   credential files. The verifier uses the stock `psql` client instead of a hand-written
   Postgres client and scans every asset referenced by every exercised page (including `.otf`, `Link`
-  preloads and exact query strings). Compose
+  preloads and exact query strings, with parentheses kept inside quoted URLs). On Git Bash
+  the owner pid is mapped through `/proc/$$/winpid` and the rehearsal refuses to start if it
+  cannot be, and recovery rejects a malformed owner start token even when both records match. Compose
   >= 2.24.4 is required. The edge refuses unknown or
   missing SNI at the TLS layer, answers 421 for any Host other than the canonical
   authority, redirects HTTP to a fixed origin, allows only `GET`/`HEAD`, overwrites

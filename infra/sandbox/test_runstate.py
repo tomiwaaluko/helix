@@ -631,3 +631,94 @@ def test_pin_is_read_from_the_run_not_re_resolved(tmp_path):
     run = acquire(tmp_path)
     assert runstate.pinned_endpoint(run.env_file) == LOCAL_ENDPOINT
     assert runstate.pinned_endpoint(tmp_path / "no-owner" / "sandbox.env") is None
+
+
+# ── owner identity records must be well formed, even when both records agree ──
+
+
+def tamper(run, local, **changes):
+    owner_path = run.env_file.parent / "owner.json"
+    owner = json.loads(owner_path.read_text())
+    lock = runstate.read_lock(local)
+    for key, value in changes.items():
+        owner[key] = value
+        lock[key] = value
+    owner_path.write_text(json.dumps(owner))
+    (local / "rehearsal.lock").write_text(json.dumps(lock))
+
+
+BAD_STARTS = [
+    100,
+    1.5,
+    True,
+    False,
+    None,
+    "",
+    "   ",
+    ["100"],
+    {"t": 100},
+    "a" * 65,
+    "100\n",
+    "10\x000",
+]
+
+
+@pytest.mark.parametrize("start", BAD_STARTS, ids=repr)
+def test_recovery_refuses_a_malformed_start_token_even_when_both_records_match(tmp_path, start):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    tamper(run, local, owner_start=start)
+    fake = FakeDocker()
+    for state in (GONE, ALIVE, procinfo.ProcState("present", str(start))):
+        errors = runstate.cleanup_run(
+            local, run.run_id, fake, recover=True, probe=Probe({111: state})
+        )
+        assert any("malformed" in e for e in errors), (start, state, errors)
+    assert fake.calls == [] and runstate.read_lock(local) is not None
+
+
+@pytest.mark.parametrize("pid", ["111", True, 0, -5, 1.0, None, [111]], ids=repr)
+def test_recovery_refuses_a_malformed_pid_even_when_both_records_match(tmp_path, pid):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    tamper(run, local, owner_pid=pid)
+    fake = FakeDocker()
+    errors = runstate.cleanup_run(local, run.run_id, fake, recover=True, probe=Probe({111: GONE}))
+    assert any("malformed" in e for e in errors) and fake.calls == []
+
+
+@pytest.mark.parametrize("which", ["lock", "owner"])
+def test_a_malformed_token_in_only_one_record_is_refused_too(tmp_path, which):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    if which == "lock":
+        lock = runstate.read_lock(local)
+        lock["owner_start"] = 100
+        (local / "rehearsal.lock").write_text(json.dumps(lock))
+    else:
+        owner_path = run.env_file.parent / "owner.json"
+        owner = json.loads(owner_path.read_text())
+        owner["owner_start"] = ["100"]
+        owner_path.write_text(json.dumps(owner))
+    fake = FakeDocker()
+    errors = runstate.cleanup_run(local, run.run_id, fake, recover=True, probe=Probe({111: GONE}))
+    assert any("malformed" in e for e in errors) and fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "token", ["100", "a1b2", "Fri Dec 19 20:00:00 2026", "1766192400123456789"]
+)
+def test_well_formed_start_tokens_still_recover(tmp_path, token):
+    local = tmp_path / ".local"
+    probe = Probe({111: procinfo.ProcState("present", token)})
+    run = runstate.acquire(local, 111, LOCAL_ENDPOINT, probe=probe)
+    gone = Probe({111: GONE})
+    assert runstate.cleanup_run(local, run.run_id, FakeDocker(), recover=True, probe=gone) == []
+
+
+@pytest.mark.parametrize("token", [None, "", "  ", "x" * 65, "bad\ntoken"])
+def test_acquire_never_writes_a_malformed_start_token(tmp_path, token):
+    probe = Probe({111: procinfo.ProcState("present", token)})
+    with pytest.raises(runstate.SandboxError, match="identity"):
+        runstate.acquire(tmp_path / ".local", 111, LOCAL_ENDPOINT, probe=probe)
+    assert not (tmp_path / ".local" / "rehearsal.lock").exists()

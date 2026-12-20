@@ -15,6 +15,8 @@ import runstate
 import verify
 from test_runstate import ALIVE, LOCAL_ENDPOINT, Probe
 
+PID_KIND = "winpid" if os.name == "nt" else "native"
+
 HERE = Path(__file__).parent
 ROOT = HERE.parent.parent
 HAS_COMPOSE = (
@@ -128,7 +130,7 @@ def test_acquire_rejects_a_remote_endpoint_before_creating_any_state(tmp_path, m
     )
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     with pytest.raises(verify.SandboxError, match="not a local"):
-        verify.cmd_run_acquire(1, shell=True)
+        verify.cmd_run_acquire(1, True, PID_KIND)
     assert not (tmp_path / ".local").exists()
     assert capsys.readouterr().out == ""
 
@@ -137,19 +139,19 @@ def test_acquire_prints_shell_assignments_with_a_posix_env_path(tmp_path, monkey
     monkeypatch.setattr(verify, "local_dir", lambda: tmp_path / ".local")
     monkeypatch.setenv("DOCKER_HOST", LOCAL_ENDPOINT)
     monkeypatch.delenv("HELIX_HOLDOUT_UNLOCK", raising=False)
-    assert verify.cmd_run_acquire(os.getpid(), shell=True) == 0
+    assert verify.cmd_run_acquire(os.getpid(), True, PID_KIND) == 0
     lines = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
     assert set(lines) == {"RUN_ID", "ENV_FILE", "RUN_TOKEN"}
     assert "\\" not in lines["ENV_FILE"] and lines["ENV_FILE"].endswith("/sandbox.env")
     with pytest.raises(verify.SandboxError, match=lines["RUN_ID"]):
-        verify.cmd_run_acquire(os.getpid(), shell=True)
+        verify.cmd_run_acquire(os.getpid(), True, PID_KIND)
 
 
 def test_acquire_refuses_when_the_holdout_is_unlocked(tmp_path, monkeypatch):
     monkeypatch.setattr(verify, "local_dir", lambda: tmp_path / ".local")
     monkeypatch.setenv("HELIX_HOLDOUT_UNLOCK", "1")
     with pytest.raises(verify.SandboxError, match="HOLDOUT"):
-        verify.cmd_run_acquire(1, shell=False)
+        verify.cmd_run_acquire(1, False, PID_KIND)
     assert not (tmp_path / ".local").exists()
 
 
@@ -545,3 +547,25 @@ def test_every_module_verify_py_needs_is_mounted_into_the_verifier_container():
     mounted = set(re.findall(r"\./infra/sandbox/(\w+)\.py:/sandbox/\1\.py:ro", verifier))
     assert needed <= mounted, f"verifier container is missing: {sorted(needed - mounted)}"
     assert "audit" in needed and "runstate" in needed and "procinfo" in needed
+
+
+def test_disclosure_fetches_urls_with_parentheses_exactly_as_written():
+    page = (
+        '<script src="/_next/static/chunks/main.js?v=(blue)"></script>'
+        '<link rel="stylesheet" href="/_next/static/css/a.css?v=(red)"/>'
+    )
+    routes = {
+        "/_next/static/chunks/main.js?v=(blue)": (200, [], b"js"),
+        "/_next/static/css/a.css?v=(red)": (
+            200,
+            [],
+            b"a{src:url('../media/f.woff2?v=(green)#x')}b{src:url(../media/g.otf?v=1)}",
+        ),
+        "/_next/static/media/f.woff2?v=(green)": (200, [], b"font"),
+        "/_next/static/media/g.otf?v=1": (200, [], b"font"),
+    }
+    ctx, lines = disclosure_ctx(routes, page)
+    verify.phase_disclosure(ctx)
+    fetched = sorted(p for _, p in ctx.client.requests if p.startswith("/_next/"))
+    assert fetched == sorted(routes), fetched
+    assert not [line for line in lines if line.startswith("FAIL")], lines

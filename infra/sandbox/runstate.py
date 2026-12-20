@@ -212,7 +212,7 @@ def acquire(
     """
     validate_endpoint(endpoint, platform)
     state = probe(owner_pid)
-    if state.state != "present" or not state.start:
+    if state.state != "present" or not valid_start(state.start) or not valid_pid(owner_pid):
         raise SandboxError(
             f"cannot establish the identity of owner process {owner_pid} ({state.state}); "
             "refusing to take the sandbox"
@@ -310,20 +310,36 @@ def cleanup_guard(local: Path) -> Iterator[None]:
             _unlock(f)
 
 
+START_TOKEN_RE = re.compile(r"[0-9A-Za-z](?:[0-9A-Za-z :._-]{0,62}[0-9A-Za-z])?")
+
+
+def valid_pid(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def valid_start(value: object) -> bool:
+    """A process start token is a short printable string: digits, a date, never a number."""
+    return isinstance(value, str) and START_TOKEN_RE.fullmatch(value) is not None
+
+
 def owner_liveness(lock: Mapping[str, Any], owner: Mapping[str, Any], probe: Probe) -> str:
-    """'alive' | 'dead' | 'unknown', from the recorded owner identity and a fresh probe."""
+    """'alive' | 'dead' | 'unknown' | 'malformed' | 'disagree', from the recorded identity.
+
+    Each record is validated on its own first: records that agree with each other but hold
+    a non-string or odd start token, or a bad pid, are still malformed and never trusted.
+    """
+    for record in (lock, owner):
+        if not valid_pid(record.get("owner_pid")) or not valid_start(record.get("owner_start")):
+            return "malformed"
     for key in ("owner_pid", "owner_start"):
-        if lock.get(key) != owner.get(key):
+        if lock[key] != owner[key]:
             return "disagree"
-    pid, start = owner.get("owner_pid"), owner.get("owner_start")
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or not start:
-        return "unknown"
-    state = probe(pid)
+    state = probe(owner["owner_pid"])
     if state.state == "missing":
         return "dead"
-    if state.state != "present" or not state.start:
+    if state.state != "present" or not valid_start(state.start):
         return "unknown"
-    return "alive" if state.start == str(start) else "dead"
+    return "alive" if state.start == owner["owner_start"] else "dead"
 
 
 def _ids(runner: Runner, kind: str, label: str) -> tuple[set[str], str]:
@@ -381,6 +397,8 @@ def _cleanup_locked(
             return [f"token for run {run_id} does not match; nothing was removed"]
     elif recover:
         verdict = owner_liveness(lock, owner, probe)
+        if verdict == "malformed":
+            return [f"owner identity record of run {run_id} is malformed; recovery refused"]
         if verdict == "disagree":
             return [f"lock and owner record of run {run_id} disagree about the owner; refusing"]
         if verdict == "alive":

@@ -562,22 +562,37 @@ def _audit_rehearse(code: str) -> list[str]:
         errors.append("rehearse.sh: owner liveness must not be asserted from the shell")
     if re.search(r'--owner-pid\s+"?\$\$', code):
         errors.append("rehearse.sh: $$ is an MSYS pid on Git Bash; pass the Windows pid instead")
-    if "/winpid" not in code:
-        errors.append(
-            "rehearse.sh: pass the Windows pid of the owner on Git Bash (/proc/$$/winpid)"
-        )
+    for needle in ("sandbox_owner_pid", "ownerpid.sh", "--pid-kind", "/proc/$$/winpid"):
+        if needle not in code:
+            errors.append(f"rehearse.sh: missing {needle} (fail-closed owner pid mapping)")
+    if re.search(r"winpid[^\n]*\|\|", code) or re.search(r'\|\|\s*echo\s+"[^"]*\$\$', code):
+        errors.append("rehearse.sh: no fallback to the shell's own pid when the winpid is missing")
     return errors
 
 
 # ── referenced assets ──
 
 _EXT = r"(?:js|mjs|css|woff2?|ttf|otf|eot|png|jpe?g|gif|svg|ico|webp|avif|json|webmanifest|txt|map)"
-_QUERY = r"(?:\?[A-Za-z0-9_\-.~%&=+,:;@/?!$*]*)?"
-_ASSET = re.compile(
-    r"(?:/_next/)?(static/[A-Za-z0-9_@~%+./\[\]-]*?\." + _EXT + _QUERY + r")(?![A-Za-z0-9_])",
+_PATH = r"static/[A-Za-z0-9_@~%+./\[\]-]*?\." + _EXT
+_SAFE = r"A-Za-z0-9_\-.~%&=+,:;@/?!$*"
+_PAREN1 = r"\([" + _SAFE + r"]*\)"
+_PAREN2 = r"\((?:[" + _SAFE + r"]|" + _PAREN1 + r")*\)"
+# Unquoted text (inline scripts, bare flight data, css url(...)): a query may hold balanced
+# parentheses, but an unbalanced `)` is the end of the URL (it closes `url(`).
+_QUERY_UNQUOTED = r"(?:\?(?:[" + _SAFE + r"]|" + _PAREN2 + r")*)?"
+_UNQUOTED = re.compile(
+    r"(?:/_next/)?(" + _PATH + _QUERY_UNQUOTED + r")(?![A-Za-z0-9_])", re.IGNORECASE
+)
+# Quoted text: the quotes delimit the URL, so everything up to the closing quote belongs to
+# the query, parentheses (balanced or not) included. A fragment is allowed but never kept.
+_QUOTED = re.compile(
+    r"(?P<q>[\"'])(?:/_next/)?(?P<u>" + _PATH + r"(?:\?[^\"'\s<>\\#]*)?)"
+    r"(?:#[^\"'\s<>\\]*)?(?P=q)",
     re.IGNORECASE,
 )
-_CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")\s]+)['\"]?\s*\)", re.IGNORECASE)
+_CSS_URL = re.compile(
+    r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|((?:[^'\"()\s]|\([^'\"()\s]*\))+))\s*\)", re.IGNORECASE
+)
 _CSS_IMPORT = re.compile(r"@import\s+['\"]([^'\"]+)['\"]", re.IGNORECASE)
 ASSET_LIMIT = 2000
 BS = chr(92)
@@ -601,12 +616,19 @@ def extract_assets(text: str, base: str = "/") -> list[str]:
 
     HTML entities and the JSON escapes used in the flight data are decoded first so that
     `&amp;`, `&#38;` and the JSON unicode escape of an ampersand in a query all become the
-    `&` the browser requests.
+    `&` the browser requests. Quoted URLs are taken whole (parentheses included); the
+    quoted spans are then masked so the unquoted pass cannot add a truncated phantom.
     """
     text = html.unescape(text).replace(BS + "u0026", "&").replace(BS + "/", "/")
-    found = {"/_next/" + m.group(1) for m in _ASSET.finditer(text)}
+    text = text.replace(BS + '"', '"').replace(BS + "'", "'")
+    found: set[str] = set()
+    masked = text
+    for m in _QUOTED.finditer(text):
+        found.add("/_next/" + m.group("u"))
+        masked = masked[: m.start()] + " " * (m.end() - m.start()) + masked[m.end() :]
+    found |= {"/_next/" + m.group(1) for m in _UNQUOTED.finditer(masked)}
     if _is_css(base):
-        refs = [m.group(1) for m in _CSS_URL.finditer(text)]
+        refs = ["".join(g for g in m.groups() if g is not None) for m in _CSS_URL.finditer(text)]
         refs += [m.group(1) for m in _CSS_IMPORT.finditer(text)]
         for ref in refs:
             if ref.startswith(("data:", "http:", "https:", "//")):

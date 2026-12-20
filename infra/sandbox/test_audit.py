@@ -721,3 +721,121 @@ def test_css_with_a_query_still_triggers_the_css_closure():
 def test_json_escaped_slashes_in_flight_data_are_decoded():
     text = '"' + BS + "/_next" + BS + "/static" + BS + "/chunks" + BS + '/j.js?v=1"'
     assert audit.extract_assets(text) == ["/_next/static/chunks/j.js?v=1"]
+
+
+# ── parentheses inside quoted URLs are part of the URL ──
+
+
+@pytest.mark.parametrize(
+    ("markup", "want"),
+    [
+        ('<script src="/_next/static/chunks/main.js?v=(blue)"></script>', "main.js?v=(blue)"),
+        ("<script src='/_next/static/chunks/main.js?v=(blue)'></script>", "main.js?v=(blue)"),
+        ('<script src="/_next/static/chunks/main.js?v=((a)(b))"></script>', "main.js?v=((a)(b))"),
+        (
+            '<script src="/_next/static/chunks/main.js?v=(unbalanced"></script>',
+            "main.js?v=(unbalanced",
+        ),
+        ('<script src="/_next/static/chunks/main.js?v=a)b"></script>', "main.js?v=a)b"),
+        ('<script src="/_next/static/chunks/main.js?v=(blue)#frag"></script>', "main.js?v=(blue)"),
+        ('fetch("/_next/static/chunks/main.js?v=(blue)&w=1")', "main.js?v=(blue)&w=1"),
+        ('["static/chunks/main.js?v=(blue)"]', "main.js?v=(blue)"),
+        ("[" + BS + '"static/chunks/main.js?v=(blue)' + BS + '"]', "main.js?v=(blue)"),
+    ],
+)
+def test_parentheses_in_quoted_markup_urls_are_preserved(markup, want):
+    assert audit.extract_assets(markup) == ["/_next/static/chunks/" + want]
+
+
+def test_an_unbalanced_quoted_url_does_not_also_produce_a_truncated_phantom():
+    got = audit.extract_assets('<script src="/_next/static/chunks/m.js?v=(a"></script>')
+    assert got == ["/_next/static/chunks/m.js?v=(a"]
+
+
+@pytest.mark.parametrize(
+    "css",
+    [
+        "a{src:url('../media/f.woff2?v=(blue)')}",
+        'a{src:url("../media/f.woff2?v=(blue)")}',
+        "a{src:url('../media/f.woff2?v=(blue)#iefix')}",
+        "a{src:url(../media/f.woff2?v=(blue))}",
+        "a{src:url('/_next/static/media/f.woff2?v=(blue)')}",
+    ],
+)
+def test_parentheses_in_css_urls_are_preserved(css):
+    assert audit.extract_assets(css, base="/_next/static/css/a.css") == [
+        "/_next/static/media/f.woff2?v=(blue)"
+    ]
+
+
+def test_an_unquoted_closing_parenthesis_still_ends_the_url():
+    css = "a{src:url(../media/f.woff2?v=1)}b{src:url(/_next/static/media/g.otf)}"
+    assert audit.extract_assets(css, base="/_next/static/css/a.css") == [
+        "/_next/static/media/f.woff2?v=1",
+        "/_next/static/media/g.otf",
+    ]
+    assert audit.extract_assets("a{src:url(/_next/static/media/h.woff2?v=2)}") == [
+        "/_next/static/media/h.woff2?v=2"
+    ]
+
+
+def test_the_exact_url_with_parentheses_is_what_gets_fetched():
+    page = '<script src="/_next/static/chunks/main.js?v=(blue)"></script>'
+    page += '<link rel="stylesheet" href="/_next/static/css/a.css?v=(red)"/>'
+    fetch, calls = fake_site(
+        {
+            "/_next/static/chunks/main.js?v=(blue)": (200, b"js"),
+            "/_next/static/css/a.css?v=(red)": (200, b"a{src:url('../media/f.woff2?v=(green)')}"),
+            "/_next/static/media/f.woff2?v=(green)": (200, b"font"),
+        }
+    )
+    report = audit.collect_assets({"/runs": page}, fetch)
+    assert report.errors == []
+    assert calls == [
+        "/_next/static/chunks/main.js?v=(blue)",
+        "/_next/static/css/a.css?v=(red)",
+        "/_next/static/media/f.woff2?v=(green)",
+    ]
+
+
+def test_several_unbalanced_quoted_urls_leave_no_phantoms():
+    markup = (
+        '<script src="/_next/static/chunks/a.js?v=(one"></script>'
+        '<script src="/_next/static/chunks/b.js?v=two)"></script>'
+        "<script src='/_next/static/chunks/c.js?v=(three'></script>"
+    )
+    assert audit.extract_assets(markup) == [
+        "/_next/static/chunks/a.js?v=(one",
+        "/_next/static/chunks/b.js?v=two)",
+        "/_next/static/chunks/c.js?v=(three",
+    ]
+
+
+def test_json_escaped_quotes_delimit_an_unbalanced_url_too():
+    text = (
+        "["
+        + BS
+        + '"static/chunks/m.js?v=(a'
+        + BS
+        + '"," '
+        + BS
+        + '"static/chunks/n.js?v=b)'
+        + BS
+        + '"]'
+    )
+    assert audit.extract_assets(text) == [
+        "/_next/static/chunks/m.js?v=(a",
+        "/_next/static/chunks/n.js?v=b)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("a{src:url(/_next/static/media/f.woff2?v=(blue))}", "f.woff2?v=(blue)"),
+        ("a{src:url(/_next/static/media/f.woff2?v=((a)(b)))}", "f.woff2?v=((a)(b))"),
+        ("a{src:url(/_next/static/media/f.woff2?v=(blue)&w=1)}", "f.woff2?v=(blue)&w=1"),
+    ],
+)
+def test_unquoted_urls_keep_balanced_parentheses_and_still_end_at_the_closing_one(text, want):
+    assert audit.extract_assets(text) == ["/_next/static/media/" + want]

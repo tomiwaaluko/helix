@@ -64,6 +64,23 @@
 - **Watch for:** any new script that calls docker or compose directly instead of through
   `verify.py compose` and `run-cleanup`.
 
+### Parentheses ended quoted asset URLs, and a failed winpid lookup fell back to the MSYS pid
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 final review)
+- **Symptom:** (review, not observed live) `main.js?v=(blue)` was fetched as `main.js?v=` because
+  `)` was outside the query character set; `rehearse.sh` used `cat /proc/$$/winpid || echo $$`,
+  so an unreadable file on Git Bash silently recorded a pid Windows cannot look up; and recovery
+  coerced a matching non-string `owner_start` (for example the number 100) with `str()`.
+- **Fix:** quoted URLs are taken whole up to the closing quote (so even unbalanced parentheses
+  survive) and masked before the unquoted pass, which keeps balanced parentheses and ends at an
+  unbalanced `)`; CSS `url('...')` and `url("...")` take everything inside the quotes.
+  `ownerpid.sh` maps the pid or fails closed (rehearse.sh exits 5), `--pid-kind` is required and
+  Python rejects a kind that does not fit the OS; each owner record is validated alone (positive
+  int pid, short printable string start token) before records are compared.
+- **Guard:** `test_audit.py` (parentheses in markup, CSS, JSON-escaped quotes, exact fetched URL),
+  `test_ownerpid.py` (real bash with fake uname and winpid files), `test_runstate.py` (malformed
+  pid and token tables, matching records, one-sided records).
+
 ### The verifier container could not import the modules `verify.py` had grown to need
 
 - **Date / session:** 2026-12-19, Devin (SBX-02 second review)
