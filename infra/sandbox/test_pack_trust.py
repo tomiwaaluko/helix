@@ -66,7 +66,7 @@ def make_files(**changes: bytes) -> dict[str, bytes]:
     pg = packsql.insert_statement(
         "workflows",
         canonical.PG_INSERT_COLUMNS["workflows"],
-        [[u(99), "deep_research", 1, Json({"nodes": []}), "sbx03-seed"]],
+        [[u(99), "deep_research", 1, Json({"nodes": []}), Ts(9), "sbx03-seed"]],
         "pg",
     )
     ch = packsql.insert_statement(
@@ -415,8 +415,8 @@ def test_a_bad_cache_key_fails_validation():
         b"SELECT 1;\n",
         b"INSERT INTO workflows (id) VALUES ('x');\n",
         b"INSERT INTO secrets (id) VALUES ('x');\n",
-        b"INSERT INTO workflows (id, name, version, spec, registered_by) VALUES "
-        b"('a', 'b', 1, '{}'::jsonb, 'c'), ('a', (SELECT 1), 1, '{}'::jsonb, 'c');\n",
+        b"INSERT INTO workflows (id, name, version, spec, registered_at, registered_by) VALUES "
+        b"('a', 'b', 1, '{}'::jsonb, NULL, 'c'), ('a', (SELECT 1), 1, '{}'::jsonb, NULL, 'c');\n",
     ],
 )
 def test_validate_files_applies_the_sql_allowlist_to_postgres(sql):

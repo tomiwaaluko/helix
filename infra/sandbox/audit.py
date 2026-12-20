@@ -267,6 +267,17 @@ def audit_publications(cfg: Mapping[str, Any]) -> list[str]:
     return errors
 
 
+def audit_local_images(cfg: Mapping[str, Any]) -> list[str]:
+    """In a local-images run no service may pull (pull_policy never) or build."""
+    errors: list[str] = []
+    for name, svc in cfg.get("services", {}).items():
+        if svc.get("pull_policy") != "never":
+            errors.append(f"{name}: pull_policy must be never, got {svc.get('pull_policy')!r}")
+        if svc.get("build"):
+            errors.append(f"{name}: still has a build section")
+    return errors
+
+
 def audit_run_labels(cfg: Mapping[str, Any], run_id: str) -> list[str]:
     errors = []
     for kind in ("services", "networks", "volumes"):
@@ -563,7 +574,7 @@ def expect_ratelimit(statuses: list[int], burst: int) -> bool:
     return burst + 1 <= leading <= burst + 3 and 429 in statuses
 
 
-def subset_mismatches(expected: Any, actual: Any, path: str = "$") -> list[str]:
+def subset_mismatches(expected: Any, actual: Any, path: str = "$", tol: float = 0.0) -> list[str]:
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
             return [f"{path}: expected an object, got {type(actual).__name__}"]
@@ -572,7 +583,7 @@ def subset_mismatches(expected: Any, actual: Any, path: str = "$") -> list[str]:
             if key not in actual:
                 out.append(f"{path}.{key}: missing")
             else:
-                out += subset_mismatches(value, actual[key], f"{path}.{key}")
+                out += subset_mismatches(value, actual[key], f"{path}.{key}", tol)
         return out
     if isinstance(expected, list):
         if not isinstance(actual, list):
@@ -581,8 +592,16 @@ def subset_mismatches(expected: Any, actual: Any, path: str = "$") -> list[str]:
             return [f"{path}: expected {len(expected)} items, got {len(actual)}"]
         out = []
         for i, (e, a) in enumerate(zip(expected, actual, strict=True)):
-            out += subset_mismatches(e, a, f"{path}[{i}]")
+            out += subset_mismatches(e, a, f"{path}[{i}]", tol)
         return out
+    numeric = (
+        tol
+        and isinstance(expected, float)
+        and isinstance(actual, int | float)
+        and not isinstance(actual, bool)
+    )
+    if numeric and abs(expected - actual) <= tol:
+        return []
     if isinstance(expected, bool) != isinstance(actual, bool) or expected != actual:
         return [f"{path}: expected {expected!r}, got {actual!r}"]
     return []
@@ -658,6 +677,51 @@ def _audit_rehearse(code: str) -> list[str]:
             errors.append(f"rehearse.sh: missing {needle} (fail-closed owner pid mapping)")
     if re.search(r"winpid[^\n]*\|\|", code) or re.search(r'\|\|\s*echo\s+"[^"]*\$\$', code):
         errors.append("rehearse.sh: no fallback to the shell's own pid when the winpid is missing")
+    return errors + _audit_rehearse_packs(code)
+
+
+_LOCAL_BRANCH = re.compile(
+    r'if \[ "\$LOCAL_IMAGES" = 1 \]; then\n(?:(?!\nfi\b).)*?--no-build --pull never'
+    r"(?:(?!\nfi\b).)*?\nelse\n(?:(?!\nfi\b).)*?build verifier",
+    re.DOTALL,
+)
+_PACK_IMPLIES_LOCAL = re.compile(
+    r'if \[ -n "\$PACK" \] \|\| \[ -n "\$PACK_COMMIT" \].*?LOCAL_IMAGES=1', re.DOTALL
+)
+
+
+def _audit_rehearse_packs(code: str) -> list[str]:
+    """SBX-03: a pack run is local-images-only and restores once into a provably fresh stack."""
+    errors: list[str] = []
+    if not _LOCAL_BRANCH.search(code):
+        errors.append(
+            "rehearse.sh: build and pull belong only to the branch without --local-images"
+        )
+    builds = [m.start() for m in re.finditer(r"\bsbx build\b|--build\b", code)]
+    local_up = code.find("--no-build --pull never")
+    if builds and not 0 <= local_up < min(builds):
+        errors.append("rehearse.sh: a build step precedes the local-images branch")
+    first_compose = code.find("sbx run")
+    for needle, why in (
+        ("image-check", "local images must be checked before any compose action"),
+        (
+            "fresh-target",
+            "a pack restore needs the fresh-target gate before the first compose call",
+        ),
+        ("fresh-volumes", "a pack restore needs the fresh-volumes gate before the seed"),
+        ("seed-attempted", "one restore per stack needs the seed-attempted marker"),
+        ("--pack-commit", "a pack must be pinned to a reviewed commit"),
+    ):
+        at = code.find(needle)
+        if at < 0:
+            errors.append(f"rehearse.sh: missing {needle} ({why})")
+        elif needle in ("image-check", "fresh-target") and first_compose >= 0:
+            if code.find(f'"${{VERIFY[@]}}" {needle}') > first_compose:
+                errors.append(f"rehearse.sh: {needle} must run before the first compose call")
+    if not _PACK_IMPLIES_LOCAL.search(code):
+        errors.append("rehearse.sh: --pack must imply --local-images")
+    if re.search(r"verifier\s+seed[^\n]*\|\|\s*(true|:)", code):
+        errors.append("rehearse.sh: a failed seed must stop the rehearsal")
     return errors
 
 

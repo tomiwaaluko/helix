@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -39,13 +40,17 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 import audit
+import canonical
 import ignore
+import packsql
 import packtrust
+import packverify
 import runstate
 import wire
 from runstate import SandboxError
@@ -70,6 +75,7 @@ PG_TABLES = (
 )
 CH_TABLES = ("spans", "retrievals", "llm_calls", "eval_events")
 RATE_BURST = 20
+FLOAT_TOL = packverify.FLOAT64_TOL
 PACE_SECONDS = 2.1
 STATIC_PROJECT = "helix-sbx-static"
 STACK_MARKERS = re.compile(
@@ -319,6 +325,186 @@ def cmd_run_cleanup(run_id: str, token: str | None, recover: bool) -> int:
     return 1 if errors else 0
 
 
+# ── fresh target, fresh volumes and local images (host side, pack and local-images runs) ──
+
+DECLARED_VOLUMES = (
+    "tls_edge",
+    "tls_ca",
+    "qdrant_storage",
+    "postgres_data",
+    "nats_data",
+    "clickhouse_data",
+    "minio_data",
+)
+DATA_VOLUMES = ("postgres_data", "clickhouse_data", "nats_data")
+
+
+def fresh_target_errors(runner: runstate.Runner, run_id: str) -> list[str]:
+    """Before the first compose call: nothing of this run's project exists yet.
+
+    Containers are named `<project>-<service>-<n>` (hyphens), volumes and networks
+    `<project>_<name>` (underscore), so each kind is matched by its own prefix, and by its
+    labels, and a container mounting any of the project's volumes counts too.
+    """
+    project = runstate.project_name(run_id)
+    errors: list[str] = []
+    labels = (f"{runstate.RUN_LABEL}={run_id}", f"{runstate.PROJECT_LABEL}={project}")
+    for kind in ("ps", "volume", "network"):
+        for label in labels:
+            found, err = runstate._ids(runner, kind, label)
+            if err:
+                errors.append(err)
+            if found:
+                errors.append(f"{kind} resources already carry {label}: {', '.join(sorted(found))}")
+    for kind in ("volume", "network"):
+        named, err = runstate._named(runner, kind, project)
+        if err:
+            errors.append(err)
+        if named:
+            errors.append(f"{kind} already named {project}_*: {', '.join(sorted(named))}")
+    proc = runner(["docker", "ps", "-a", "--filter", f"name={project}-", "--format", "{{.Names}}"])
+    if proc.returncode != 0:
+        errors.append(f"cannot list containers named {project}-*")
+    named_containers = [n for n in proc.stdout.split() if n.startswith(f"{project}-")]
+    if named_containers:
+        errors.append(
+            f"containers already named {project}-*: {', '.join(sorted(named_containers))}"
+        )
+    for vol in DECLARED_VOLUMES:
+        mounting = runner(["docker", "ps", "-a", "-q", "--filter", f"volume={project}_{vol}"])
+        if mounting.returncode != 0:
+            errors.append(f"cannot list containers mounting {project}_{vol}")
+        elif mounting.stdout.strip():
+            errors.append(f"a container already mounts {project}_{vol}")
+    return errors
+
+
+def fresh_volumes_errors(runner: runstate.Runner, run_id: str, acquired_at: datetime) -> list[str]:
+    """After `up`, before the seed: the data volumes are this run's, labelled twice, and new."""
+    project = runstate.project_name(run_id)
+    wanted = [f"{project}_{v}" for v in DATA_VOLUMES]
+    listed = runner(["docker", "volume", "inspect", *wanted])
+    if listed.returncode != 0:
+        return [f"cannot inspect the data volumes {', '.join(wanted)}"]
+    try:
+        volumes = json.loads(listed.stdout)
+    except json.JSONDecodeError:
+        return ["docker volume inspect did not return JSON"]
+    errors: list[str] = []
+    by_name = {v.get("Name"): v for v in volumes}
+    for name in wanted:
+        vol = by_name.get(name)
+        if vol is None:
+            errors.append(f"volume {name} does not exist")
+            continue
+        labels = vol.get("Labels") or {}
+        if (
+            labels.get(runstate.RUN_LABEL) != run_id
+            or labels.get(runstate.PROJECT_LABEL) != project
+        ):
+            errors.append(f"volume {name} lacks this run's two ownership labels")
+        try:
+            created = packverify.parse_db_ts(vol.get("CreatedAt", ""))
+        except (TypeError, ValueError):
+            errors.append(f"volume {name} has no readable CreatedAt")
+            continue
+        if created < acquired_at:
+            errors.append(f"volume {name} was created before this run took the sandbox")
+    named, err = runstate._named(runner, "volume", project)
+    if err:
+        errors.append(err)
+    stray = sorted(n for n in named if n.removeprefix(f"{project}_") not in DECLARED_VOLUMES)
+    if stray:
+        errors.append(f"unexpected volumes in the project: {', '.join(stray)}")
+    return errors
+
+
+def cmd_fresh_target(env_file: Path) -> int:
+    env = audit.parse_env(env_file.read_text())
+    endpoint = runstate.pinned_endpoint(env_file)
+    if endpoint is None:
+        raise SandboxError(f"{env_file}: no ownership record")
+    rec = Recorder(secrets=secret_values(env))
+    errors = fresh_target_errors(pinned_runner(endpoint), env["SANDBOX_RUN_ID"])
+    rec.check(
+        "fresh-target",
+        "no container, volume or network of this run exists yet",
+        not errors,
+        "; ".join(errors[:4]),
+    )
+    return rec.finish("fresh-target")
+
+
+def cmd_fresh_volumes(env_file: Path) -> int:
+    env = audit.parse_env(env_file.read_text())
+    endpoint = runstate.pinned_endpoint(env_file)
+    lock = runstate.read_lock(local_dir())
+    if endpoint is None or lock is None or lock.get("run_id") != env["SANDBOX_RUN_ID"]:
+        raise SandboxError(f"{env_file}: this run does not hold the sandbox lock")
+    acquired = packverify.parse_db_ts(str(lock.get("created", "")))
+    rec = Recorder(secrets=secret_values(env))
+    errors = fresh_volumes_errors(pinned_runner(endpoint), env["SANDBOX_RUN_ID"], acquired)
+    rec.check(
+        "fresh-volumes",
+        "data volumes are this run's, doubly labelled, created after the lock",
+        not errors,
+        "; ".join(errors[:4]),
+    )
+    return rec.finish("fresh-volumes")
+
+
+def service_images(cfg: dict[str, Any]) -> dict[str, str]:
+    return {
+        name: str(svc["image"]) for name, svc in sorted(cfg["services"].items()) if svc.get("image")
+    }
+
+
+def image_check_errors(
+    cfg: dict[str, Any], runner: runstate.Runner
+) -> tuple[list[str], dict[str, str]]:
+    """Every image the run will start must already be present locally; nothing may build or pull."""
+    errors = audit.audit_local_images(cfg)
+    ids: dict[str, str] = {}
+    for image in sorted(set(service_images(cfg).values())):
+        proc = runner(["docker", "image", "inspect", "--format", "{{.Id}}", image])
+        if proc.returncode != 0 or not proc.stdout.strip():
+            errors.append(f"image {image} is not present locally (this run never pulls or builds)")
+        else:
+            ids[image] = proc.stdout.strip()
+    return errors, ids
+
+
+def cmd_image_check(env_file: Path) -> int:
+    env = audit.parse_env(env_file.read_text())
+    endpoint = runstate.pinned_endpoint(env_file)
+    if endpoint is None:
+        raise SandboxError(f"{env_file}: no ownership record")
+    rec = Recorder(secrets=secret_values(env))
+    proc = run_compose(
+        env_file,
+        ["--profile", "tools", "--profile", "verify", "config", "--format", "json"],
+        capture=True,
+    )
+    if proc.returncode != 0:
+        rec.check(
+            "image-check",
+            "compose renders the run's configuration",
+            False,
+            proc.stderr.strip()[:200],
+        )
+        return rec.finish("image-check")
+    errors, ids = image_check_errors(json.loads(proc.stdout), pinned_runner(endpoint))
+    rec.check(
+        "image-check",
+        "every image is local; no build and no pull is possible",
+        not errors,
+        "; ".join(errors[:4]),
+    )
+    for image, image_id in ids.items():
+        rec.out(f"IMAGE {image} {image_id}")
+    return rec.finish("image-check")
+
+
 # ── static tier ──
 
 
@@ -347,6 +533,17 @@ def check_compose_version(rec: Recorder, phase: str) -> bool:
     return rec.check(
         phase, "compose >= 2.24.4 (!reset/!override)", ok, version.stdout.strip() or "not found"
     )
+
+
+def committed_pack_errors(pack: Path) -> list[str]:
+    sizes, errors = packtrust.check_entries(pack)
+    if errors:
+        return errors
+    try:
+        files = {n: packtrust.read_nofollow(pack / n, s) for n, s in sizes.items()}
+    except (OSError, packtrust.TrustError) as e:
+        return [str(e)]
+    return packtrust.validate_files(files)
 
 
 def cmd_static(env_file: Path | None) -> int:
@@ -405,6 +602,16 @@ def cmd_static(env_file: Path | None) -> int:
             ("required secrets reach the services", audit.audit_secret_wiring(default_cfg, env)),
         ):
             rec.check(phase, label, not errs, "; ".join(errs))
+        local_path = Path(tmp) / "local.env"
+        local_path.write_text(audit.render_env({**env, "SANDBOX_LOCAL_IMAGES": "1"}))
+        local_cfg, err3 = render(local_path, "--profile", "*")
+        errs = audit.audit_local_images(local_cfg) if local_cfg else [err3]
+        rec.check(
+            phase,
+            "local-images overlay: every service pull_policy never, no build",
+            not errs,
+            "; ".join(errs[:3]),
+        )
         svc = default_cfg["services"]
         rec.check(
             phase,
@@ -445,6 +652,15 @@ def cmd_static(env_file: Path | None) -> int:
     rec.check(phase, "edge template directives", not errs, "; ".join(errs))
     errs = audit.scan_pack(here / "seed")
     rec.check(phase, "seed pack is synthetic and valid", not errs, "; ".join(errs))
+    packs = sorted(p for p in (here / "packs").glob("*") if p.is_dir())
+    pack_errs = [f"{p.name}: {e}" for p in packs for e in committed_pack_errors(p)]
+    rec.check(
+        phase,
+        f"{len(packs)} committed demo pack(s) pass the trust validators "
+        "(allowlist, caps, manifest, SQL)",
+        not pack_errs,
+        "; ".join(pack_errs[:3]),
+    )
     scripts = {
         "rehearse.sh": (here / "rehearse.sh").read_text(),
         "Makefile": (root / "Makefile").read_text(),
@@ -688,6 +904,9 @@ class LiveConfig:
         pw = self.pg_password if password is None else password
         return wire.psql_rows(pw, sql, host=PG_HOST)
 
+    def pg_json(self, sql: str) -> Any:
+        return wire.psql_json(self.pg_password, sql, host=PG_HOST)
+
     def pg_file(self, path: Path) -> None:
         proc = wire.psql_run(self.pg_password, file=str(path), host=PG_HOST)
         if proc.returncode != 0:
@@ -725,9 +944,28 @@ def latest_migration(migrations: Path) -> int:
     return max(int(p.name.split("_", 1)[0]) for p in migrations.glob("*.up.sql"))
 
 
+PARTIAL_EXIT = 6
+PARTIAL_MESSAGE = "partial restore: target spent; run cleanup and start a fresh run"
+
+
+def read_manifest(seed_dir: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((seed_dir / "manifest.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def cmd_seed(seed_dir: Path, migrations: Path) -> int:
     cfg = LiveConfig.from_env(os.environ)
     rec = Recorder(secrets=cfg.secrets)
+    if read_manifest(seed_dir).get("pack_format") == canonical.PACK_FORMAT:
+        digest = os.environ.get("SANDBOX_PACK_DIGEST", "")
+        return seed_pack(cfg, rec, seed_dir, migrations, digest)
+    return seed_smoke(cfg, rec, seed_dir, migrations)
+
+
+def seed_smoke(cfg: LiveConfig, rec: Recorder, seed_dir: Path, migrations: Path) -> int:
     phase = "seed"
     errs = audit.scan_pack(seed_dir)
     if not rec.check(phase, "seed pack is synthetic and valid", not errs, "; ".join(errs)):
@@ -755,6 +993,153 @@ def cmd_seed(seed_dir: Path, migrations: Path) -> int:
         cfg.ch(stmt, fmt=None)
     cfg.pg_file(seed_dir / "postgres.sql")
     rec.check(phase, "synthetic smoke seed applied", True)
+    return rec.finish("seed")
+
+
+class Store(Protocol):
+    """What the restore needs from the two datastores (LiveConfig, or a fake in tests)."""
+
+    def pg_rows(self, sql: str, password: str | None = None) -> list[list[str]]: ...
+
+    def pg_json(self, sql: str) -> Any: ...
+
+    def pg_file(self, path: Path) -> None: ...
+
+    def ch(
+        self, sql: str, *, user: str = ..., password: str | None = ..., fmt: str | None = ...
+    ) -> dict[str, Any]: ...
+
+
+def gate_facts(store: Store, want_version: int, latest: int) -> list[str]:
+    """Everything that must be true of a target before the one and only write."""
+    errors: list[str] = []
+    rows = store.pg_rows(
+        "SELECT version::text, CASE WHEN dirty THEN 't' ELSE 'f' END FROM schema_migrations"
+    )
+    errors += packverify.migration_problems(rows, want_version, latest)
+    tables = [
+        r[0]
+        for r in store.pg_rows(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' "
+            "AND table_type = 'BASE TABLE' AND table_name <> 'schema_migrations' ORDER BY 1"
+        )
+    ]
+    counts: dict[str, int] = {}
+    known = [t for t in tables if t in canonical.PG_APP_TABLES]
+    if known:
+        union = " UNION ALL ".join(f"SELECT '{t}', count(*)::text FROM {t}" for t in known)
+        counts = {name: int(n) for name, n in store.pg_rows(union)}
+    errors += packverify.pg_table_problems(tables, counts)
+    names = [
+        r["name"]
+        for r in store.ch("SELECT name FROM system.tables WHERE database = 'default'")["data"]
+    ]
+    errors += packverify.ch_table_problems(names)
+    return errors
+
+
+def ch_actual_schema(store: Store) -> dict[str, list[tuple[str, str]]]:
+    rows = store.ch(canonical.CH_SCHEMA_SQL)["data"]
+    return {str(r["table"]): [(str(n), str(t)) for n, t in r["cols"]] for r in rows}
+
+
+def seed_pack(
+    cfg: Store,
+    rec: Recorder,
+    seed_dir: Path,
+    migrations: Path,
+    digest: str,
+    *,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    wait: Callable[[Callable[[], Any]], Any] = lambda fn: retry(fn),
+    tmp_dir: Path | None = None,
+) -> int:
+    """Restore a reviewed pack exactly once into a target proven fresh.
+
+    1. the mount must equal the staged digest and pass the pack validators;
+    2. the target must be fresh: one clean schema_migrations row at the pack's version, the 12
+       application tables present and empty, no ClickHouse user table at all;
+    3. the ClickHouse schema is applied and must then equal the coded expectation;
+    4. one anchor is chosen; ClickHouse is written, then Postgres in a single transaction.
+    A failure after the first ClickHouse insert exits 6: the target is spent, never repaired.
+    """
+    phase = "seed"
+    files, errors = packtrust.verify_mount(seed_dir, digest)
+    if not rec.check(
+        phase,
+        "mounted pack is the staged, reviewed pack (digest, allowlist, content)",
+        not errors,
+        "; ".join(errors[:4]),
+    ):
+        return rec.finish("seed")
+    manifest = json.loads(files["manifest.json"])
+    want, latest = int(manifest["schema"]["pg_version"]), latest_migration(migrations)
+    wait(lambda: cfg.ch("SELECT 1"))
+
+    def migrated() -> None:
+        rows = cfg.pg_rows("SELECT version::text FROM schema_migrations")
+        if not rows or not rows[0][0].isdigit() or int(rows[0][0]) < want:
+            raise RuntimeError("postgres migrations not applied yet")
+
+    try:
+        wait(migrated)
+    except Exception:  # noqa: BLE001 - the strict gate below names exactly what is wrong
+        pass
+    gate = gate_facts(cfg, want, latest)
+    if not rec.check(
+        phase,
+        "target is provably fresh (migrations, empty tables, no clickhouse tables)",
+        not gate,
+        "; ".join(gate[:4]),
+    ):
+        return rec.finish("seed")
+
+    count = 0
+    for schema in sorted((migrations / "clickhouse").glob("*.sql")):
+        for stmt in wire.split_statements(schema.read_text()):
+            cfg.ch(stmt, fmt=None)
+            count += 1
+    problems = packverify.ch_schema_problems(ch_actual_schema(cfg))
+    if not rec.check(
+        phase,
+        "clickhouse schema applied and equal to the migration",
+        not problems,
+        "; ".join(problems[:3]),
+    ):
+        return rec.finish("seed")
+
+    anchor = packverify.anchor_text(now())
+    ch_sql = packverify.apply_anchor(files["clickhouse.sql"].decode(), anchor)
+    pg_sql = packverify.apply_anchor(files["postgres.sql"].decode(), anchor)
+    ch_stmts = packsql.split_statements(ch_sql, "ch")
+    pg_rows = sum(len(p.rows) for p in packsql.parse_inserts(files["postgres.sql"].decode(), "pg"))
+    ch_rows = sum(
+        len(p.rows) for p in packsql.parse_inserts(files["clickhouse.sql"].decode(), "ch")
+    )
+    try:
+        for stmt in ch_stmts:
+            cfg.ch(stmt, fmt=None)
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".sql", dir=tmp_dir, delete=False, encoding="ascii"
+        ) as fh:
+            fh.write(pg_sql)
+        try:
+            cfg.pg_file(Path(fh.name))
+        finally:
+            Path(fh.name).unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001 - whatever failed, the target is no longer fresh
+        rec.check(phase, PARTIAL_MESSAGE, False, f"{type(e).__name__}")
+        rec.finish("seed")
+        return PARTIAL_EXIT
+    expect_digest = hashlib.sha256(files["restore_expect.json"]).hexdigest()
+    rec.check(
+        phase,
+        "pack restored once (clickhouse, then postgres in one transaction)",
+        True,
+        f"{count} ddl statements",
+    )
+    rec.check(phase, "restore expectation pinned", True, f"restore_expect sha256={expect_digest}")
+    rec.out(f"RESTORE pg_rows={pg_rows} ch_rows={ch_rows} anchor_ok")
     return rec.finish("seed")
 
 
@@ -889,6 +1274,7 @@ class Ctx:
     page_links: dict[str, list[str]] = field(default_factory=dict)
     link_errors: list[str] = field(default_factory=list)
     assets: list[str] = field(default_factory=list)
+    restore: dict[str, Any] | None = None
 
     @property
     def expect(self) -> dict[str, Any]:
@@ -1190,7 +1576,13 @@ def phase_reads(ctx: Ctx) -> None:
         return r.json() if ok else None
 
     def matches(label: str, expected: Any, actual: Any) -> None:
-        mism = ["missing or empty"] if actual is None else audit.subset_mismatches(expected, actual)
+        mism = (
+            ["missing or empty"]
+            if actual is None
+            else audit.subset_mismatches(
+                packverify.sort_scorers(expected), packverify.sort_scorers(actual), tol=FLOAT_TOL
+            )
+        )
         rec.check(p, f"{label} exact fields", not mism, failed_detail(mism))
 
     runs = get("/api/runs")
@@ -1234,7 +1626,7 @@ def phase_clickhouse_typed(ctx: Ctx) -> None:
     cols = ", ".join(exp["clickhouse_llm_call_types"])
     res = cfg.ch(
         f"SELECT {cols}, dateDiff('second', start_time, now64(9, 'UTC')) AS age_seconds "
-        f"FROM llm_calls WHERE run_id = '{run}'"
+        f"FROM llm_calls WHERE run_id = '{run}' ORDER BY start_time DESC, span_id LIMIT 1"
     )
     types = {c["name"]: c["type"] for c in res["meta"]}
     wrong = {
@@ -1245,7 +1637,7 @@ def phase_clickhouse_typed(ctx: Ctx) -> None:
     for key, typ in types.items():
         if typ.startswith("Decimal") and key in row:
             row[key] = float(row[key])
-    mism = audit.subset_mismatches(exp["clickhouse_llm_call_row"], row)
+    mism = audit.subset_mismatches(exp["clickhouse_llm_call_row"], row, tol=FLOAT_TOL)
     rec.check(p, "clickhouse typed row exact fields", not mism, failed_detail(mism))
     age = int(row.get("age_seconds", -1))
     rec.check(p, "clickhouse row timestamp is fresh (< 15 min old)", 0 <= age < 900, f"age_s={age}")
@@ -1275,6 +1667,67 @@ def state_snapshot(cfg: LiveConfig) -> dict[str, Any]:
     with urllib.request.urlopen(f"{NATS_MON}/jsz", timeout=5) as resp:  # noqa: S310
         snap["nats.messages"] = json.loads(resp.read()).get("messages")
     return snap
+
+
+def phase_pack(ctx: Ctx) -> None:
+    """SBX-03: what was restored equals the reviewed pack, field by field, with zero spend."""
+    cfg, rec, p = ctx.cfg, ctx.rec, "pack"
+    if ctx.restore is None:
+        rec.check(p, "pack format 1: n/a (the smoke seed has no restore_expect)", True)
+        return
+    pg_rows = {t: cfg.pg_json(packverify.pg_select(t)) for t in canonical.PG_PACK_TABLES}
+    ch_rows = {t: cfg.ch(packverify.ch_select(t))["data"] for t in canonical.CH_PACK_TABLES}
+    errors, anchor = packverify.compare_restore(ctx.restore, pg_rows, ch_rows, datetime.now(UTC))
+    total = sum(len(v) for v in pg_rows.values()) + sum(len(v) for v in ch_rows.values())
+    rec.check(
+        p,
+        f"all {total} restored rows equal restore_expect (exact fields, floats within tolerance)",
+        not errors,
+        errors[:3],
+    )
+    rec.check(
+        p,
+        "every timestamp in both stores shares one anchor, set within the last 15 minutes",
+        anchor is not None and not any("anchor" in e for e in errors),
+        anchor.isoformat() if anchor else "",
+    )
+    calls = cfg.ch("SELECT trace_id, span_id, toString(cost_usd) AS cost_usd FROM llm_calls")[
+        "data"
+    ]
+    spans = cfg.ch(
+        "SELECT trace_id, span_id, attributes['cache_hit'] AS cache_hit, "
+        "attributes['cost_usd'] AS span_cost FROM spans WHERE kind = 'llm'"
+    )["data"]
+    problems = packverify.check_spend(
+        calls, spans, int(ctx.expect["clickhouse_counts"]["llm_calls"])
+    )
+    rec.check(
+        p,
+        f"uncached spend is exactly zero ({len(calls)} llm_calls joined one-to-one to llm spans)",
+        not problems,
+        problems[:3],
+    )
+    total_cost = cfg.ch("SELECT toString(sum(cost_usd)) AS total FROM llm_calls")["data"][0][
+        "total"
+    ]
+    rec.check(p, "sum(cost_usd) over all restored calls is 0", Decimal(total_cost) == 0, total_cost)
+    run = ctx.manifest["trace_run_id"]
+    r = ctx.edge("GET", f"/api/runs/{run}")
+    want = next(row["output"] for row in ctx.restore["pg"]["runs"] if row["id"] == run)
+    try:
+        decoded = json.loads(base64.b64decode(r.json().get("output", "")) or b"null")
+    except (ValueError, KeyError):
+        decoded = None
+    rec.check(
+        p,
+        "BFF run output decodes to the remote envelope {result: str(answer)} "
+        "(checked apart from the DB)",
+        r.status == 200
+        and decoded == want
+        and isinstance(decoded, dict)
+        and set(decoded) == {"result"},
+        f"status={r.status}",
+    )
 
 
 def phase_mutations(ctx: Ctx) -> None:
@@ -1455,6 +1908,7 @@ MAIN_PHASES: tuple[tuple[str, Callable[[Ctx], None]], ...] = (
     ("tls", phase_tls),
     ("host", phase_host),
     ("reads", phase_reads),
+    ("pack", phase_pack),
     ("mutations", phase_mutations),
     ("disclosure", phase_disclosure),
     ("ratelimit", phase_ratelimit),
@@ -1465,7 +1919,20 @@ def cmd_live(phases: str, manifest_path: Path) -> int:
     cfg = LiveConfig.from_env(os.environ)
     rec = Recorder(secrets=cfg.secrets)
     manifest = json.loads(manifest_path.read_text())
-    ctx = Ctx(cfg, rec, Client(cfg, CA_PATH), manifest)
+    restore: dict[str, Any] | None = None
+    if manifest.get("pack_format") == canonical.PACK_FORMAT:
+        files, errors = packtrust.verify_mount(
+            manifest_path.parent, os.environ.get("SANDBOX_PACK_DIGEST", "")
+        )
+        if not rec.check(
+            "pack", "mounted pack still equals the staged digest", not errors, "; ".join(errors[:3])
+        ):
+            return rec.finish("live main")
+        manifest, restore = (
+            json.loads(files["manifest.json"]),
+            json.loads(files["restore_expect.json"]),
+        )
+    ctx = Ctx(cfg, rec, Client(cfg, CA_PATH), manifest, restore=restore)
     selected = MAIN_PHASES if phases == "main" else (("error-path", phase_error_path),)
     for name, fn in selected:
         try:
@@ -1515,6 +1982,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("host-audit")
     s.add_argument("--env-file", required=True)
     s.add_argument("--baseline", required=True)
+    for name in ("fresh-target", "fresh-volumes", "image-check"):
+        s = sub.add_parser(name)
+        s.add_argument("--env-file", required=True)
     s = sub.add_parser("redact")
     s.add_argument("--env-file", default=None)
     s = sub.add_parser("seed")
@@ -1558,6 +2028,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_host_ports(env_path(), Path(ns.out))
         if ns.cmd == "host-audit":
             return cmd_host_audit(env_path(), Path(ns.baseline))
+        if ns.cmd == "fresh-target":
+            return cmd_fresh_target(env_path())
+        if ns.cmd == "fresh-volumes":
+            return cmd_fresh_volumes(env_path())
+        if ns.cmd == "image-check":
+            return cmd_image_check(env_path())
         if ns.cmd == "redact":
             return cmd_redact(env_path() if ns.env_file else None)
         if ns.cmd == "seed":

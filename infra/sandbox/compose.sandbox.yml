@@ -228,6 +228,7 @@ services:
       - ./infra/sandbox/canonical.py:/sandbox/canonical.py:ro
       - ./infra/sandbox/packsql.py:/sandbox/packsql.py:ro
       - ./infra/sandbox/packtrust.py:/sandbox/packtrust.py:ro
+      - ./infra/sandbox/packverify.py:/sandbox/packverify.py:ro
       # The seed pack: the smoke seed by default, or this run's own staged copy of a reviewed
       # demo pack. Never created by compose, always read-only, digest-checked by the verifier.
       - type: bind

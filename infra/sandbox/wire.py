@@ -55,6 +55,17 @@ def psql_run(
     return runner(cmd, capture_output=True, text=True, env=env, check=False, timeout=60)
 
 
+def psql_json(password: str, sql: str, **kw: Any) -> Any:
+    """Run one query that yields a single JSON document and parse all of stdout as JSON.
+
+    Nothing is split on `|` or newlines, so payloads containing either survive intact.
+    """
+    proc = psql_run(password, sql=sql, **kw)
+    if proc.returncode != 0:
+        raise PgError(proc.stderr.strip().splitlines()[0] if proc.stderr.strip() else "psql failed")
+    return json.loads(proc.stdout)
+
+
 def psql_rows(password: str, sql: str, **kw: Any) -> list[list[str]]:
     proc = psql_run(password, sql=sql, **kw)
     if proc.returncode != 0:
