@@ -5,6 +5,50 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: recheck of c110a8b, still local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+ce1c775 Retry lost-create discovery within the cleanup budget; check archive directories (S1.7 review)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** recheck findings on c110a8b: lost-create recovery suppressed listing failures and scanned once;
+archive directories were not validated although exact membership is claimed. Local only: not pushed; no Docker
+daemon, holdout access or checksum, publication, provisioning or paid usage.
+
+**What shipped:**
+- `scripts/image_smoke.sh` cleanup now runs up to 3 bounded rounds of: list by run label (a failed listing is
+  counted and retried, never hidden), adopt unknown IDs, then verify the label per ID and remove. After a `create`
+  that ended without a usable reply the rounds keep polling until a container appears (late visibility). A clean
+  run still needs a single listing. If listing never succeeds, or an ambiguous create is never found, it prints
+  `UNCONFIRMED: ... check: docker ps -a --filter label=io.helix.image-smoke=<id>` and exits non-zero (a refused
+  create with nothing to find is reported the same way; the command shows whether anything remains). Per-ID
+  ownership checks, retry-until-removed and `UNRECOVERED` reporting are unchanged.
+- `scripts/image_build.sh` also requires the extracted directories to be exactly the parents of the commit's files
+  (forged empty or extra directory members are refused) and refuses tab characters in tree paths.
+- Docs: README, CHANGELOG, `ISSUES.md` entries updated in place.
+
+**Evidence:** `python -m pytest infra/docker` 218 passed (~13.5 min; each smoke test spawns bash). New fake-docker
+tests: transient listing failure (2 listings, recovered), persistent failure (exactly 3 listings, UNCONFIRMED with
+the label command, nothing removed), failure after a clean run, delayed visibility (found on the 3rd listing, ID
+ownership check precedes removal), visibility beyond the budget (UNCONFIRMED, not assumed absent), refused create,
+failed per-ID check retried, clean run needs one listing; plus 3 forged-directory archive cases. Mutations that
+failed the intended test: removing the directory comparison, removing the ambiguous-create flag, suppressing listing
+failures. `ruff check` and `ruff format --check` (worker config), `bash -n` and `git diff --check` clean.
+
+**What's next (captain):** unchanged: commit, `make images`, `make image-smoke` from Git Bash. Worker image, Helm and
+CI wiring remain separate.
+
+**Open questions / gotchas:**
+- An ambiguous or refused create always costs up to 2 extra seconds of polling and ends with `UNCONFIRMED`; that is
+  deliberate (a lost reply cannot be told from a refusal without the listing).
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: second review round, still local only)
 
 **Timestamp:** 2026-12-20, local session (US Eastern); resumed after a quota interruption
