@@ -15,43 +15,154 @@ var embeddingJobStatuses = map[string]bool{
 	"no_failures": true, "no_triplets": true, "done": true,
 }
 
-func TestPlanFinalization_SucceededMapsOutcomesToEnumsAndKeepsTheFinetuneStatus(t *testing.T) {
+func str(s string) *string { return &s }
+
+func decode(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("metrics %q: %v", raw, err)
+	}
+	return m
+}
+
+func TestPlanFinalization_ValidOutcomesMapToPromotedOrArchivedAndKeepTheFinetuneStatus(t *testing.T) {
 	tests := []struct {
-		name         string
-		output       string
-		wantFJStatus string // finetune_jobs.status, unchanged by S1.5
-		wantOutcome  string // finetune_jobs.outcome, the worker's raw string
-		wantEJStatus string // embedding_jobs.status, always a valid enum value
+		outcome      string
+		wantFJStatus string // finetune_jobs.status and .outcome: the worker's outcome, unchanged
+		wantEJStatus string // embedding_jobs.status
 		wantPromoted bool
 	}{
-		{"promoted", `{"outcome":"promoted"}`, "promoted", "promoted", "promoted", true},
-		{"archived", `{"outcome":"archived"}`, "archived", "archived", "archived", false},
-		{"no failures", `{"outcome":"no_failures"}`, "no_failures", "no_failures", "no_failures", false},
-		{"no triplets", `{"outcome":"no_triplets"}`, "no_triplets", "no_triplets", "no_triplets", false},
-		{"empty outcome", `{"job_id":"x"}`, "done", "", "done", false},
-		{"unrecognised outcome is kept raw but never reaches the enum", `{"outcome":"mystery"}`, "mystery", "mystery", "done", false},
-		{"enum values that are not outcomes are not passed through", `{"outcome":"training"}`, "training", "training", "done", false},
-		{"case is not folded", `{"outcome":"Promoted"}`, "Promoted", "Promoted", "done", false},
+		{"promoted", "promoted", "promoted", true},
+		{"archived", "archived", "archived", false},
+		{"no_failures", "no_failures", "archived", false},
+		{"no_triplets", "no_triplets", "archived", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.outcome, func(t *testing.T) {
+			p, ok, err := planFinalization([]byte(`{"outcome":"`+tt.outcome+`","before_recall":0.25,"after_recall":0.5,"triplets":7}`), "succeeded")
+			if err != nil || !ok {
+				t.Fatalf("planFinalization = %v, ok=%v; want a plan", err, ok)
+			}
+			if p.taskFailed || p.incomplete != "" {
+				t.Fatalf("a valid outcome planned as failed: %+v", p)
+			}
+			if p.finetuneStatus != tt.wantFJStatus || p.rawOutcome == nil || *p.rawOutcome != tt.outcome ||
+				p.embeddingStatus != tt.wantEJStatus || p.promoted != tt.wantPromoted {
+				t.Errorf("finetune status %q raw outcome %v, embedding status %q promoted %v; want %q %q %q %v",
+					p.finetuneStatus, p.rawOutcome, p.embeddingStatus, p.promoted,
+					tt.wantFJStatus, tt.outcome, tt.wantEJStatus, tt.wantPromoted)
+			}
+			if !embeddingJobStatuses[p.embeddingStatus] {
+				t.Errorf("embedding status %q is not in the embedding_job_status enum", p.embeddingStatus)
+			}
+			m := decode(t, p.embeddingMetrics)
+			if m["outcome"] != tt.outcome {
+				t.Errorf("metrics.outcome = %v, want the raw %q (metrics %s)", m["outcome"], tt.outcome, p.embeddingMetrics)
+			}
+			if _, has := m["reason"]; has {
+				t.Errorf("a valid outcome carries a store reason: %s", p.embeddingMetrics)
+			}
+		})
+	}
+}
+
+func TestPlanFinalization_IncompleteResultsFailBothJobsWithAStoreOwnedReason(t *testing.T) {
+	tests := []struct {
+		name        string
+		output      string
+		wantReason  string
+		wantOutcome *string // finetune_jobs.outcome and metrics.outcome; nil when unavailable
+		wantTyped   bool    // worker numbers and metrics are usable
+	}{
+		{"empty output", ``, reasonMissingOutput, nil, false},
+		{"whitespace output", " \n", reasonMissingOutput, nil, false},
+		{"json null", `null`, reasonMissingOutput, nil, false},
+		{"invalid json", `{"outcome":`, reasonMalformedOutput, nil, false},
+		{"array", `[1,2]`, reasonMalformedOutput, nil, false},
+		{"string", `"promoted"`, reasonMalformedOutput, nil, false},
+		{"number", `7`, reasonMalformedOutput, nil, false},
+		{"field of the wrong type", `{"outcome":"promoted","triplets":"many"}`, reasonMalformedOutput, str("promoted"), false},
+		{"outcome of the wrong type", `{"outcome":5}`, reasonMalformedOutput, nil, false},
+		{"empty object", `{}`, reasonMissingOutcome, nil, true},
+		{"outcome null", `{"outcome":null,"triplets":2}`, reasonMissingOutcome, nil, true},
+		{"empty outcome", `{"outcome":"","triplets":2}`, reasonMissingOutcome, str(""), true},
+		{"outcome only a job_id", `{"job_id":"x"}`, reasonMissingOutcome, nil, true},
+		{"unrecognised outcome", `{"outcome":"mystery","triplets":2}`, reasonUnsupportedOutcome, str("mystery"), true},
+		{"enum value that is not an outcome", `{"outcome":"training"}`, reasonUnsupportedOutcome, str("training"), true},
+		{"the retired done", `{"outcome":"done"}`, reasonUnsupportedOutcome, str("done"), true},
+		{"a worker-reported failure", `{"outcome":"failed"}`, reasonUnsupportedOutcome, str("failed"), true},
+		{"case is not folded", `{"outcome":"Promoted"}`, reasonUnsupportedOutcome, str("Promoted"), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p, ok, err := planFinalization([]byte(tt.output), "succeeded")
 			if err != nil || !ok {
-				t.Fatalf("planFinalization = %v, ok=%v; want a plan", err, ok)
+				t.Fatalf("planFinalization = %v, ok=%v; want a plan, never a silent no-op", err, ok)
 			}
-			if p.taskFailed {
-				t.Fatal("a succeeded task planned as failed")
+			if p.taskFailed || p.incomplete != tt.wantReason {
+				t.Fatalf("incomplete = %q, want %q", p.incomplete, tt.wantReason)
 			}
-			if p.finetuneStatus != tt.wantFJStatus || p.out.Outcome != tt.wantOutcome ||
-				p.embeddingStatus != tt.wantEJStatus || p.promoted != tt.wantPromoted {
-				t.Errorf("finetune status %q outcome %q, embedding status %q promoted %v; want %q %q %q %v",
-					p.finetuneStatus, p.out.Outcome, p.embeddingStatus, p.promoted,
-					tt.wantFJStatus, tt.wantOutcome, tt.wantEJStatus, tt.wantPromoted)
+			if p.finetuneStatus != "failed" || p.embeddingStatus != "failed" || p.promoted {
+				t.Errorf("finetune %q embedding %q promoted %v; want failed, failed, false", p.finetuneStatus, p.embeddingStatus, p.promoted)
+			}
+			if p.finetuneError != "incomplete result: "+tt.wantReason {
+				t.Errorf("finetune error = %q", p.finetuneError)
+			}
+			if !reflect.DeepEqual(p.rawOutcome, tt.wantOutcome) {
+				t.Errorf("raw outcome = %v, want %v", deref(p.rawOutcome), deref(tt.wantOutcome))
+			}
+			if p.typed != tt.wantTyped {
+				t.Errorf("typed = %v, want %v", p.typed, tt.wantTyped)
+			}
+			m := decode(t, p.embeddingMetrics)
+			if m["reason"] != tt.wantReason {
+				t.Errorf("metrics.reason = %v, want %q (metrics %s)", m["reason"], tt.wantReason, p.embeddingMetrics)
+			}
+			if tt.wantOutcome == nil {
+				if _, has := m["outcome"]; has {
+					t.Errorf("metrics.outcome present for an unavailable outcome: %s", p.embeddingMetrics)
+				}
+			} else if m["outcome"] != *tt.wantOutcome {
+				t.Errorf("metrics.outcome = %v, want %q", m["outcome"], *tt.wantOutcome)
+			}
+			if string(p.embeddingConfig) != `{}` {
+				t.Errorf("embeddingConfig = %q, want {}", p.embeddingConfig)
 			}
 			if !embeddingJobStatuses[p.embeddingStatus] {
-				t.Errorf("embedding status %q is not in the embedding_job_status enum", p.embeddingStatus)
+				t.Errorf("embedding status %q is not in the enum", p.embeddingStatus)
 			}
 		})
+	}
+}
+
+func deref(s *string) any {
+	if s == nil {
+		return nil
+	}
+	return *s
+}
+
+func TestPlanFinalization_UnsupportedOutcomeKeepsTheWorkersMetricsAndItsOwnReason(t *testing.T) {
+	out := `{"outcome":"mystery","before_recall":0.25,"after_recall":0.5,"failures":9,"triplets":7,"reason":"regression_budget",` +
+		`"gate":{"passed":false},"paired":{"p":0.01},"deltas":[0.2],"config":{"lr":0.001},"artifact_uri":"s3://b/artifacts/x"}`
+	p, _, err := planFinalization([]byte(out), "succeeded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"before": map[string]any{"mean": 0.25}, "after": map[string]any{"mean": 0.5},
+		"outcome": "mystery", "reason": reasonUnsupportedOutcome, "worker_reason": "regression_budget",
+		"gate": map[string]any{"passed": false}, "paired": map[string]any{"p": 0.01}, "deltas": []any{0.2},
+	}
+	if got := decode(t, p.embeddingMetrics); !reflect.DeepEqual(got, want) {
+		t.Errorf("metrics\n got %s\nwant %v", p.embeddingMetrics, want)
+	}
+	if p.out.Failures != 9 || p.out.Triplets != 7 || p.out.ArtifactURI != "s3://b/artifacts/x" || string(p.embeddingConfig) != `{"lr":0.001}` {
+		t.Errorf("typed fields were not kept: %+v config %s", p.out, p.embeddingConfig)
+	}
+	if _, has := decode(t, p.embeddingMetrics)["reached_evaluating"]; has {
+		t.Error("the plan sets reached_evaluating; it must come from the stored phase in SQL")
 	}
 }
 
@@ -77,10 +188,10 @@ func TestPlanFinalization_CarriesTheFinetuneFields(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("planFinalization = %v, ok=%v", err, ok)
 	}
-	if p.out.Failures != 9 || p.out.Triplets != 7 || p.out.BeforeRecall != 0.25 || p.out.AfterRecall != 0.5 || p.out.Error != "warn" {
-		t.Errorf("finetune fields = %+v", p.out)
+	if p.out.Failures != 9 || p.out.Triplets != 7 || p.out.BeforeRecall != 0.25 || p.out.AfterRecall != 0.5 || p.finetuneError != "warn" {
+		t.Errorf("finetune fields = %+v error %q", p.out, p.finetuneError)
 	}
-	if string(p.out.Config) != `{"lr":0.001}` || p.out.ArtifactURI != "s3://b/artifacts/x" {
+	if string(p.out.Config) != `{"lr":0.001}` || p.out.ArtifactURI != "s3://b/artifacts/x" || string(p.embeddingConfig) != `{"lr":0.001}` {
 		t.Errorf("config %s artifact %q", p.out.Config, p.out.ArtifactURI)
 	}
 }
@@ -94,46 +205,31 @@ func TestPlanFinalization_FailedTaskIgnoresTheOutput(t *testing.T) {
 	}
 }
 
-func TestPlanFinalization_NothingToWrite(t *testing.T) {
-	tests := []struct{ name, output, status string }{
-		{"succeeded without output", "", "succeeded"},
-		{"succeeded with a JSON null", "null", "succeeded"},
-		{"succeeded with only whitespace", " \n", "succeeded"},
-		{"a status that is not a completion", `{"outcome":"promoted"}`, "running"},
-		{"an empty status", `{"outcome":"promoted"}`, ""},
-		{"a cancelled status", `{"outcome":"promoted"}`, "cancelled"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if p, ok, err := planFinalization([]byte(tt.output), tt.status); err != nil || ok {
-				t.Errorf("planFinalization = %+v, ok=%v, err=%v; want no plan", p, ok, err)
-			}
-		})
-	}
-}
-
-func TestPlanFinalization_MalformedOutputIsAnError(t *testing.T) {
-	for _, output := range []string{`not json`, `[1,2]`, `"text"`, `{"outcome":`, `{"triplets":"many"}`} {
-		if p, ok, err := planFinalization([]byte(output), "succeeded"); err == nil || ok {
-			t.Errorf("planFinalization(%q) = %+v, ok=%v, err=%v; want an error and no plan", output, p, ok, err)
+// Only a status that is not a completion is left alone: the run is still going, so the jobs are
+// legitimately in flight. Everything else, accepted, finalizes the linked jobs.
+func TestPlanFinalization_NonCompletionStatusesWriteNothing(t *testing.T) {
+	for _, status := range []string{"running", "", "cancelled", "pending", "ready", "dead"} {
+		if p, ok, err := planFinalization([]byte(`{"outcome":"promoted"}`), status); err != nil || ok {
+			t.Errorf("planFinalization(status %q) = %+v, ok=%v, err=%v; want no plan", status, p, ok, err)
 		}
 	}
 }
 
-func TestEmbeddingOutcomeStatus_NeverLeavesTheEnum(t *testing.T) {
-	for _, outcome := range []string{"promoted", "archived", "no_failures", "no_triplets", "", "failed", "cancelled", "queued", "x'; DROP TABLE embedding_jobs; --", "PROMOTED"} {
-		if got := embeddingOutcomeStatus(outcome); !embeddingJobStatuses[got] {
-			t.Errorf("embeddingOutcomeStatus(%q) = %q, not an embedding_job_status value", outcome, got)
+func TestEmbeddingOutcomeStatus_MapsToThePromotionDecision(t *testing.T) {
+	valid := map[string]string{"promoted": "promoted", "archived": "archived", "no_failures": "archived", "no_triplets": "archived"}
+	for outcome, want := range valid {
+		if got, ok := embeddingOutcomeStatus(outcome); !ok || got != want {
+			t.Errorf("embeddingOutcomeStatus(%q) = %q, %v; want %q, true", outcome, got, ok, want)
 		}
 	}
-	// A worker-reported "failed" outcome must not make the embedding job look like a failed task:
-	// only a failed task does that, and it carries the reached_evaluating marker.
-	if got := embeddingOutcomeStatus("failed"); got != "done" {
-		t.Errorf(`embeddingOutcomeStatus("failed") = %q, want done`, got)
+	for _, outcome := range []string{"", "done", "failed", "cancelled", "queued", "training", "PROMOTED", "x'; DROP TABLE embedding_jobs; --"} {
+		if got, ok := embeddingOutcomeStatus(outcome); ok || got != "" {
+			t.Errorf("embeddingOutcomeStatus(%q) = %q, %v; want no mapping", outcome, got, ok)
+		}
 	}
 }
 
-func TestEmbeddingOutcomeMetrics_KeepsTheGateDecision(t *testing.T) {
+func TestEmbeddingOutcomeMetrics_KeepsTheGateDecisionAndTheRawOutcome(t *testing.T) {
 	gate := `"gate":{"passed":false,"checks":{"regression_budget":false},"hit_to_miss":[{"question_id":"q7","signature":"lexical_only"}],` +
 		`"canary_uses":6,"max_canary_uses":5,"canary_reuse_exceeded":true,"canary_sha256":"ab12"},"paired":{"sign_test_p":0.01},"deltas":[0.2,-0.1]`
 	tests := []struct {
@@ -144,12 +240,12 @@ func TestEmbeddingOutcomeMetrics_KeepsTheGateDecision(t *testing.T) {
 		{
 			name:   "archived by the gate",
 			output: `{"outcome":"archived","before_recall":0.25,"after_recall":0.3,"reason":"regression_budget",` + gate + `}`,
-			want:   `{"after":{"mean":0.3},"before":{"mean":0.25},"reason":"regression_budget",` + gate + `}`,
+			want:   `{"after":{"mean":0.3},"before":{"mean":0.25},"outcome":"archived","reason":"regression_budget",` + gate + `}`,
 		},
 		{
-			name:   "no gate ran (no failures mined)",
+			name:   "no gate ran (no failures mined): archived for the embedding job, raw outcome kept",
 			output: `{"outcome":"no_failures","before_recall":0,"after_recall":0}`,
-			want:   `{"after":{"mean":0},"before":{"mean":0}}`,
+			want:   `{"after":{"mean":0},"before":{"mean":0},"outcome":"no_failures"}`,
 		},
 	}
 	for _, tt := range tests {
@@ -158,14 +254,11 @@ func TestEmbeddingOutcomeMetrics_KeepsTheGateDecision(t *testing.T) {
 			if err != nil || !ok {
 				t.Fatalf("planFinalization = %v, ok=%v", err, ok)
 			}
-			var got, want map[string]any
-			if err := json.Unmarshal(p.embeddingMetrics, &got); err != nil {
-				t.Fatalf("metrics %q: %v", p.embeddingMetrics, err)
-			}
+			var want map[string]any
 			if err := json.Unmarshal([]byte(tt.want), &want); err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(got, want) {
+			if got := decode(t, p.embeddingMetrics); !reflect.DeepEqual(got, want) {
 				t.Errorf("metrics\n got %s\nwant %s", p.embeddingMetrics, tt.want)
 			}
 		})

@@ -66,16 +66,18 @@ func finetuneOutput(jobID, outcome string) string {
 func TestFinalize_AcceptedCompletionWritesBothLinkedJobsFromTheRun(t *testing.T) {
 	tests := []struct {
 		outcome      string
-		wantFJ       string // finetune_jobs.status: the raw outcome, "done" when empty
-		wantEJ       string // embedding_jobs.status: an enum value
+		wantFJ       string // finetune_jobs.status: the valid outcome, else failed
+		wantEJ       string // embedding_jobs.status: promoted, archived or failed
+		wantReason   string // embedding_jobs.metrics.reason
+		wantFJError  string
 		wantPromoted bool
 	}{
-		{"promoted", "promoted", "promoted", true},
-		{"archived", "archived", "archived", false},
-		{"no_failures", "no_failures", "no_failures", false},
-		{"no_triplets", "no_triplets", "no_triplets", false},
-		{"", "done", "done", false},
-		{"mystery", "mystery", "done", false},
+		{"promoted", "promoted", "promoted", "why", "note", true},
+		{"archived", "archived", "archived", "why", "note", false},
+		{"no_failures", "no_failures", "archived", "why", "note", false},
+		{"no_triplets", "no_triplets", "archived", "why", "note", false},
+		{"", "failed", "failed", "missing_outcome", "incomplete result: missing_outcome", false},
+		{"mystery", "failed", "failed", "unsupported_outcome", "incomplete result: unsupported_outcome", false},
 	}
 	for _, tc := range tests {
 		t.Run("outcome="+tc.outcome, func(t *testing.T) {
@@ -93,11 +95,10 @@ func TestFinalize_AcceptedCompletionWritesBothLinkedJobsFromTheRun(t *testing.T)
 			if got := e.fjStatus(sub.Job.ID); got != tc.wantFJ {
 				t.Errorf("finetune status = %q, want %q", got, tc.wantFJ)
 			}
-			wantOutcome := tc.outcome
-			if got := e.fjField(sub.Job.ID, "outcome"); got != wantOutcome {
-				t.Errorf("finetune outcome = %q, want the raw %q", got, wantOutcome)
+			if got := e.fjField(sub.Job.ID, "outcome"); got != tc.outcome {
+				t.Errorf("finetune outcome = %q, want the raw %q", got, tc.outcome)
 			}
-			for col, want := range map[string]string{"failures": "9", "triplets": "7", "before_recall": "0.25", "after_recall": "0.5", "error": "note"} {
+			for col, want := range map[string]string{"failures": "9", "triplets": "7", "before_recall": "0.25", "after_recall": "0.5", "error": tc.wantFJError} {
 				if got := e.fjField(sub.Job.ID, col); got != want {
 					t.Errorf("finetune %s = %q, want %q", col, got, want)
 				}
@@ -117,17 +118,130 @@ func TestFinalize_AcceptedCompletionWritesBothLinkedJobsFromTheRun(t *testing.T)
 			if got := e.ejField(sub.Job.ID, `metrics->'after'->>'mean'`); got != "0.5" {
 				t.Errorf("embedding metrics = %s", e.ejMetrics(sub.Job.ID))
 			}
-			if got := e.ejField(sub.Job.ID, `metrics->>'reason'`); got != "why" {
-				t.Errorf("embedding metrics.reason = %q (metrics %s)", got, e.ejMetrics(sub.Job.ID))
+			if got := e.ejField(sub.Job.ID, `metrics->>'outcome'`); got != tc.outcome {
+				t.Errorf("embedding metrics.outcome = %q, want the raw %q (metrics %s)", got, tc.outcome, e.ejMetrics(sub.Job.ID))
+			}
+			if got := e.ejField(sub.Job.ID, `metrics->>'reason'`); got != tc.wantReason {
+				t.Errorf("embedding metrics.reason = %q, want %q (metrics %s)", got, tc.wantReason, e.ejMetrics(sub.Job.ID))
 			}
 			if got := e.ejField(sub.Job.ID, `metrics->'gate'->>'passed'`); got != "true" {
 				t.Errorf("embedding metrics.gate lost (metrics %s)", e.ejMetrics(sub.Job.ID))
+			}
+			wantReached := "<null>" // only a failed embedding job carries the marker
+			if tc.wantEJ == "failed" {
+				wantReached = "true" // the stored prior phase was evaluating
+			}
+			if got := e.ejField(sub.Job.ID, `metrics->>'reached_evaluating'`); got != wantReached {
+				t.Errorf("embedding metrics.reached_evaluating = %q, want %q (metrics %s)", got, wantReached, e.ejMetrics(sub.Job.ID))
 			}
 			if got := e.count(`SELECT count(*) FROM embedding_jobs WHERE finetune_job_id = $1 AND (promoted_at IS NOT NULL) = $2`, sub.Job.ID, tc.wantPromoted); got != 1 {
 				t.Errorf("promoted_at set = %v expected", tc.wantPromoted)
 			}
 			if after := e.snapshot(other.Run.ID); after != otherBefore {
 				t.Errorf("the job named in the output changed\nbefore: %s\nafter:  %s", otherBefore, after)
+			}
+		})
+	}
+}
+
+// An accepted succeeded completion never leaves a linked job in flight, whatever the output is.
+// Invalid JSON cannot be stored in tasks.output, so every case commits the completion with no
+// output and then finalizes with the raw bytes (the server passes the worker's bytes unchanged).
+func TestFinalize_UnusableResultsFailBothJobsAndKeepWhatCanBeRead(t *testing.T) {
+	tests := []struct {
+		name         string
+		output       string
+		wantReason   string
+		wantOutcome  string // finetune_jobs.outcome and metrics.outcome, "<null>" when unavailable
+		wantTriplets string // finetune_jobs.triplets, "<null>" when the output was not usable as a whole
+	}{
+		{"empty output", ``, "missing_output", "<null>", "<null>"},
+		{"json null", `null`, "missing_output", "<null>", "<null>"},
+		{"invalid json", `{"outcome":`, "malformed_output", "<null>", "<null>"},
+		{"array", `[1,2]`, "malformed_output", "<null>", "<null>"},
+		{"string", `"promoted"`, "malformed_output", "<null>", "<null>"},
+		{"field of the wrong type", `{"outcome":"promoted","triplets":"many"}`, "malformed_output", "promoted", "<null>"},
+		{"empty object", `{}`, "missing_outcome", "<null>", "0"},
+		{"null outcome", `{"outcome":null,"triplets":4}`, "missing_outcome", "<null>", "4"},
+		{"empty outcome", `{"outcome":"","triplets":4}`, "missing_outcome", "", "4"},
+		{"unsupported outcome", `{"outcome":"mystery","triplets":4,"reason":"theirs"}`, "unsupported_outcome", "mystery", "4"},
+		{"worker-reported done", `{"outcome":"done","triplets":4}`, "unsupported_outcome", "done", "4"},
+	}
+	for _, tc := range tests {
+		for _, prior := range []struct{ phase, wantReached string }{{"evaluating", "true"}, {"training", "false"}} {
+			t.Run(tc.name+"/"+prior.phase, func(t *testing.T) {
+				e := newEnv(t)
+				sub := e.submit(true)
+				e.setEmbedding(sub.Job.ID, prior.phase, `{"seen":1}`)
+				if d, err := e.s.CompleteTask(e.ctx, store.TaskResult{
+					TaskID: sub.Task.ID, AttemptNumber: 1, WorkerID: e.worker(), Status: "succeeded",
+				}); err != nil || d != "accepted" {
+					t.Fatalf("CompleteTask = %q, %v", d, err)
+				}
+
+				if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(tc.output), "succeeded"); err != nil {
+					t.Fatalf("FinalizeFinetuneJob: %v", err)
+				}
+				if got := e.fjStatus(sub.Job.ID); got != "failed" {
+					t.Errorf("finetune status = %q, want failed", got)
+				}
+				if got := e.fjField(sub.Job.ID, "error"); got != "incomplete result: "+tc.wantReason {
+					t.Errorf("finetune error = %q", got)
+				}
+				if got := e.fjField(sub.Job.ID, "outcome"); got != tc.wantOutcome {
+					t.Errorf("finetune outcome = %q, want %q", got, tc.wantOutcome)
+				}
+				if got := e.fjField(sub.Job.ID, "triplets"); got != tc.wantTriplets {
+					t.Errorf("finetune triplets = %q, want %q", got, tc.wantTriplets)
+				}
+				if got := e.ejStatus(sub.Job.ID); got != "failed" {
+					t.Errorf("embedding status = %q, want failed (never left in flight)", got)
+				}
+				if got := e.ejField(sub.Job.ID, `metrics->>'reason'`); got != tc.wantReason {
+					t.Errorf("metrics.reason = %q, want %q (metrics %s)", got, tc.wantReason, e.ejMetrics(sub.Job.ID))
+				}
+				if got := e.ejField(sub.Job.ID, `metrics->>'reached_evaluating'`); got != prior.wantReached {
+					t.Errorf("metrics.reached_evaluating = %q, want %q from the stored phase %s", got, prior.wantReached, prior.phase)
+				}
+				if got := e.ejField(sub.Job.ID, `metrics->>'outcome'`); got != tc.wantOutcome {
+					t.Errorf("metrics.outcome = %q, want %q", got, tc.wantOutcome)
+				}
+				if tc.name == "unsupported outcome" {
+					if got := e.ejField(sub.Job.ID, `metrics->>'worker_reason'`); got != "theirs" {
+						t.Errorf("worker_reason = %q, want theirs (metrics %s)", got, e.ejMetrics(sub.Job.ID))
+					}
+				}
+				if e.ejField(sub.Job.ID, `promoted_at`) != "<null>" {
+					t.Error("an incomplete result set promoted_at")
+				}
+			})
+		}
+	}
+}
+
+// The same guarantee through the gRPC server: an accepted result the server cannot use still
+// finishes both jobs.
+func TestFinalize_ServerPathFailsJobsForEmptyAndWrongShapedOutput(t *testing.T) {
+	for _, tc := range []struct{ name, output, reason string }{
+		{"no output", ``, "missing_output"},
+		{"valid JSON that is not an output object", `[1,2]`, "malformed_output"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			srv, w := e.server(), e.worker()
+			sub := e.submit(true)
+			e.setEmbedding(sub.Job.ID, "mining", "")
+			if d := e.complete(srv, sub.Task.ID, w, "succeeded", tc.output); d != "accepted" {
+				t.Fatalf("disposition = %q, want accepted", d)
+			}
+			if e.runStatus(sub.Run.ID) != "succeeded" || e.fjStatus(sub.Job.ID) != "failed" || e.ejStatus(sub.Job.ID) != "failed" {
+				t.Errorf("run=%s finetune=%s embedding=%s, want succeeded/failed/failed", e.runStatus(sub.Run.ID), e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID))
+			}
+			if got := e.ejField(sub.Job.ID, `metrics->>'reason'`); got != tc.reason {
+				t.Errorf("metrics.reason = %q, want %q", got, tc.reason)
+			}
+			if got := e.ejField(sub.Job.ID, `metrics->>'reached_evaluating'`); got != "false" {
+				t.Errorf("metrics.reached_evaluating = %q, want false (prior phase mining)", got)
 			}
 		})
 	}
@@ -228,12 +342,23 @@ func TestFinalize_CanaryCountsKeepPriorSemanticsAndCountTheMarker(t *testing.T) 
 
 	e.complete(srv, f.Task.ID, w, "succeeded", `{"outcome":"no_triplets"}`)
 	e.complete(srv, g.Task.ID, w, "succeeded", `{"outcome":"promoted"}`)
-	next(4, "no_triplets stops counting; promoted counts (b, d, g, plus this one)")
+	z := next(4, "no_triplets stops counting; promoted counts (b, d, g, plus this one)")
+
+	// An accepted result with no usable outcome fails both jobs; it counts only through the
+	// marker, which comes from the phase the embedding job was in.
+	e.setEmbedding(z.Job.ID, "evaluating", "")
+	e.complete(srv, z.Task.ID, w, "succeeded", `{}`)
+	y := next(5, "an incomplete result after the evaluating phase counts")
+
+	e.setEmbedding(y.Job.ID, "training", "")
+	e.complete(srv, y.Task.ID, w, "succeeded", `{"outcome":"mystery"}`)
+	next(5, "an incomplete result before the evaluating phase does not count")
 }
 
 func TestFinalize_RollsBackBothJobsWhenTheEmbeddingWriteFails(t *testing.T) {
 	for _, tc := range []struct{ name, status, output string }{
 		{"succeeded", "succeeded", `{"outcome":"promoted","triplets":7}`},
+		{"incomplete", "succeeded", `{"outcome":"mystery"}`},
 		{"failed", "failed", ``},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -444,34 +569,19 @@ func TestFinalize_WithoutAnEmbeddingJobFinalizesTheFinetuneJobOnly(t *testing.T)
 	}
 }
 
-func TestFinalize_NothingToWriteLeavesTheJobsInFlight(t *testing.T) {
-	for _, tc := range []struct{ name, status, output string }{
-		{"succeeded without output", "succeeded", ""},
-		{"a status that is not a completion", "running", `{"outcome":"promoted"}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t)
-			sub := e.submit(true)
-			before := e.snapshot(sub.Run.ID)
-			if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(tc.output), tc.status); err != nil {
-				t.Fatalf("FinalizeFinetuneJob: %v", err)
-			}
-			if after := e.snapshot(sub.Run.ID); after != before {
-				t.Fatalf("state changed\nbefore: %s\nafter:  %s", before, after)
-			}
-		})
+// Only a status that is not a completion leaves the jobs alone: the run is still going.
+func TestFinalize_ANonCompletionStatusLeavesTheJobsInFlight(t *testing.T) {
+	e := newEnv(t)
+	sub := e.submit(true)
+	before := e.snapshot(sub.Run.ID)
+	for _, status := range []string{"running", "cancelled", ""} {
+		if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(`{"outcome":"promoted"}`), status); err != nil {
+			t.Fatalf("FinalizeFinetuneJob(%q): %v", status, err)
+		}
 	}
-	t.Run("malformed output is an error and writes nothing", func(t *testing.T) {
-		e := newEnv(t)
-		sub := e.submit(true)
-		before := e.snapshot(sub.Run.ID)
-		if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(`{"outcome":`), "succeeded"); err == nil {
-			t.Fatal("FinalizeFinetuneJob err = nil, want an unmarshal error")
-		}
-		if after := e.snapshot(sub.Run.ID); after != before {
-			t.Fatalf("state changed\nbefore: %s\nafter:  %s", before, after)
-		}
-	})
+	if after := e.snapshot(sub.Run.ID); after != before {
+		t.Fatalf("state changed\nbefore: %s\nafter:  %s", before, after)
+	}
 }
 
 // Finalization takes the run lock first, like cancel, completion and phase updates, so a held run

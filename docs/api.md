@@ -125,13 +125,36 @@ nor the embedding job phase changes. Neither can change any of the state above.
 When a worker reports a finetune task result and `CompleteTask` accepts it, the orchestrator then
 writes the finetune job and its embedding job in one short transaction. Both are found through the
 stored linkage (the task's run, `finetune_jobs.run_id`, `embedding_jobs.finetune_job_id`), never
-through `job_id` in the output. `finetune_jobs.status` is the raw outcome (`done` when empty) and
-`outcome` keeps it; `embedding_jobs.status` is the outcome when it is `promoted`, `archived`,
-`no_failures` or `no_triplets` and `done` otherwise. A failed task fails both jobs, and the
-embedding job's `metrics.reached_evaluating` says whether it had reached `evaluating`. A
-superseded completion, a cancelled job and a job already finalized are left unchanged. That write
-follows the completion's commit, so if it fails the task is complete and the jobs stay in flight
-(logged); recovery is S5.2.
+through `job_id` in the output.
+
+| Worker result (task `succeeded`) | `finetune_jobs.status` / `outcome` | `embedding_jobs.status` |
+|---|---|---|
+| `outcome: "promoted"` | `promoted` / `promoted` | `promoted` (`promoted_at` set) |
+| `outcome: "archived"` | `archived` / `archived` | `archived` |
+| `outcome: "no_failures"` | `no_failures` / `no_failures` | `archived` |
+| `outcome: "no_triplets"` | `no_triplets` / `no_triplets` | `archived` |
+| any other result (below) | `failed` / the raw outcome if it could be read, else null | `failed` |
+
+For a valid outcome, `embedding_jobs.metrics` holds the worker's metrics (arm means, gate, paired,
+deltas, the worker's own `reason`) plus `outcome`, the raw outcome. An accepted `succeeded` result
+that is not a usable outcome is never left pending: both jobs become `failed`, no new status is
+used, and `embedding_jobs.metrics.reason` carries a store-owned code (the finetune job's `error`
+is `incomplete result: <code>`):
+
+- `missing_output`: no output (empty, whitespace or JSON `null`).
+- `malformed_output`: not valid JSON, valid JSON that is not an object, or a field of the wrong
+  type. Worker numbers are not trusted and are left null; a readable `outcome` is still kept.
+- `missing_outcome`: an object whose `outcome` is absent, null or empty.
+- `unsupported_outcome`: any outcome other than the four above, including `done` and `failed`.
+
+When the object is well-typed, its metrics, counts, config and artifact are still recorded, and a
+`reason` the worker sent moves to `metrics.worker_reason`. A task reported `failed` fails both jobs
+without reading the output. Every `failed` embedding job from these paths records
+`metrics.reached_evaluating`, true when its stored status before the write was `evaluating`. A
+status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
+completion, a cancelled job and a job already finalized are left unchanged. That write follows the
+completion's commit, so if it fails the task is complete and the jobs stay in flight (logged);
+recovery is S5.2.
 
 Failure and rollout notes:
 

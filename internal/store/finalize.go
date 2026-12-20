@@ -12,8 +12,18 @@ import (
 
 // finetuneJobInFlight lists the finetune_jobs.status values (migration 202606160001) of a job
 // that has not been finalized or cancelled. FinalizeFinetuneJob writes only to such a job, so any
-// other status, including one stored from an unrecognised worker outcome, is final.
+// other status is final.
 const finetuneJobInFlight = `('pending','mining','training','promoting')`
+
+// Store-owned reasons (embedding_jobs.metrics.reason) for an accepted, succeeded completion whose
+// result cannot be finalized as a promotion decision. Each fails the finetune and the embedding
+// job: no accepted completion leaves a linked job in flight.
+const (
+	reasonMissingOutput      = "missing_output"      // no output: empty, whitespace or JSON null
+	reasonMalformedOutput    = "malformed_output"    // not JSON, not an object, or a field of the wrong type
+	reasonMissingOutcome     = "missing_outcome"     // an object whose outcome is absent, null or empty
+	reasonUnsupportedOutcome = "unsupported_outcome" // an outcome other than the four the worker reports
+)
 
 // finalization is what a completed finetune task writes to its linked finetune and embedding jobs.
 // It is built from the worker's raw result alone; which jobs it applies to is decided by the
@@ -24,18 +34,30 @@ type finalization struct {
 	// with a reached_evaluating marker. The output is not read.
 	taskFailed bool
 
-	out FinetuneTaskOutput // the worker's output; out.Outcome stays raw (finetune_jobs.outcome)
+	// incomplete is the store-owned reason code when a succeeded task returned something that is
+	// not a usable outcome; "" for a complete result. Both jobs then fail.
+	incomplete string
 
-	finetuneStatus   string // finetune_jobs.status: the raw outcome, or "done" when empty
-	embeddingStatus  string // embedding_jobs.status, always an embedding_job_status value
-	embeddingMetrics []byte // embedding_jobs.metrics document
-	embeddingConfig  []byte // embedding_jobs.config, "{}" when no training ran
+	// out is the worker's typed output; it is usable only when typed is true.
+	out   FinetuneTaskOutput
+	typed bool
+
+	rawOutcome *string // finetune_jobs.outcome: the worker's outcome as sent; nil when unavailable
+
+	finetuneStatus string // finetune_jobs.status
+	finetuneError  string // finetune_jobs.error
+
+	embeddingStatus  string // embedding_jobs.status: promoted, archived or failed
+	embeddingMetrics []byte // embedding_jobs.metrics, without the reached_evaluating marker
+	embeddingConfig  []byte // embedding_jobs.config, "{}" when there is none
 	promoted         bool   // sets embedding_jobs.promoted_at
 }
 
 // planFinalization turns a completion's status and raw output into a finalization. It reports
-// ok=false when there is nothing to write: a status that is neither succeeded nor failed, or a
-// succeeded task with no output. A succeeded task whose output is not a JSON object is an error.
+// ok=false only for a status that is neither succeeded nor failed (the run is still going, so the
+// jobs stay in flight). Every succeeded result yields a plan: a valid outcome is finalized, and
+// anything else (no output, malformed output, a missing or unsupported outcome) is a failed plan
+// carrying a store-owned reason, never an error and never a silent no-op.
 func planFinalization(outputJSON []byte, taskStatus string) (p finalization, ok bool, err error) {
 	switch taskStatus {
 	case "failed":
@@ -46,38 +68,94 @@ func planFinalization(outputJSON []byte, taskStatus string) (p finalization, ok 
 	}
 
 	if trimmed := bytes.TrimSpace(outputJSON); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return finalization{}, false, nil
-	}
-	if err = json.Unmarshal(outputJSON, &p.out); err != nil {
-		return finalization{}, false, fmt.Errorf("finetune store: unmarshal task output: %w", err)
+		p.incomplete = reasonMissingOutput
+	} else {
+		p.incomplete = p.parseOutput(outputJSON)
 	}
 
-	p.finetuneStatus = p.out.Outcome
-	if p.finetuneStatus == "" {
-		p.finetuneStatus = "done"
+	switch p.incomplete {
+	case "":
+		p.finetuneStatus = p.out.Outcome
+		p.finetuneError = p.out.Error
+		p.embeddingStatus = embeddingStatusForOutcome(p.out.Outcome)
+		p.promoted = p.out.Outcome == "promoted"
+	default:
+		p.finetuneStatus = "failed"
+		p.finetuneError = "incomplete result: " + p.incomplete
+		p.embeddingStatus = "failed"
 	}
-	p.embeddingStatus = embeddingOutcomeStatus(p.out.Outcome)
-	p.promoted = p.out.Outcome == "promoted"
-	if p.embeddingMetrics, err = json.Marshal(embeddingOutcomeMetrics(p.out)); err != nil {
+
+	metrics := map[string]any{}
+	if p.typed {
+		metrics = embeddingOutcomeMetrics(p.out)
+	}
+	if p.rawOutcome != nil {
+		metrics["outcome"] = *p.rawOutcome
+	}
+	if p.incomplete != "" {
+		// The store's reason takes the key; a reason the worker sent is kept beside it.
+		if worker, has := metrics["reason"]; has {
+			metrics["worker_reason"] = worker
+		}
+		metrics["reason"] = p.incomplete
+	}
+	if p.embeddingMetrics, err = json.Marshal(metrics); err != nil {
 		return finalization{}, false, fmt.Errorf("finetune store: marshal embedding metrics: %w", err)
 	}
-	p.embeddingConfig = p.out.Config
-	if len(p.embeddingConfig) == 0 {
-		p.embeddingConfig = []byte("{}")
+
+	p.embeddingConfig = []byte("{}")
+	if p.typed && len(p.out.Config) > 0 {
+		p.embeddingConfig = p.out.Config
 	}
 	return p, true, nil
 }
 
-// embeddingOutcomeStatus maps a worker outcome onto the embedding_job_status enum. The four
-// outcomes the worker reports are enum values themselves; an empty or unrecognised outcome is
-// "done", so a surprising worker string can never fail the enum cast and strand the job in flight.
-// The raw outcome is kept in finetune_jobs.outcome.
-func embeddingOutcomeStatus(outcome string) string {
-	switch outcome {
-	case "promoted", "archived", "no_failures", "no_triplets":
-		return outcome
+// parseOutput fills the plan from a non-empty output and returns the store-owned reason when the
+// output is not a complete result, "" when it is. The raw outcome is recorded whenever it can be
+// read, even from an output that is otherwise unusable.
+func (p *finalization) parseOutput(outputJSON []byte) string {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(outputJSON, &fields); err != nil {
+		return reasonMalformedOutput
 	}
-	return "done"
+	if raw, present := fields["outcome"]; present && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		var outcome string
+		if err := json.Unmarshal(raw, &outcome); err != nil {
+			return reasonMalformedOutput
+		}
+		p.rawOutcome = &outcome
+	}
+	if err := json.Unmarshal(outputJSON, &p.out); err != nil {
+		p.out = FinetuneTaskOutput{}
+		return reasonMalformedOutput
+	}
+	p.typed = true
+
+	if p.out.Outcome == "" {
+		return reasonMissingOutcome
+	}
+	if _, valid := embeddingOutcomeStatus(p.out.Outcome); !valid {
+		return reasonUnsupportedOutcome
+	}
+	return ""
+}
+
+// embeddingOutcomeStatus maps a worker outcome onto the embedding_job_status enum: promoted stays
+// promoted, and archived, no_failures and no_triplets are archived (the candidate, if any, was not
+// promoted). valid is false for any other outcome, which the caller fails instead of mapping.
+func embeddingOutcomeStatus(outcome string) (status string, valid bool) {
+	switch outcome {
+	case "promoted":
+		return "promoted", true
+	case "archived", "no_failures", "no_triplets":
+		return "archived", true
+	}
+	return "", false
+}
+
+func embeddingStatusForOutcome(outcome string) string {
+	status, _ := embeddingOutcomeStatus(outcome)
+	return status
 }
 
 // embeddingOutcomeMetrics is the embedding_jobs.metrics document for a finished finetune task:
@@ -108,12 +186,16 @@ func embeddingOutcomeMetrics(out FinetuneTaskOutput) map[string]any {
 // cancelled or already finalized job is left alone) and the embedding job only while it is still
 // in flight, so a repeat or late call changes nothing.
 //
-// A succeeded task sets the finetune job's status to the raw outcome ("done" when empty) and
-// stores the raw outcome; the embedding job gets an embedding_job_status value (see
-// embeddingOutcomeStatus), the metrics document, config, artifact and promoted_at. A failed task
-// fails both jobs; the embedding job's metrics get reached_evaluating = true when it had reached
-// the evaluating phase, which the canary count uses. Any other status, or a succeeded task
-// without output, writes nothing. A task with no linked finetune job is a no-op.
+// A succeeded task with a valid outcome (promoted, archived, no_failures, no_triplets) sets the
+// finetune job's status and outcome to it; the embedding job becomes promoted for promoted and
+// archived for the other three, with the worker's metrics plus the raw outcome, config, artifact
+// and promoted_at. A succeeded task whose result is not usable (no output, malformed output, or a
+// missing or unsupported outcome) fails both jobs: the finetune job gets status failed and an
+// error naming the reason, the embedding job gets status failed with metrics.reason set to that
+// store-owned reason and whatever worker metrics and raw outcome could be read. A failed task
+// fails both jobs too. Every failed embedding job records metrics.reached_evaluating, true when
+// its stored status before this write was evaluating; the canary count uses it. A status other
+// than succeeded or failed writes nothing. A task with no linked finetune job is a no-op.
 //
 // The write is separate from CompleteTask's commit, so if it fails the task is complete and the
 // jobs are not. The caller logs that and moves on; durable reconciliation is S5.2.
@@ -159,9 +241,22 @@ func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(
 	return nil
 }
 
-// finalizeSucceededTask updates the run's finetune job and then its embedding job. It reports
-// false, having written nothing, when the run has no finetune job that is still in flight.
+// finalizeSucceededTask updates the run's finetune job and then its embedding job from a succeeded
+// task's result, complete or not (see planFinalization). It reports false, having written
+// nothing, when the run has no finetune job that is still in flight.
 func finalizeSucceededTask(ctx context.Context, tx pgx.Tx, runID string, p finalization) (bool, error) {
+	// The worker's numbers are written only when the output parsed; otherwise the columns get NULL.
+	var failures, triplets *int
+	var before, after *float64
+	var artifact *string
+	if p.typed {
+		failures, triplets = &p.out.Failures, &p.out.Triplets
+		before, after = &p.out.BeforeRecall, &p.out.AfterRecall
+		if p.out.ArtifactURI != "" {
+			artifact = &p.out.ArtifactURI // otherwise artifact_uri keeps a previously stored value
+		}
+	}
+
 	tag, err := tx.Exec(ctx, `
 		UPDATE finetune_jobs
 		SET    status        = $2,
@@ -174,8 +269,7 @@ func finalizeSucceededTask(ctx context.Context, tx pgx.Tx, runID string, p final
 		       updated_at    = now()
 		WHERE  run_id = $1
 		  AND  status IN `+finetuneJobInFlight,
-		runID, p.finetuneStatus, p.out.Failures, p.out.Triplets, p.out.BeforeRecall, p.out.AfterRecall,
-		p.out.Outcome, p.out.Error,
+		runID, p.finetuneStatus, failures, triplets, before, after, p.rawOutcome, p.finetuneError,
 	)
 	if err != nil {
 		return false, fmt.Errorf("finetune store: finalize job: %w", err)
@@ -184,16 +278,15 @@ func finalizeSucceededTask(ctx context.Context, tx pgx.Tx, runID string, p final
 		return false, nil
 	}
 
-	// artifact_uri keeps a previously stored value when this outcome has none.
-	var artifact *string
-	if p.out.ArtifactURI != "" {
-		artifact = &p.out.ArtifactURI
-	}
+	// A failed embedding job also records whether it had reached the evaluating phase, derived
+	// from the status this statement reads (the stored prior phase).
 	if _, err = tx.Exec(ctx, `
 		UPDATE embedding_jobs ej
 		SET    status         = $2::embedding_job_status,
 		       triplets_count = $3,
-		       metrics        = $4,
+		       metrics        = $4::jsonb || CASE WHEN $8::boolean
+		                                          THEN jsonb_build_object('reached_evaluating', ej.status = 'evaluating')
+		                                          ELSE '{}'::jsonb END,
 		       config         = $5,
 		       artifact_uri   = COALESCE($6, ej.artifact_uri),
 		       promoted_at    = CASE WHEN $7::boolean THEN now() ELSE NULL END
@@ -202,7 +295,8 @@ func finalizeSucceededTask(ctx context.Context, tx pgx.Tx, runID string, p final
 		  AND  fj.status <> 'cancelled'
 		  AND  ej.finetune_job_id = fj.id
 		  AND  ej.status IN `+embeddingJobActive,
-		runID, p.embeddingStatus, p.out.Triplets, p.embeddingMetrics, p.embeddingConfig, artifact, p.promoted,
+		runID, p.embeddingStatus, triplets, p.embeddingMetrics, p.embeddingConfig, artifact, p.promoted,
+		p.embeddingStatus == "failed",
 	); err != nil {
 		return false, fmt.Errorf("finetune store: finalize embedding job: %w", err)
 	}

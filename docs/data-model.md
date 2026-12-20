@@ -198,6 +198,9 @@ CREATE TYPE embedding_job_status AS ENUM (
   'queued', 'mining', 'training', 'evaluating', 'promoted', 'archived', 'failed',
   'no_failures', 'no_triplets', 'done'
 );
+-- Finalizing a finetune task (S1.5) writes only promoted, archived and failed. no_failures and
+-- no_triplets are finetune_jobs outcomes (the embedding job is archived); no_failures,
+-- no_triplets and done remain valid values for rows written earlier.
 
 CREATE TABLE embedding_jobs (
   id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),

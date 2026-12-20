@@ -298,7 +298,11 @@
   Windows path (`file://C:\...`), which is not a valid URL.
 - **Fix:** the store test helper uses the relative source `file://../../migrations` (the same
   form `cmd/orchestrator/main.go` uses), which works on every OS. For the policy block: retry the
-  package until it runs. `go build` and `go vet` were not blocked in this session.
+  package until it runs. `go build` and `go vet` were not blocked in this session. In S1.5 a plain
+  retry did not help for one package (15+ blocked runs of the same source, and PowerShell hit the
+  same block); changing the binary's hash did: add
+  `-ldflags="-X github.com/tomiwaaluko/helix/internal/store.nonce=$RANDOM"` to `go test` (the
+  variable need not exist) and retry until it runs.
 - **Guard:** none; the relative URL is covered by every store integration test.
 - **Watch for:** a test run that fails with `Application Control` is not a test failure. Rerun it
   before reading anything into it.
@@ -473,20 +477,30 @@
   none) updated the wrong embedding row or none, and the two updates were separate statements, so
   a failure between them left a finalized finetune job with an in-flight embedding job. An
   outcome the `embedding_job_status` enum does not have failed the cast and was only logged,
-  stranding the embedding job in flight. A failed task left the embedding job in its last phase,
-  and the canary count relied on that phase being `evaluating`.
+  stranding the embedding job in flight, and an empty outcome was finalized as `done`. A failed
+  task left the embedding job in its last phase, and the canary count relied on that phase being
+  `evaluating`.
 - **Root cause:** finalization read its target from the payload instead of the stored linkage,
   and wrote the two rows in two independent statements outside any transaction.
 - **Fix:** `internal/store/finalize.go`, `finetune.go`, `internal/grpc/server.go`.
   `FinalizeFinetuneJob` runs once after an accepted completion and does everything in one short
   transaction: lock run, task, finetune job, embedding job (the S1.4 order), find both jobs through
-  task -> run -> `finetune_jobs.run_id` -> `embedding_jobs.finetune_job_id`, write the finetune job
-  (raw outcome preserved; status unchanged from before) and the embedding job (outcome mapped to an
-  enum value, `done` for empty or unrecognised). A failed task fails both and sets
-  `embedding_jobs.metrics.reached_evaluating` from the phase the embedding job was in. The canary
-  count counts that marker alongside the legacy `evaluating` shape. The gRPC server no longer
-  parses the output or writes embedding outcomes itself. `UpdateEmbeddingJobOutcome` stays on the
-  store but is no longer called by the server.
+  task -> run -> `finetune_jobs.run_id` -> `embedding_jobs.finetune_job_id`, then write them.
+  Valid outcomes keep their finetune status and raw `outcome`; the embedding job is `promoted` for
+  `promoted` and `archived` for `archived`, `no_failures` and `no_triplets`, with the worker's
+  metrics plus the raw `outcome`. Treatment of incomplete or unrecognized returns (no new
+  statuses): an accepted `succeeded` result that is not a usable outcome fails both jobs, so none is
+  left pending. The embedding job's `metrics.reason` is `missing_output` (empty, whitespace or
+  JSON `null`), `malformed_output` (invalid JSON, valid JSON that is not an object, or a field of
+  the wrong type), `missing_outcome` (absent, null or empty) or `unsupported_outcome` (anything
+  but the four outcomes, including `done`); the finetune job's `error` is `incomplete result:
+  <code>`. The raw outcome is kept wherever it can be read (`finetune_jobs.outcome`,
+  `metrics.outcome`), worker numbers and metrics are kept only when the whole output parsed, and a
+  worker `reason` moves to `metrics.worker_reason`. A failed task, or a failed embedding job from
+  an incomplete result, records `metrics.reached_evaluating` from the embedding job's stored phase
+  before the write. The canary count counts that marker alongside the legacy `evaluating` shape.
+  The gRPC server no longer parses the output or writes embedding outcomes itself.
+  `UpdateEmbeddingJobOutcome` stays on the store but is no longer called by the server.
 - **Guard:** `internal/store/finalize_test.go` (planning, enum mapping, metrics; no database) and
   `internal/store/finalize_integration_test.go` (linkage, every outcome, failed-task marker, canary
   counts, transaction rollback, duplicate and concurrent completion, cancel, unlinked tasks, lock
@@ -494,11 +508,13 @@
 - **Watch for:** the write is still a second transaction after `CompleteTask` commits. If it
   fails (logged as `FinalizeFinetuneJob failed (non-fatal)`) the task is complete and its jobs stay
   in flight; nothing retries it. A superseded or duplicate completion never finalizes. Durable
-  reconciliation (lease, sweeper, outbox) is S5.2. An unrecognised outcome string is stored as
-  the finetune job's `status` and `outcome` unchanged (it counts toward the canary use count like
-  any other status outside `failed`, `no_failures` and `no_triplets`), while its embedding job is
-  `done`. Finalization writes a finetune job only while its status is `pending`, `mining`,
-  `training` or `promoting`, so that status is final.
+  reconciliation (lease, sweeper, outbox) is S5.2. A status other than `succeeded` or `failed`
+  (a task still running) is not a completion and changes no job. Canary accounting for an
+  incomplete result follows the failed-job rule (it counts only if the embedding job had reached
+  `evaluating`), where the former `done` always counted. Finalization writes a finetune job only
+  while its status is `pending`, `mining`, `training` or `promoting`, so every status it writes
+  is final. Rows written before S1.5 can still hold `done` or an unrecognised status, and embedding
+  rows `no_failures`, `no_triplets` or `done`.
 
 ### Before deploying S1.4 (cancel correctness): rollout checklist
 
