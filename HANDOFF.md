@@ -5,6 +5,73 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-03 review fixes: fail-closed dispatch, flat readback, compose shapes)
+
+**Timestamp:** 2026-12-19 23:35 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8b7022d SBX-03 review fixes: fail-closed pack dispatch, flat schema readback, strict compose shapes
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** the independent review of `69938ad`. Tests for the two P1s were written first and
+watched fail, then every finding was fixed in `8b7022d`. No Docker daemon call, no compose
+run or up, no holdout or checksum, no push, no provisioning or spend; only `infra/sandbox`,
+CHANGELOG and ISSUES changed (plus this entry); the smoke seed is untouched.
+
+**What shipped:**
+- P1 fail-closed dispatch: `verify.run_mode` takes the run's mode and digest from its own env
+  (`SANDBOX_PACK_MODE`, `SANDBOX_PACK_DIGEST`, now passed by compose); `seed` and `live` verify
+  the mount before parsing anything and a bad, missing or other-format manifest fails; a smoke
+  run given a pack fails; a pack run with no restore expectation fails the pack phase.
+- P1 flat readback: the ClickHouse schema query selects `table, position, name, type` and the
+  verifier groups by position (int or string), so tuple serialisation is irrelevant.
+- P2 compose: local-image runs accept only the listed command shapes (`LOCAL_COMMANDS`), render
+  the effective config before `up` and `run` and require `pull_policy: never` with no build;
+  the one-seed-per-run marker is claimed in `verify.py compose` (exclusive create, before the
+  call, kept after failure); `rehearse.sh` no longer owns it.
+- P2 comparison: a missing column is a mismatch; `cost_usd` compares as an exact decimal (`0`
+  equals `0.000000`); the six unwritten Postgres tables are rechecked empty after the restore.
+- P2 fixture: the running authored run has no spans, calls or retrievals (its root is `ready`
+  with 0 attempts). 44 restored model calls, 45 cache entries, replay unchanged at 45 hits. The
+  pack was regenerated: 1,055,290 bytes, largest 439,097.
+
+**Evidence:**
+- Windows, daemon-free: 970 passed, 2 skipped (the worker-dependent modules); `verify.py static`
+  31 passed, 0 failed; ruff clean; mypy --strict clean on win32 and linux (15 modules).
+- WSL, network-denied, worker venv: `HELIX_PACKGEN_REQUIRED=1 netless.sh pytest test_packgen.py
+  test_replay.py` 31 passed; `PACK files=9 total_bytes=1055290 max_file=439097 byte_identical=true`;
+  `REPLAY hits=45 misses=0 completion_calls=0 cost_calls=0 runs=21+3
+  profile=sbx03-hash16-bm25-overlap-v1`; two separate-process generations byte-identical.
+- WSL Linux stdlib suite: 963 passed, 37 skipped, 1 deselected (the pre-existing git
+  dubious-ownership test).
+- 25 mutants over the new guards (mode, manifest dispatch, flat grouping, command shapes, effective
+  render, seed claim, column presence, decimal, untouched tables, telemetry rule): all killed.
+- `stage_pack` of `demo-v1` from this repo at the commit below verified clean.
+
+**What's next (captain, approval-gated; nothing below was run):** the same two steps as before,
+with the new reviewed commit: `bash infra/sandbox/rehearse.sh --local-images`, then twice
+`bash infra/sandbox/rehearse.sh --pack demo-v1 --pack-commit 8b7022dd4b27395bb9a1ab4aa3ef1227aada0b07`.
+Expect `RESTORE ... anchor_ok`, the same `restore_expect sha256=` both times, every phase passing
+(the pack phase now has 6 checks), no labelled leftovers. The previous commit `eee72bf` holds the
+old pack and must not be used.
+
+**Open questions / gotchas:**
+- Still unverified against live Postgres, ClickHouse and the orchestrator/BFF: the restore
+  statements, the flat `system.columns` response, named-tuple JSON output and the API shapes.
+- The wrapper's command allowlist is deliberately narrow; a new call in `rehearse.sh` needs its
+  shape added to `LOCAL_COMMANDS` (the audit and `test_every_call_the_script_makes...` catch it).
+- A seed call claims its marker before the effective-config render, so a render failure also spends
+  the run's one seed (start a fresh run).
+- A cancelled run keeps the telemetry of the attempt that was in flight (its root shows 0 attempts,
+  as the store records attempts only at completion); only the never-claimed running run has none.
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-03: demo-v1 pack, one-shot restore, local images)
 
 **Timestamp:** 2026-12-19 22:45 EST
