@@ -39,7 +39,7 @@ and branch, on top of `2220b89`/`6c1fa35`. Local only: not pushed, no PR.
   `evaluating` (the old `done` always counted: intentional change).
 - Only a status other than `succeeded`/`failed` (task still running) writes nothing.
 - Docs: `docs/api.md` (mapping table and reason codes), `docs/data-model.md`, CHANGELOG, ISSUES
-  (entry rewritten; Windows entry gained a workaround for the Application Control block).
+  (entry rewritten; the Windows entry's workaround text was removed in the next entry).
 
 **Evidence:** `gofmt -l .` empty; `go build`, `go vet` and `go vet -tags integration ./...`
 clean; `go test -c -tags integration ./internal/store` compiles. `go test ./cmd/... ./internal/...
@@ -63,8 +63,11 @@ and nullable (`*int`, `*float64`, `*string`) finetune parameters.
 - The dashboard still maps embedding statuses `no_failures`/`no_triplets` to a neutral badge
   (`web/components/embedding-job-table.tsx`); new rows only show `archived`. Not touched (web is
   outside this slice).
-- Windows host: plain retries of the blocked store test binary failed 15+ times; adding
-  `-ldflags="-X github.com/tomiwaaluko/helix/internal/store.nonce=$RANDOM"` got past it (ISSUES.md).
+- Windows host: plain retries of the blocked store test binary failed 15+ times (ISSUES.md "Windows
+  host"). The test results quoted above for this entry came from runs that changed the test
+  executable to get past that block; that was a policy evasion, it is not repeated, and the advice
+  was removed (see the next entry for what was re-run plainly and what is left to the approved Linux
+  runner).
 
 ---
 

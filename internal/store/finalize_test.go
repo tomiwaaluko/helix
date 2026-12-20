@@ -274,3 +274,126 @@ func TestPlanFinalization_EmptyConfigBecomesAnEmptyObject(t *testing.T) {
 		t.Errorf("embeddingConfig = %q, want {} (embedding_jobs.config is NOT NULL)", p.embeddingConfig)
 	}
 }
+
+// A count is written to a Postgres INTEGER, so one outside 0..2^31-1 must be rejected while
+// planning: the completion is already accepted, and a projection that fails on range would roll
+// back and leave both jobs in flight.
+func TestPlanFinalization_CountsOutsideTheIntegerColumnRangeAreMalformed(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+	}{
+		{"triplets one past the maximum", `{"outcome":"promoted","triplets":2147483648}`},
+		{"failures one past the maximum", `{"outcome":"promoted","failures":2147483648}`},
+		{"a huge count", `{"outcome":"archived","triplets":9223372036854775807}`},
+		{"a count beyond int64", `{"outcome":"archived","triplets":92233720368547758070}`},
+		{"negative triplets", `{"outcome":"promoted","triplets":-1}`},
+		{"negative failures", `{"outcome":"no_failures","failures":-5}`},
+		{"a fractional count", `{"outcome":"promoted","triplets":1.5}`},
+		{"a count in exponent form", `{"outcome":"promoted","triplets":1e3}`},
+		{"a recall beyond float64", `{"outcome":"promoted","before_recall":1e400}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, ok, err := planFinalization([]byte(tt.output), "succeeded")
+			if err != nil || !ok {
+				t.Fatalf("planFinalization = %v, ok=%v; want a plan", err, ok)
+			}
+			if p.incomplete != reasonMalformedOutput || p.finetuneStatus != "failed" || p.embeddingStatus != "failed" || p.promoted {
+				t.Errorf("incomplete %q finetune %q embedding %q promoted %v; want malformed_output, failed, failed, false",
+					p.incomplete, p.finetuneStatus, p.embeddingStatus, p.promoted)
+			}
+			if p.typed || p.out.Triplets != 0 || p.out.Failures != 0 {
+				t.Errorf("an out-of-range count reached the projection: typed=%v out=%+v", p.typed, p.out)
+			}
+			if p.rawOutcome == nil || decode(t, p.embeddingMetrics)["outcome"] != *p.rawOutcome {
+				t.Errorf("the readable raw outcome was lost: %v %s", deref(p.rawOutcome), p.embeddingMetrics)
+			}
+		})
+	}
+}
+
+func TestPlanFinalization_CountsAtTheColumnBoundsAreValid(t *testing.T) {
+	p, _, err := planFinalization([]byte(`{"outcome":"promoted","failures":0,"triplets":2147483647}`), "succeeded")
+	if err != nil || p.incomplete != "" || p.out.Triplets != 2147483647 || p.out.Failures != 0 {
+		t.Fatalf("plan = %+v, err=%v; want a complete result at the bounds", p, err)
+	}
+}
+
+// The outcome is decoded once, from the exact "outcome" key. Go's struct decoder matches keys
+// case-insensitively, so without that a case variant could set the status and the promotion
+// flag while the raw outcome and metrics recorded another value.
+func TestPlanFinalization_TheOutcomeIsDecodedOnceFromTheExactKey(t *testing.T) {
+	tests := []struct {
+		name         string
+		output       string
+		wantReason   string // "" for a complete result
+		wantOutcome  *string
+		wantFJStatus string
+		wantEJStatus string
+		wantPromoted bool
+	}{
+		{"exact key first", `{"outcome":"archived","Outcome":"promoted"}`, "", str("archived"), "archived", "archived", false},
+		{"exact key last", `{"Outcome":"promoted","outcome":"archived"}`, "", str("archived"), "archived", "archived", false},
+		{"upper-case key only", `{"OUTCOME":"promoted"}`, reasonMissingOutcome, nil, "failed", "failed", false},
+		{"title-case key only", `{"Outcome":"promoted"}`, reasonMissingOutcome, nil, "failed", "failed", false},
+		{"variant cannot rescue an unsupported outcome", `{"outcome":"mystery","Outcome":"promoted"}`, reasonUnsupportedOutcome, str("mystery"), "failed", "failed", false},
+		{"duplicate exact keys: the last wins, once", `{"outcome":"promoted","outcome":"archived"}`, "", str("archived"), "archived", "archived", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, _, err := planFinalization([]byte(tt.output), "succeeded")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.incomplete != tt.wantReason || p.finetuneStatus != tt.wantFJStatus || p.embeddingStatus != tt.wantEJStatus || p.promoted != tt.wantPromoted {
+				t.Errorf("incomplete %q finetune %q embedding %q promoted %v; want %q %q %q %v",
+					p.incomplete, p.finetuneStatus, p.embeddingStatus, p.promoted, tt.wantReason, tt.wantFJStatus, tt.wantEJStatus, tt.wantPromoted)
+			}
+			if !reflect.DeepEqual(p.rawOutcome, tt.wantOutcome) {
+				t.Errorf("raw outcome = %v, want %v", deref(p.rawOutcome), deref(tt.wantOutcome))
+			}
+			if tt.wantOutcome != nil && p.out.Outcome != *tt.wantOutcome {
+				t.Errorf("out.Outcome = %q disagrees with the raw outcome %q", p.out.Outcome, *tt.wantOutcome)
+			}
+			if tt.wantOutcome != nil && decode(t, p.embeddingMetrics)["outcome"] != *tt.wantOutcome {
+				t.Errorf("metrics.outcome = %v, want %q", decode(t, p.embeddingMetrics)["outcome"], *tt.wantOutcome)
+			}
+		})
+	}
+}
+
+func TestPlanFinalization_OtherFieldsAreReadFromTheirExactKeysToo(t *testing.T) {
+	p, _, err := planFinalization([]byte(`{"outcome":"archived","triplets":3,"Triplets":99,"TRIPLETS":98,"Failures":7}`), "succeeded")
+	if err != nil || p.incomplete != "" {
+		t.Fatalf("plan = %+v, err=%v", p, err)
+	}
+	if p.out.Triplets != 3 || p.out.Failures != 0 {
+		t.Errorf("triplets %d failures %d; want 3 and 0 (case variants are ignored)", p.out.Triplets, p.out.Failures)
+	}
+}
+
+// config, gate, paired and deltas are opaque on purpose: any valid JSON value is stored as the
+// worker sent it. Their shape is not checked, so a wrong-shaped one is not a malformed output.
+func TestPlanFinalization_MetricsFieldsAreOpaqueJSON(t *testing.T) {
+	out := `{"outcome":"promoted","gate":false,"paired":5,"deltas":{},"config":[1,2],"reason":"r"}`
+	p, _, err := planFinalization([]byte(out), "succeeded")
+	if err != nil || p.incomplete != "" {
+		t.Fatalf("plan = %+v, err=%v; want a complete result", p, err)
+	}
+	want := map[string]any{
+		"before": map[string]any{"mean": 0.0}, "after": map[string]any{"mean": 0.0}, "outcome": "promoted",
+		"gate": false, "paired": 5.0, "deltas": map[string]any{}, "reason": "r",
+	}
+	if got := decode(t, p.embeddingMetrics); !reflect.DeepEqual(got, want) {
+		t.Errorf("metrics\n got %s\nwant %v", p.embeddingMetrics, want)
+	}
+	if string(p.embeddingConfig) != `[1,2]` {
+		t.Errorf("embeddingConfig = %s, want the worker's [1,2] unchanged", p.embeddingConfig)
+	}
+
+	p, _, _ = planFinalization([]byte(`{"outcome":"archived","config":null,"gate":null}`), "succeeded")
+	if string(p.embeddingConfig) != `{}` {
+		t.Errorf("a null config became %s, want {}", p.embeddingConfig)
+	}
+}

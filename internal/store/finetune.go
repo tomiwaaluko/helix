@@ -48,10 +48,13 @@ type FinetuneTaskOutput struct {
 	AfterRecall  float64         `json:"after_recall"`
 	Failures     int             `json:"failures"`
 	Triplets     int             `json:"triplets"`
-	Config       json.RawMessage `json:"config,omitempty"`       // TrainConfig as JSON; empty when no training ran
+	Config       json.RawMessage `json:"config,omitempty"`       // TrainConfig as JSON; empty when no training ran; opaque
 	ArtifactURI  string          `json:"artifact_uri,omitempty"` // s3:// URI of the uploaded checkpoint; empty when S3 unset
 	Error        string          `json:"error,omitempty"`
-	// The promotion gate's decision (S3.1), copied into embedding_jobs.metrics as-is.
+	// The promotion gate's decision (S3.1), copied into embedding_jobs.metrics as-is. Config, Gate,
+	// Paired and Deltas are opaque on purpose: any valid JSON value is stored as the worker sent
+	// it, and the store does not check its shape. Outcome is decoded only from the exact
+	// "outcome" key by planFinalization; Failures and Triplets must fit a Postgres INTEGER.
 	Reason string          `json:"reason,omitempty"` // why a candidate was archived
 	Gate   json.RawMessage `json:"gate,omitempty"`   // rule, parameters, checks, verdict
 	Paired json.RawMessage `json:"paired,omitempty"` // paired CI, p-values, flip counts

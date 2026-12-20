@@ -9,13 +9,19 @@
   that could half-apply. Valid outcomes keep their finetune status and raw `outcome`
   (`promoted`, `archived`, `no_failures`, `no_triplets`); the embedding job becomes `promoted` for
   `promoted` and `archived` for the other three, with the worker's metrics plus the raw `outcome`.
-  An accepted `succeeded` result that is not a usable outcome (no output, malformed output,
-  valid JSON that is not an output object, a missing or empty outcome, or an unsupported one,
+  An accepted `succeeded` result that is not a usable outcome (no output, valid JSON that is not
+  an output object or has a field of the wrong type, a `failures` or `triplets` outside the
+  Postgres `INTEGER` range 0..2147483647, a missing or empty outcome, or an unsupported one,
   including the former default `done`) no longer leaves either job pending: both become `failed`
   (no new status), the embedding job's `metrics.reason` is a store-owned code
   (`missing_output`, `malformed_output`, `missing_outcome`, `unsupported_outcome`), the finetune
   job's `error` is `incomplete result: <code>`, the raw outcome and any readable worker metrics are
-  kept, and a `reason` the worker sent moves to `metrics.worker_reason`. Behaviour change: an empty
+  kept, and a `reason` the worker sent moves to `metrics.worker_reason`. The outcome is read once,
+  from the exact `outcome` key (case-variant keys such as `Outcome` are ignored), and sets the
+  status, raw outcome, metrics and promotion together. `config`, `gate`, `paired` and `deltas` stay
+  opaque: any valid JSON is stored as sent. Invalid JSON is rejected by the JSONB `tasks.output`
+  column before the completion is accepted (the worker gets an error and may retry), so it never
+  reaches the finalizer. Behaviour change: an empty
   outcome used to finish as `done`, and an unrecognised one was stored as the finetune status.
   Every failed embedding job (failed task or incomplete result) records
   `metrics.reached_evaluating`, true when its stored phase before the write was `evaluating`. The

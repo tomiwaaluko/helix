@@ -20,7 +20,7 @@ const finetuneJobInFlight = `('pending','mining','training','promoting')`
 // job: no accepted completion leaves a linked job in flight.
 const (
 	reasonMissingOutput      = "missing_output"      // no output: empty, whitespace or JSON null
-	reasonMalformedOutput    = "malformed_output"    // not JSON, not an object, or a field of the wrong type
+	reasonMalformedOutput    = "malformed_output"    // not JSON, not an object, a field of the wrong type, or a count outside INTEGER's 0..2^31-1
 	reasonMissingOutcome     = "missing_outcome"     // an object whose outcome is absent, null or empty
 	reasonUnsupportedOutcome = "unsupported_outcome" // an outcome other than the four the worker reports
 )
@@ -67,7 +67,7 @@ func planFinalization(outputJSON []byte, taskStatus string) (p finalization, ok 
 		return finalization{}, false, nil
 	}
 
-	if trimmed := bytes.TrimSpace(outputJSON); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if trimmed := bytes.TrimSpace(outputJSON); len(trimmed) == 0 || isJSONNull(trimmed) {
 		p.incomplete = reasonMissingOutput
 	} else {
 		p.incomplete = p.parseOutput(outputJSON)
@@ -104,37 +104,76 @@ func planFinalization(outputJSON []byte, taskStatus string) (p finalization, ok 
 	}
 
 	p.embeddingConfig = []byte("{}")
-	if p.typed && len(p.out.Config) > 0 {
+	if p.typed && len(p.out.Config) > 0 && !isJSONNull(p.out.Config) {
 		p.embeddingConfig = p.out.Config
 	}
 	return p, true, nil
 }
 
+// knownOutputKeys are the keys of FinetuneTaskOutput other than outcome, matched exactly. The
+// outcome is decoded separately, once. Go's struct decoder also matches keys case-insensitively
+// (and the last duplicate wins), so decoding the raw output straight into the struct would let a
+// key like "Outcome" or "Triplets" override the exact one; only the exact keys below are read.
+var knownOutputKeys = []string{
+	"job_id", "before_recall", "after_recall", "failures", "triplets",
+	"config", "artifact_uri", "error", "reason", "gate", "paired", "deltas",
+}
+
+// maxIntegerColumn is the largest value of a Postgres INTEGER column (finetune_jobs.failures and
+// .triplets, embedding_jobs.triplets_count). Counts are validated against 0..maxIntegerColumn
+// before any write is planned, so the projection cannot fail on range after the completion was
+// accepted and strand both jobs.
+const maxIntegerColumn = 1<<31 - 1
+
+func validCount(n int) bool { return n >= 0 && n <= maxIntegerColumn }
+
+func isJSONNull(raw json.RawMessage) bool { return bytes.Equal(bytes.TrimSpace(raw), []byte("null")) }
+
 // parseOutput fills the plan from a non-empty output and returns the store-owned reason when the
-// output is not a complete result, "" when it is. The raw outcome is recorded whenever it can be
-// read, even from an output that is otherwise unusable.
+// output is not a complete result, "" when it is. The outcome is decoded once, from the exact
+// "outcome" key, and that single value is used for the raw outcome, the status, the embedding
+// metrics and the promotion flag. It is recorded whenever it can be read, even from an output
+// that is otherwise unusable.
+//
+// The metrics fields (config, gate, paired, deltas) are opaque on purpose: any valid JSON value is
+// stored as the worker sent it and the store does not check its shape. The fields it does use are
+// validated: counts must be integers in 0..maxIntegerColumn, recalls must be numbers (float64),
+// strings must be strings.
 func (p *finalization) parseOutput(outputJSON []byte) string {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(outputJSON, &fields); err != nil {
 		return reasonMalformedOutput
 	}
-	if raw, present := fields["outcome"]; present && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		var outcome string
+
+	var outcome string
+	if raw, present := fields["outcome"]; present && !isJSONNull(raw) {
 		if err := json.Unmarshal(raw, &outcome); err != nil {
 			return reasonMalformedOutput
 		}
 		p.rawOutcome = &outcome
 	}
-	if err := json.Unmarshal(outputJSON, &p.out); err != nil {
+
+	exact := make(map[string]json.RawMessage, len(knownOutputKeys))
+	for _, key := range knownOutputKeys {
+		if raw, present := fields[key]; present {
+			exact[key] = raw
+		}
+	}
+	doc, err := json.Marshal(exact)
+	if err != nil {
+		return reasonMalformedOutput
+	}
+	if err = json.Unmarshal(doc, &p.out); err != nil || !validCount(p.out.Failures) || !validCount(p.out.Triplets) {
 		p.out = FinetuneTaskOutput{}
 		return reasonMalformedOutput
 	}
+	p.out.Outcome = outcome
 	p.typed = true
 
-	if p.out.Outcome == "" {
+	if outcome == "" {
 		return reasonMissingOutcome
 	}
-	if _, valid := embeddingOutcomeStatus(p.out.Outcome); !valid {
+	if _, valid := embeddingOutcomeStatus(outcome); !valid {
 		return reasonUnsupportedOutcome
 	}
 	return ""

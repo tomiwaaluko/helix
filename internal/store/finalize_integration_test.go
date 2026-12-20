@@ -16,6 +16,9 @@ import (
 	"log/slog"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
 	grpcserver "github.com/tomiwaaluko/helix/internal/grpc"
 	"github.com/tomiwaaluko/helix/internal/store"
@@ -145,8 +148,10 @@ func TestFinalize_AcceptedCompletionWritesBothLinkedJobsFromTheRun(t *testing.T)
 }
 
 // An accepted succeeded completion never leaves a linked job in flight, whatever the output is.
-// Invalid JSON cannot be stored in tasks.output, so every case commits the completion with no
-// output and then finalizes with the raw bytes (the server passes the worker's bytes unchanged).
+// Every case here goes through the real completion path: the same bytes are committed by
+// CompleteTask (tasks.output is JSONB, so they are valid JSON) and then finalized by the server.
+// Each runs twice, with the embedding job's stored phase evaluating and training, because the
+// reached_evaluating marker comes from that phase.
 func TestFinalize_UnusableResultsFailBothJobsAndKeepWhatCanBeRead(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -157,13 +162,20 @@ func TestFinalize_UnusableResultsFailBothJobsAndKeepWhatCanBeRead(t *testing.T) 
 	}{
 		{"empty output", ``, "missing_output", "<null>", "<null>"},
 		{"json null", `null`, "missing_output", "<null>", "<null>"},
-		{"invalid json", `{"outcome":`, "malformed_output", "<null>", "<null>"},
 		{"array", `[1,2]`, "malformed_output", "<null>", "<null>"},
 		{"string", `"promoted"`, "malformed_output", "<null>", "<null>"},
+		{"number", `7`, "malformed_output", "<null>", "<null>"},
 		{"field of the wrong type", `{"outcome":"promoted","triplets":"many"}`, "malformed_output", "promoted", "<null>"},
+		{"outcome of the wrong type", `{"outcome":5,"triplets":4}`, "malformed_output", "<null>", "<null>"},
+		{"triplets past INTEGER", `{"outcome":"promoted","triplets":2147483648}`, "malformed_output", "promoted", "<null>"},
+		{"failures past INTEGER", `{"outcome":"archived","failures":2147483648,"triplets":4}`, "malformed_output", "archived", "<null>"},
+		{"negative triplets", `{"outcome":"promoted","triplets":-1}`, "malformed_output", "promoted", "<null>"},
+		{"fractional triplets", `{"outcome":"promoted","triplets":1.5}`, "malformed_output", "promoted", "<null>"},
+		{"recall beyond float64", `{"outcome":"promoted","before_recall":1e400}`, "malformed_output", "promoted", "<null>"},
 		{"empty object", `{}`, "missing_outcome", "<null>", "0"},
 		{"null outcome", `{"outcome":null,"triplets":4}`, "missing_outcome", "<null>", "4"},
 		{"empty outcome", `{"outcome":"","triplets":4}`, "missing_outcome", "", "4"},
+		{"outcome under another case", `{"OUTCOME":"promoted","triplets":4}`, "missing_outcome", "<null>", "4"},
 		{"unsupported outcome", `{"outcome":"mystery","triplets":4,"reason":"theirs"}`, "unsupported_outcome", "mystery", "4"},
 		{"worker-reported done", `{"outcome":"done","triplets":4}`, "unsupported_outcome", "done", "4"},
 	}
@@ -171,16 +183,15 @@ func TestFinalize_UnusableResultsFailBothJobsAndKeepWhatCanBeRead(t *testing.T) 
 		for _, prior := range []struct{ phase, wantReached string }{{"evaluating", "true"}, {"training", "false"}} {
 			t.Run(tc.name+"/"+prior.phase, func(t *testing.T) {
 				e := newEnv(t)
+				srv, w := e.server(), e.worker()
 				sub := e.submit(true)
 				e.setEmbedding(sub.Job.ID, prior.phase, `{"seen":1}`)
-				if d, err := e.s.CompleteTask(e.ctx, store.TaskResult{
-					TaskID: sub.Task.ID, AttemptNumber: 1, WorkerID: e.worker(), Status: "succeeded",
-				}); err != nil || d != "accepted" {
-					t.Fatalf("CompleteTask = %q, %v", d, err)
-				}
 
-				if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(tc.output), "succeeded"); err != nil {
-					t.Fatalf("FinalizeFinetuneJob: %v", err)
+				if d := e.complete(srv, sub.Task.ID, w, "succeeded", tc.output); d != "accepted" {
+					t.Fatalf("disposition = %q, want accepted", d)
+				}
+				if got := e.runStatus(sub.Run.ID); got != "succeeded" {
+					t.Errorf("run status = %q, want succeeded (the completion itself is accepted)", got)
 				}
 				if got := e.fjStatus(sub.Job.ID); got != "failed" {
 					t.Errorf("finetune status = %q, want failed", got)
@@ -206,6 +217,9 @@ func TestFinalize_UnusableResultsFailBothJobsAndKeepWhatCanBeRead(t *testing.T) 
 				if got := e.ejField(sub.Job.ID, `metrics->>'outcome'`); got != tc.wantOutcome {
 					t.Errorf("metrics.outcome = %q, want %q", got, tc.wantOutcome)
 				}
+				if got := e.ejField(sub.Job.ID, `triplets_count`); got != tc.wantTriplets {
+					t.Errorf("embedding triplets_count = %q, want %q", got, tc.wantTriplets)
+				}
 				if tc.name == "unsupported outcome" {
 					if got := e.ejField(sub.Job.ID, `metrics->>'worker_reason'`); got != "theirs" {
 						t.Errorf("worker_reason = %q, want theirs (metrics %s)", got, e.ejMetrics(sub.Job.ID))
@@ -216,6 +230,123 @@ func TestFinalize_UnusableResultsFailBothJobsAndKeepWhatCanBeRead(t *testing.T) 
 				}
 			})
 		}
+	}
+}
+
+// Bytes that are not valid JSON cannot reach the finalizer through a completion: tasks.output is
+// JSONB, so CompleteTask fails before it accepts anything and the worker sees an error, not
+// accepted. Nothing is written and the jobs stay in flight, as for any failed completion.
+func TestFinalize_InvalidJSONIsRejectedBeforeTheCompletionIsAccepted(t *testing.T) {
+	for _, tc := range []struct{ name, output string }{
+		{"truncated object", `{"outcome":`},
+		{"not json", `promoted`},
+		{"whitespace only", " \n\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			srv, w := e.server(), e.worker()
+			sub := e.submit(true)
+			e.setEmbedding(sub.Job.ID, "evaluating", "")
+			before := e.snapshot(sub.Run.ID)
+
+			resp, err := srv.CompleteTask(e.ctx, &helixv1.CompleteTaskRequest{Result: &helixv1.TaskResult{
+				TaskId: sub.Task.ID, AttemptNumber: 1, WorkerId: w, Status: "succeeded", OutputJson: []byte(tc.output),
+			}})
+			if err == nil || status.Code(err) != codes.Internal || resp != nil {
+				t.Fatalf("CompleteTask = %v, %v; want an Internal error and no response", resp, err)
+			}
+			if after := e.snapshot(sub.Run.ID); after != before {
+				t.Fatalf("a rejected completion changed state\nbefore: %s\nafter:  %s", before, after)
+			}
+			if e.runStatus(sub.Run.ID) != "running" || e.fjStatus(sub.Job.ID) != "pending" || e.ejStatus(sub.Job.ID) != "evaluating" {
+				t.Errorf("run=%s finetune=%s embedding=%s, want running/pending/evaluating", e.runStatus(sub.Run.ID), e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID))
+			}
+			// The worker can still report a valid result for the same attempt.
+			if d := e.complete(srv, sub.Task.ID, w, "succeeded", `{"outcome":"archived"}`); d != "accepted" || e.ejStatus(sub.Job.ID) != "archived" {
+				t.Errorf("retry: disposition %q, embedding %q; want accepted and archived", d, e.ejStatus(sub.Job.ID))
+			}
+		})
+	}
+}
+
+// The finalizer is also defensive on its own, for callers that hand it bytes JSONB would have
+// rejected (it is a public store method). The completion commits with no output; the raw bytes
+// then go to the finalizer. No accepted completion can produce this through the server.
+func TestFinalize_DirectCallsWithInvalidJSONAlsoFailBothJobs(t *testing.T) {
+	for _, tc := range []struct{ name, output, reason string }{
+		{"truncated object", `{"outcome":`, "malformed_output"},
+		{"whitespace only", " \n", "missing_output"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			sub := e.submit(true)
+			e.setEmbedding(sub.Job.ID, "evaluating", "")
+			if d, err := e.s.CompleteTask(e.ctx, store.TaskResult{
+				TaskID: sub.Task.ID, AttemptNumber: 1, WorkerID: e.worker(), Status: "succeeded",
+			}); err != nil || d != "accepted" {
+				t.Fatalf("CompleteTask = %q, %v", d, err)
+			}
+			if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(tc.output), "succeeded"); err != nil {
+				t.Fatalf("FinalizeFinetuneJob: %v", err)
+			}
+			if e.fjStatus(sub.Job.ID) != "failed" || e.ejStatus(sub.Job.ID) != "failed" ||
+				e.ejField(sub.Job.ID, `metrics->>'reason'`) != tc.reason || e.ejField(sub.Job.ID, `metrics->>'reached_evaluating'`) != "true" {
+				t.Errorf("finetune=%s embedding=%s metrics=%s; want failed/failed with reason %s",
+					e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID), e.ejMetrics(sub.Job.ID), tc.reason)
+			}
+		})
+	}
+}
+
+func TestFinalize_CountsAtTheIntegerColumnMaximumAreStored(t *testing.T) {
+	e := newEnv(t)
+	srv, w := e.server(), e.worker()
+	sub := e.submit(true)
+	e.setEmbedding(sub.Job.ID, "evaluating", "")
+	if d := e.complete(srv, sub.Task.ID, w, "succeeded", `{"outcome":"promoted","failures":2147483647,"triplets":2147483647}`); d != "accepted" {
+		t.Fatalf("disposition = %q", d)
+	}
+	if e.fjStatus(sub.Job.ID) != "promoted" || e.ejStatus(sub.Job.ID) != "promoted" ||
+		e.fjField(sub.Job.ID, "failures") != "2147483647" || e.fjField(sub.Job.ID, "triplets") != "2147483647" ||
+		e.ejField(sub.Job.ID, `triplets_count`) != "2147483647" {
+		t.Errorf("finetune=%s embedding=%s failures=%s triplets=%s triplets_count=%s", e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID),
+			e.fjField(sub.Job.ID, "failures"), e.fjField(sub.Job.ID, "triplets"), e.ejField(sub.Job.ID, `triplets_count`))
+	}
+}
+
+// Go's struct decoder is case-insensitive; the status, promotion flag, raw outcome and metrics
+// must all come from the one exact "outcome" key.
+func TestFinalize_TheExactOutcomeKeyDecidesStatusPromotionAndStoredOutcome(t *testing.T) {
+	e := newEnv(t)
+	srv, w := e.server(), e.worker()
+	sub := e.submit(true)
+	e.setEmbedding(sub.Job.ID, "evaluating", "")
+	if d := e.complete(srv, sub.Task.ID, w, "succeeded", `{"outcome":"archived","Outcome":"promoted","triplets":3,"Triplets":99}`); d != "accepted" {
+		t.Fatalf("disposition = %q", d)
+	}
+	if e.fjStatus(sub.Job.ID) != "archived" || e.fjField(sub.Job.ID, "outcome") != "archived" || e.ejStatus(sub.Job.ID) != "archived" ||
+		e.ejField(sub.Job.ID, `metrics->>'outcome'`) != "archived" || e.ejField(sub.Job.ID, `promoted_at`) != "<null>" ||
+		e.fjField(sub.Job.ID, "triplets") != "3" {
+		t.Errorf("finetune=%s/%s embedding=%s metrics.outcome=%s promoted_at=%s triplets=%s; want archived throughout",
+			e.fjStatus(sub.Job.ID), e.fjField(sub.Job.ID, "outcome"), e.ejStatus(sub.Job.ID),
+			e.ejField(sub.Job.ID, `metrics->>'outcome'`), e.ejField(sub.Job.ID, `promoted_at`), e.fjField(sub.Job.ID, "triplets"))
+	}
+}
+
+// config, gate, paired and deltas are opaque: any valid JSON is stored as sent.
+func TestFinalize_MetricsFieldsStayOpaqueJSON(t *testing.T) {
+	e := newEnv(t)
+	srv, w := e.server(), e.worker()
+	sub := e.submit(true)
+	e.setEmbedding(sub.Job.ID, "evaluating", "")
+	if d := e.complete(srv, sub.Task.ID, w, "succeeded", `{"outcome":"promoted","gate":false,"paired":5,"deltas":{},"config":[1,2]}`); d != "accepted" {
+		t.Fatalf("disposition = %q", d)
+	}
+	if e.ejStatus(sub.Job.ID) != "promoted" || e.ejField(sub.Job.ID, `metrics->>'gate'`) != "false" ||
+		e.ejField(sub.Job.ID, `metrics->>'paired'`) != "5" || e.ejField(sub.Job.ID, `jsonb_typeof(metrics->'deltas')`) != "object" ||
+		e.ejField(sub.Job.ID, `jsonb_typeof(config)`) != "array" {
+		t.Errorf("embedding=%s metrics=%s config=%s; want promoted with the worker's values unchanged",
+			e.ejStatus(sub.Job.ID), e.ejMetrics(sub.Job.ID), e.ejField(sub.Job.ID, `config`))
 	}
 }
 

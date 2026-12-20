@@ -298,14 +298,19 @@
   Windows path (`file://C:\...`), which is not a valid URL.
 - **Fix:** the store test helper uses the relative source `file://../../migrations` (the same
   form `cmd/orchestrator/main.go` uses), which works on every OS. For the policy block: retry the
-  package until it runs. `go build` and `go vet` were not blocked in this session. In S1.5 a plain
-  retry did not help for one package (15+ blocked runs of the same source, and PowerShell hit the
-  same block); changing the binary's hash did: add
-  `-ldflags="-X github.com/tomiwaaluko/helix/internal/store.nonce=$RANDOM"` to `go test` (the
-  variable need not exist) and retry until it runs.
+  package until it runs. `go build` and `go vet` were not blocked in this session. In S1.5 the
+  store package's test binary was blocked on 15+ consecutive plain retries of the same source
+  (PowerShell hit the same block, and the Postgres-tagged binary was blocked every time), while
+  other packages ran. That is evidence, not a fix: do not work around the policy (no rebuilding
+  to change the executable, no moving it). Treat a package whose tests will not run here as
+  unverified and verify it on the approved Linux runner: the CI `go` job (`go test ./cmd/...
+  ./internal/...`) and the `store` job (`make test-store` against a Postgres 15 service), both in
+  `.github/workflows/ci.yml`. `go build` and `go vet` (with and without `-tags integration`)
+  are not blocked and still type-check the tagged tests locally.
 - **Guard:** none; the relative URL is covered by every store integration test.
-- **Watch for:** a test run that fails with `Application Control` is not a test failure. Rerun it
-  before reading anything into it.
+- **Watch for:** a test run that fails with `Application Control` is not a test failure, and a
+  plain rerun sometimes passes. If it keeps failing, say so in the handoff and leave verification
+  of that package to the approved Linux runner.
 
 ### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
 
@@ -490,21 +495,32 @@
   `promoted` and `archived` for `archived`, `no_failures` and `no_triplets`, with the worker's
   metrics plus the raw `outcome`. Treatment of incomplete or unrecognized returns (no new
   statuses): an accepted `succeeded` result that is not a usable outcome fails both jobs, so none is
-  left pending. The embedding job's `metrics.reason` is `missing_output` (empty, whitespace or
-  JSON `null`), `malformed_output` (invalid JSON, valid JSON that is not an object, or a field of
-  the wrong type), `missing_outcome` (absent, null or empty) or `unsupported_outcome` (anything
-  but the four outcomes, including `done`); the finetune job's `error` is `incomplete result:
-  <code>`. The raw outcome is kept wherever it can be read (`finetune_jobs.outcome`,
-  `metrics.outcome`), worker numbers and metrics are kept only when the whole output parsed, and a
-  worker `reason` moves to `metrics.worker_reason`. A failed task, or a failed embedding job from
-  an incomplete result, records `metrics.reached_evaluating` from the embedding job's stored phase
+  left pending. The embedding job's `metrics.reason` is `missing_output` (no bytes or JSON
+  `null`), `malformed_output` (valid JSON that is not an object, a field of the wrong type, or a
+  `failures` or `triplets` outside 0..2147483647, the range of the Postgres `INTEGER` columns, so
+  the projection cannot fail on range after the completion was accepted),
+  `missing_outcome` (absent, null or empty) or `unsupported_outcome` (anything but the four
+  outcomes, including `done`); the finetune job's `error` is `incomplete result: <code>`. The
+  outcome is decoded once, from the exact `outcome` key (Go's decoder is case-insensitive, so a
+  `Outcome` key used to be able to set the status and promotion while another value was stored as
+  the raw outcome); case-variant keys are ignored. The raw outcome is kept wherever it can be read
+  (`finetune_jobs.outcome`, `metrics.outcome`), worker numbers and metrics are kept only when the
+  whole output parsed, and a worker `reason` moves to `metrics.worker_reason`. `config`, `gate`,
+  `paired` and `deltas` are opaque by design: any valid JSON is stored as sent, and a wrong-shaped
+  one is not a malformed output. Invalid JSON and whitespace-only bytes never reach the finalizer
+  through a completion: `tasks.output` is JSONB, so `CompleteTask` fails before accepting, the
+  worker gets an error and may retry, and nothing is written (the finalizer still handles such
+  bytes if a caller passes them directly). A failed task, or a failed embedding job from an
+  incomplete result, records `metrics.reached_evaluating` from the embedding job's stored phase
   before the write. The canary count counts that marker alongside the legacy `evaluating` shape.
   The gRPC server no longer parses the output or writes embedding outcomes itself.
   `UpdateEmbeddingJobOutcome` stays on the store but is no longer called by the server.
-- **Guard:** `internal/store/finalize_test.go` (planning, enum mapping, metrics; no database) and
-  `internal/store/finalize_integration_test.go` (linkage, every outcome, failed-task marker, canary
-  counts, transaction rollback, duplicate and concurrent completion, cancel, unlinked tasks, lock
-  order against cancel and phase updates), plus the server tests in `internal/grpc`.
+- **Guard:** `internal/store/finalize_test.go` (planning, enum mapping, count range, exact-key
+  outcome, opaque metrics; no database) and `internal/store/finalize_integration_test.go` (linkage,
+  every outcome, unusable results through the real completion path including out-of-range counts and
+  case-variant keys, invalid JSON rejected before acceptance, failed-task marker, canary counts,
+  transaction rollback, duplicate and concurrent completion, cancel, unlinked tasks, lock order
+  against cancel and phase updates), plus the server tests in `internal/grpc`.
 - **Watch for:** the write is still a second transaction after `CompleteTask` commits. If it
   fails (logged as `FinalizeFinetuneJob failed (non-fatal)`) the task is complete and its jobs stay
   in flight; nothing retries it. A superseded or duplicate completion never finalizes. Durable

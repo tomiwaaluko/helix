@@ -141,11 +141,27 @@ that is not a usable outcome is never left pending: both jobs become `failed`, n
 used, and `embedding_jobs.metrics.reason` carries a store-owned code (the finetune job's `error`
 is `incomplete result: <code>`):
 
-- `missing_output`: no output (empty, whitespace or JSON `null`).
-- `malformed_output`: not valid JSON, valid JSON that is not an object, or a field of the wrong
-  type. Worker numbers are not trusted and are left null; a readable `outcome` is still kept.
+- `missing_output`: no output (no bytes, or JSON `null`).
+- `malformed_output`: valid JSON that is not an object, or a field of the wrong type, or a count
+  the database cannot hold: `failures` and `triplets` must be integers from 0 to 2147483647 (a
+  Postgres `INTEGER`), so `2147483648`, `-1`, `1.5` and `1e3` are malformed; `before_recall` and
+  `after_recall` must be numbers. Worker numbers are then not trusted and are left null; a
+  readable `outcome` is still kept.
 - `missing_outcome`: an object whose `outcome` is absent, null or empty.
 - `unsupported_outcome`: any outcome other than the four above, including `done` and `failed`.
+
+The outcome is read once, from the exact lower-case `outcome` key, and that one value sets the
+status, the raw `outcome`, `metrics.outcome` and the promotion flag. Keys that differ only by case
+(`Outcome`, `Triplets`) are ignored, so `{"outcome":"archived","Outcome":"promoted"}` is
+`archived`. `config`, `gate`, `paired` and `deltas` are opaque on purpose: any valid JSON value
+(`"gate": false`, `"deltas": {}`) is stored as the worker sent it and its shape is not checked;
+only a `null` or absent `config` becomes `{}`.
+
+What can reach the finalizer: `tasks.output` is JSONB, so invalid JSON (and whitespace-only
+bytes) makes `CompleteTask` fail before it accepts anything. The worker gets an error, nothing is
+written, and the jobs stay in flight; it can retry with valid output. Only a missing output (no
+bytes, which stores a null output) and valid JSON, however it is shaped, are accepted and then
+finalized as above. The finalizer also handles invalid bytes if called directly with them.
 
 When the object is well-typed, its metrics, counts, config and artifact are still recorded, and a
 `reason` the worker sent moves to `metrics.worker_reason`. A task reported `failed` fails both jobs
