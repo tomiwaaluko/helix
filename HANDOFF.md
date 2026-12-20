@@ -5,6 +5,51 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A: absent marker under a writable ancestor stays host)
+
+**Timestamp:** 2026-12-20 03:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+326e381 Keep host behavior when the image marker is confirmed absent under a writable ancestor
+```
+```
+On branch t3/worker-model-policy
+Changes not staged for commit:
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+```
+
+**Current task:** host-compatibility finding on 1f8c776. Local only, not pushed.
+
+**What shipped:**
+- `read_image_marker` now separates confirmed absence from presence. It still opens every component with
+  no-follow, descriptor-relative from `/`. A component that does not exist (`ENOENT`) returns host immediately,
+  whatever the ancestors' owner or mode (a group-writable `/opt` on a dev box is fine). Only after the marker
+  file is open are `/`, `opt`, `helix`, `policy` checked for owner uid 0 and no group/other write, then the
+  file checks (regular, single link, owner, mode, worker not the owner, exact content), all unchanged.
+- Anything present-but-unsafe or uninspectable (`EACCES`, `ELOOP`, `ENOTDIR`, dangling symlink) raises.
+- No change to the P1 to P3 behavior, the golden schema (still `None`, checkpoints still refused) or any API.
+
+**Evidence:** Linux (WSL Ubuntu, standard-library runner): `test_model_policy.py` 135 passed, 0 skipped
+(16 new: absent marker under 0775/0777 at each level and with the tree cut short, under foreign-owned
+ancestors; present marker under each 0775 ancestor and under foreign-owned ancestors still rejected; dangling
+symlink, file-for-directory and unsearchable directory fail closed). The new host tests failed before the change
+(13 red). Mutants (no directory checks, every `OSError` treated as absent, dir owner/writable checks dropped,
+invalid marker treated as host) each fail tests. Windows: `test_model_policy*.py`, `test_embedder.py`,
+`test_reranker.py` 61 passed, 92 skipped (POSIX-only). The hook tests need `sentence_transformers`, which the
+WSL Python does not have, so they ran on Windows only. `ruff check .` and `ruff format --check` clean; `mypy
+--strict helix/` shows only the 2 pre-existing errors. Not run: full worker suite again (no non-policy code
+changed since the last full run), `make lint` (holdout checksum), Docker, network, models.
+
+**What's next:** unchanged from the entry below (Go/web lane: marker, root-owned path, non-root `USER`, offline
+env, baked models; later: golden schema, `apply_checkpoint`, artifact lock).
+
+**Open questions / gotchas:** an unreadable ancestor on a host machine (for example `/opt` mode 0700 owned by
+another user) is uninspectable and now raises; that is deliberate (not confirmed absence) but would break a
+developer box that has such a directory. Say so if that should count as absent.
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A review fixes: fixed image marker, bounded reads, finite JSON)
 
 **Timestamp:** 2026-12-20 02:20 EST

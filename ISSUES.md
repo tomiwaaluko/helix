@@ -285,6 +285,27 @@
 
 ## Environment & tooling
 
+### Host machine with a group-writable `/opt`: the image marker probe must not turn absence into an error
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A review)
+- **Symptom:** `read_image_marker` (first version, 1f8c776) raised `ModelPolicyError: 'opt' is writable by
+  group or others` on any developer machine whose `/opt` (or `/opt/helix`) was group-writable, even though
+  `/opt/helix/policy/strict` does not exist. Every `Embedder`/`Reranker` load on that host would have failed
+  instead of keeping host behavior.
+- **Root cause:** the ownership and mode checks ran on each directory while descending, before the marker was
+  known to exist.
+- **Fix:** `worker/helix/tools/model_policy.py` walks down with no-follow opens only; a missing component
+  (`ENOENT`) returns host straight away, whatever the ancestors' mode or owner. The directory checks run once
+  the marker file is open. Present but unsafe (owner, mode, links, type, content, running as the owner) or
+  uninspectable (`EACCES`, `ELOOP`, `ENOTDIR`, dangling symlink) still raises, never host.
+- **Guard:** `test_a_confirmed_absent_marker_under_a_writable_ancestor_is_host` (0775 and 0777 at every level,
+  also with the tree cut short), `..._under_foreign_owned_ancestors_is_host`,
+  `test_a_present_marker_under_a_writable_ancestor_is_still_rejected`,
+  `test_an_uninspectable_marker_path_fails_closed`, `test_a_marker_directory_that_cannot_be_searched_fails_closed`
+  (POSIX only; run on Linux).
+- **Watch for:** a trusted-looking ancestor check added back above the open of the marker; or a broad
+  `except OSError` that returns host (an unreadable path is not confirmed absence).
+
 ### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
 
 - **Date / session:** 2026-12-20, Devin (S1.7 phase A)
