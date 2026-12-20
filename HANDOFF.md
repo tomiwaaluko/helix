@@ -5,6 +5,34 @@
 
 ---
 
+## 2026-12-19 — Devin → next session (S2.4 test env fix + local dense run note)
+
+**Timestamp:** 2026-12-19 EST
+
+**Last commit / working tree** (verbatim, before this entry was committed):
+```
+4673d0b test: pin S3_ENDPOINT in the S3 checkpoint refusal test
+```
+```
+On branch t3/fix-s3-checkpoint-test
+nothing to commit, working tree clean
+```
+
+**Current task:** fix the test-only gap where `test_an_s3_checkpoint_without_an_artifact_store_is_refused` inherited `S3_ENDPOINT`. Done, branch based on origin/master 7296bf7; not pushed.
+
+**What shipped:**
+- `worker/tests/test_embedder_resolver.py`: env pinned via `monkeypatch`; parametrized absent / inherited dummy endpoint (`http://127.0.0.1:1`, no network).
+- Red/green: old test + dummy endpoint -> `EndpointConnectionError`; new test passes with endpoint exported and absent.
+- ISSUES.md + CHANGELOG.md: fix and rollout note for local dense run `99250e7c` (real Nomic/Qdrant/MinIO, 409 assertions, 0 mismatch, 40 exact ordered results, wrong-model control recall@10 0.025 vs 1.0). Counts as reported by the run owner.
+
+**Not covered by that run:** hybrid retrieval, worker/Postgres parity, training lift.
+
+**Gates:** ruff format/check clean; worker pytest 320 passed, 3 failed (`test_cli_finetune_full_loop`, two `test_finetune_worker` path tests), all three fail identically on 7296bf7 without this change (Windows path/platform). mypy --strict could not run (Application Control blocked a DLL). `check_holdout_integrity.py` and eval-final skipped by mission restriction (holdout not read). Go/web gates not run (no product change, no Docker).
+
+**Open:** the three Windows-only failures and the mypy block deserve their own issue.
+
+---
+
 ## 2026-12-17 — Devin → next session (S4.6c: dashboard Host validation)
 
 **Timestamp:** 2026-12-17 22:40 EST
