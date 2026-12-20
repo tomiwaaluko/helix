@@ -1,5 +1,25 @@
 ## Unreleased
 
+- **Fix: a finished finetune task is finalized from its stored linkage, in one transaction (S1.5).**
+  After `CompleteTask` accepts a result, `FinalizeFinetuneJob` now resolves the finetune job
+  through task -> run -> `finetune_jobs.run_id` and the embedding job through
+  `embedding_jobs.finetune_job_id`, and writes both in one short transaction (run, task, finetune
+  job, embedding job lock order, as in S1.4). Before, the embedding job was found through
+  `output_json.job_id`, which the worker controls, and the two writes were separate statements
+  that could half-apply. `finetune_jobs.status` and `.outcome` are unchanged (the raw outcome;
+  status `done` when it is empty). `embedding_jobs.status` is now always an enum value: the four
+  worker outcomes (`promoted`, `archived`, `no_failures`, `no_triplets`) map to themselves and
+  anything else, including an empty outcome, maps to `done`, so an unexpected worker string can no
+  longer fail the enum cast and leave the job in flight. A failed task fails both jobs, and the
+  embedding job's `metrics.reached_evaluating` records whether it was in the `evaluating` phase
+  (a failed task used to leave the phase in place, and the canary count read it from there). The
+  canary count now counts a failed job whose embedding job is `failed` with
+  `reached_evaluating = true`, alongside the legacy `evaluating` shape, so counts do not change
+  for existing rows. A repeat or late finalization changes nothing (a terminal finetune job and a
+  non-in-flight embedding job are left alone), a cancelled job is still refused, and a result with
+  no linked finetune job is a no-op. The write is still after the completion commits, so if it
+  fails the task stays complete and the jobs stay in flight (logged, as before); durable
+  reconciliation is S5.2. No migration, proto, REST or worker change.
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

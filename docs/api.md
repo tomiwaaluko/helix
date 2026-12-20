@@ -122,6 +122,17 @@ returns `superseded`). A checkpoint it sends afterwards is acknowledged and igno
 RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
 nor the embedding job phase changes. Neither can change any of the state above.
 
+When a worker reports a finetune task result and `CompleteTask` accepts it, the orchestrator then
+writes the finetune job and its embedding job in one short transaction. Both are found through the
+stored linkage (the task's run, `finetune_jobs.run_id`, `embedding_jobs.finetune_job_id`), never
+through `job_id` in the output. `finetune_jobs.status` is the raw outcome (`done` when empty) and
+`outcome` keeps it; `embedding_jobs.status` is the outcome when it is `promoted`, `archived`,
+`no_failures` or `no_triplets` and `done` otherwise. A failed task fails both jobs, and the
+embedding job's `metrics.reached_evaluating` says whether it had reached `evaluating`. A
+superseded completion, a cancelled job and a job already finalized are left unchanged. That write
+follows the completion's commit, so if it fails the task is complete and the jobs stay in flight
+(logged); recovery is S5.2.
+
 Failure and rollout notes:
 
 - **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST

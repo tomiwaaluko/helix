@@ -2,7 +2,6 @@ package grpcserver_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -167,65 +166,6 @@ func TestCompleteTask_StoreError_ReturnsInternal(t *testing.T) {
 	}
 }
 
-// fakeEmbeddingJobs records the metrics CompleteTask writes to embedding_jobs.
-type fakeEmbeddingJobs struct {
-	jobID   string
-	metrics []byte
-}
-
-func (f *fakeEmbeddingJobs) UpdateEmbeddingJobOutcome(_ context.Context, jobID, _ string, _ int, metricsJSON, _ []byte, _ string, _ bool) error {
-	f.jobID, f.metrics = jobID, metricsJSON
-	return nil
-}
-
-func (f *fakeEmbeddingJobs) UpdateEmbeddingJobPhase(context.Context, string, string) error {
-	return nil
-}
-
-func TestCompleteTask_FinetuneOutput_KeepsTheGateDecisionInEmbeddingJobMetrics(t *testing.T) {
-	gate := `"gate":{"passed":false,"checks":{"regression_budget":false},"hit_to_miss":[{"question_id":"q7","signature":"lexical_only"}],` +
-		`"canary_uses":6,"max_canary_uses":5,"canary_reuse_exceeded":true,"canary_sha256":"ab12"},"paired":{"sign_test_p":0.01},"deltas":[0.2,-0.1]`
-	tests := []struct {
-		name   string
-		output string
-		want   string
-	}{
-		{
-			name:   "archived by the gate",
-			output: `{"job_id":"fj-1","outcome":"archived","before_recall":0.25,"after_recall":0.3,"reason":"regression_budget",` + gate + `}`,
-			want:   `{"after":{"mean":0.3},"before":{"mean":0.25},"reason":"regression_budget",` + gate + `}`,
-		},
-		{
-			name:   "no gate ran (no failures mined)",
-			output: `{"job_id":"fj-1","outcome":"no_failures","before_recall":0,"after_recall":0}`,
-			want:   `{"after":{"mean":0},"before":{"mean":0}}`,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ej := &fakeEmbeddingJobs{}
-			srv := grpcserver.NewServer(&testutil.MockStore{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).
-				WithEmbeddingJobs(ej)
-			_, err := srv.CompleteTask(context.Background(), &helixv1.CompleteTaskRequest{
-				Result: &helixv1.TaskResult{TaskId: "task-1", Status: "succeeded", WorkerId: "w", OutputJson: []byte(tt.output)},
-			})
-			if err != nil {
-				t.Fatalf("CompleteTask: %v", err)
-			}
-			var got, want map[string]any
-			if err := json.Unmarshal(ej.metrics, &got); err != nil {
-				t.Fatalf("metrics %q: %v", ej.metrics, err)
-			}
-			if err := json.Unmarshal([]byte(tt.want), &want); err != nil {
-				t.Fatal(err)
-			}
-			if ej.jobID != "fj-1" || !reflect.DeepEqual(got, want) {
-				t.Errorf("job %q metrics\n got %s\nwant %s", ej.jobID, ej.metrics, tt.want)
-			}
-		})
-	}
-}
-
 // ── Checkpoint ────────────────────────────────────────────────────────────────
 
 func TestCheckpoint_HappyPath(t *testing.T) {
@@ -269,49 +209,155 @@ func TestCheckpoint_StoreError_ReturnsInternal(t *testing.T) {
 	}
 }
 
-// ── superseded completions ────────────────────────────────────────────────────
+// ── finalizing the linked jobs ────────────────────────────────────────────────
 
-// countingJobs counts how often the finetune and embedding finalizers run.
-type countingJobs struct{ finalized, outcomes int }
+// recordingJobs records every finalization the server asks for.
+type recordingJobs struct {
+	calls []finalizeCall
+	err   error
+}
 
-func (c *countingJobs) FinalizeFinetuneJob(context.Context, string, []byte, string) error {
-	c.finalized++
+type finalizeCall struct {
+	taskID, status string
+	output         []byte
+}
+
+func (r *recordingJobs) FinalizeFinetuneJob(_ context.Context, taskID string, output []byte, status string) error {
+	r.calls = append(r.calls, finalizeCall{taskID, status, output})
+	return r.err
+}
+
+// phaseOnlyJobs is the embedding-job side the server still uses: checkpoint phases. A completion
+// must not reach it, so any call to it from CompleteTask is a failure.
+type phaseOnlyJobs struct{ phases []string }
+
+func (p *phaseOnlyJobs) UpdateEmbeddingJobPhase(_ context.Context, taskID, phase string) error {
+	p.phases = append(p.phases, taskID+":"+phase)
 	return nil
 }
 
-func (c *countingJobs) UpdateEmbeddingJobOutcome(context.Context, string, string, int, []byte, []byte, string, bool) error {
-	c.outcomes++
-	return nil
+func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func completeRequest(taskID, status, output string) *helixv1.CompleteTaskRequest {
+	return &helixv1.CompleteTaskRequest{
+		Result: &helixv1.TaskResult{TaskId: taskID, Status: status, WorkerId: "w", OutputJson: []byte(output)},
+	}
 }
 
-func (c *countingJobs) UpdateEmbeddingJobPhase(context.Context, string, string) error { return nil }
+func disposing(disposition string) *testutil.MockStore {
+	return &testutil.MockStore{
+		CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) { return disposition, nil },
+	}
+}
+
+// The linked finetune and embedding jobs are resolved from the task, through its run, by the
+// store. The server passes the task ID and the worker's raw output and status through unchanged,
+// and never reads job_id out of the output.
+func TestCompleteTask_Accepted_FinalizesFromTheTaskAndPassesTheRawOutput(t *testing.T) {
+	jobs, phases := &recordingJobs{}, &phaseOnlyJobs{}
+	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs).WithEmbeddingJobs(phases)
+	const output = `{"job_id":"some-other-job","outcome":"mystery","triplets":4}`
+
+	resp, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", output))
+	if err != nil || resp.GetDisposition() != "accepted" {
+		t.Fatalf("CompleteTask = %v, %v; want accepted", resp, err)
+	}
+	want := []finalizeCall{{"task-1", "succeeded", []byte(output)}}
+	if !reflect.DeepEqual(jobs.calls, want) {
+		t.Errorf("finalizations = %+v, want %+v", jobs.calls, want)
+	}
+	if len(phases.phases) != 0 {
+		t.Errorf("a completion touched the checkpoint phase path: %v", phases.phases)
+	}
+}
+
+func TestCompleteTask_FailedTask_IsFinalizedAsFailed(t *testing.T) {
+	jobs := &recordingJobs{}
+	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs)
+	if _, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "failed", "")); err != nil {
+		t.Fatalf("CompleteTask: %v", err)
+	}
+	if want := []finalizeCall{{"task-1", "failed", nil}}; len(jobs.calls) != 1 || jobs.calls[0].taskID != "task-1" || jobs.calls[0].status != "failed" {
+		t.Errorf("finalizations = %+v, want %+v", jobs.calls, want)
+	}
+}
 
 // A completion the store supersedes (late result after a cancel, or a duplicate) must not run
-// the finalizers: they would overwrite the cancelled job state the store just protected.
-func TestCompleteTask_Superseded_SkipsTheJobFinalizers(t *testing.T) {
-	for _, tc := range []struct {
-		disposition string
-		wantRuns    int
-	}{{"superseded", 0}, {"accepted", 1}} {
-		t.Run(tc.disposition, func(t *testing.T) {
-			jobs := &countingJobs{}
-			ms := &testutil.MockStore{
-				CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) { return tc.disposition, nil },
+// the finalizer: it would overwrite the cancelled job state the store just protected.
+func TestCompleteTask_Superseded_SkipsTheFinalizer(t *testing.T) {
+	jobs := &recordingJobs{}
+	srv := grpcserver.NewServer(disposing("superseded"), nil, quietLogger()).WithFinetuneJobs(jobs)
+	resp, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"promoted"}`))
+	if err != nil || resp.GetDisposition() != "superseded" {
+		t.Fatalf("CompleteTask = %v, %v; want superseded", resp, err)
+	}
+	if len(jobs.calls) != 0 {
+		t.Errorf("finalizer ran for a superseded completion: %+v", jobs.calls)
+	}
+}
+
+func TestCompleteTask_DuplicateDelivery_FinalizesOnce(t *testing.T) {
+	jobs := &recordingJobs{}
+	delivered := 0
+	ms := &testutil.MockStore{
+		CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) {
+			delivered++
+			if delivered == 1 {
+				return "accepted", nil
 			}
-			srv := grpcserver.NewServer(ms, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).
-				WithFinetuneJobs(jobs).WithEmbeddingJobs(jobs)
-			resp, err := srv.CompleteTask(context.Background(), &helixv1.CompleteTaskRequest{
-				Result: &helixv1.TaskResult{
-					TaskId: "task-1", Status: "succeeded", WorkerId: "w",
-					OutputJson: []byte(`{"job_id":"fj-1","outcome":"promoted"}`),
-				},
-			})
-			if err != nil || resp.GetDisposition() != tc.disposition {
-				t.Fatalf("CompleteTask = %v, %v; want disposition %q", resp, err, tc.disposition)
-			}
-			if jobs.finalized != tc.wantRuns || jobs.outcomes != tc.wantRuns {
-				t.Errorf("finalizers ran finetune=%d embedding=%d times, want %d each", jobs.finalized, jobs.outcomes, tc.wantRuns)
-			}
-		})
+			return "superseded", nil
+		},
+	}
+	srv := grpcserver.NewServer(ms, nil, quietLogger()).WithFinetuneJobs(jobs)
+	var got []string
+	for i := 0; i < 3; i++ {
+		resp, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"archived"}`))
+		if err != nil {
+			t.Fatalf("delivery %d: %v", i, err)
+		}
+		got = append(got, resp.GetDisposition())
+	}
+	if want := []string{"accepted", "superseded", "superseded"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("dispositions = %v, want %v", got, want)
+	}
+	if len(jobs.calls) != 1 {
+		t.Errorf("finalizer ran %d times for 3 deliveries, want 1", len(jobs.calls))
+	}
+}
+
+// The task result is already committed when the linked-job write runs, so a failing write must
+// not turn an accepted completion into an RPC error (the worker would retry a task that is
+// done). Durable reconciliation of the job rows is S5.2.
+func TestCompleteTask_FinalizerFailure_StillAcceptsTheCompletion(t *testing.T) {
+	jobs := &recordingJobs{err: fmt.Errorf("db blip")}
+	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs)
+	resp, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"promoted"}`))
+	if err != nil || resp.GetDisposition() != "accepted" {
+		t.Fatalf("CompleteTask = %v, %v; want accepted with no error", resp, err)
+	}
+	if len(jobs.calls) != 1 {
+		t.Errorf("finalizer calls = %d, want 1", len(jobs.calls))
+	}
+}
+
+func TestCompleteTask_StoreError_DoesNotFinalize(t *testing.T) {
+	jobs := &recordingJobs{}
+	ms := &testutil.MockStore{
+		CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) { return "", fmt.Errorf("db gone") },
+	}
+	srv := grpcserver.NewServer(ms, nil, quietLogger()).WithFinetuneJobs(jobs)
+	if _, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"promoted"}`)); status.Code(err) != codes.Internal {
+		t.Fatalf("CompleteTask err = %v, want codes.Internal", err)
+	}
+	if len(jobs.calls) != 0 {
+		t.Errorf("finalizer ran after a failed CompleteTask: %+v", jobs.calls)
+	}
+}
+
+func TestCompleteTask_WithoutFinetuneJobs_JustAccepts(t *testing.T) {
+	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithEmbeddingJobs(&phaseOnlyJobs{})
+	resp, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"promoted"}`))
+	if err != nil || resp.GetDisposition() != "accepted" {
+		t.Fatalf("CompleteTask = %v, %v; want accepted", resp, err)
 	}
 }

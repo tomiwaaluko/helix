@@ -258,7 +258,8 @@ no gold doc was retrieved, so the other two cannot occur); the regression budget
 `gate.canary_uses` counts the candidates this canary has judged, this job included: the
 orchestrator counts earlier `finetune_jobs` with the same `eval_split` that did not end
 `no_failures`, `no_triplets` or `failed` before the gate (in-flight jobs count, and a failed job
-counts when its embedding job reached `evaluating`; creation is serialized per eval split by a
+counts when its embedding job reached `evaluating`, i.e. is still `evaluating` or is `failed` with
+`metrics.reached_evaluating = true`; creation is serialized per eval split by a
 transaction-scoped advisory lock, so jobs created at the same instant count each other), and the CLI counts earlier jobs in its SQLite store whose `gate.canary_sha256`
 matches. `canary_reuse_exceeded` is `canary_uses > max_canary_uses`, `null` when the worker got
 no count (an older orchestrator). It is a warning only and never changes `passed` or the outcome.

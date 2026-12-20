@@ -84,9 +84,10 @@
   intended: the operator curates a new canary split. Jobs that never finalize (a cancelled run, a
   failed dispatch, a dead worker) stay `pending` and keep counting. The CLI counts only jobs that
   recorded a `canary_sha256`, so its count starts at 1 on an existing `--db`.
-- **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
-  phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
-  (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
+- **Where the count runs low:** a `failed` job counts only when its linked embedding job had
+  reached `evaluating`: still `evaluating` (the shape a failure left before S1.5) or `failed` with
+  `metrics.reached_evaluating = true` (written by `FinalizeFinetuneJob` since S1.5), so a failure
+  after the gate (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
   creation is best-effort). A redelivered task that judges twice counts once. (Earlier, two jobs
   created at the same instant could share a count; S1.4 follow-up serialized creation per eval
   split with `pg_advisory_xact_lock`, see "Before deploying S1.4".)
@@ -463,6 +464,41 @@
 ---
 
 ## Pipeline / design traps
+
+### A finished finetune task was matched to its embedding job by a worker-supplied ID and could half-apply
+
+- **Date / session:** 2026-12-19, Devin (S1.5)
+- **Symptom:** `CompleteTask` finalized the finetune job through the task's run, but the embedding
+  job through `output_json.job_id`, a value the worker writes. An output naming another job (or
+  none) updated the wrong embedding row or none, and the two updates were separate statements, so
+  a failure between them left a finalized finetune job with an in-flight embedding job. An
+  outcome the `embedding_job_status` enum does not have failed the cast and was only logged,
+  stranding the embedding job in flight. A failed task left the embedding job in its last phase,
+  and the canary count relied on that phase being `evaluating`.
+- **Root cause:** finalization read its target from the payload instead of the stored linkage,
+  and wrote the two rows in two independent statements outside any transaction.
+- **Fix:** `internal/store/finalize.go`, `finetune.go`, `internal/grpc/server.go`.
+  `FinalizeFinetuneJob` runs once after an accepted completion and does everything in one short
+  transaction: lock run, task, finetune job, embedding job (the S1.4 order), find both jobs through
+  task -> run -> `finetune_jobs.run_id` -> `embedding_jobs.finetune_job_id`, write the finetune job
+  (raw outcome preserved; status unchanged from before) and the embedding job (outcome mapped to an
+  enum value, `done` for empty or unrecognised). A failed task fails both and sets
+  `embedding_jobs.metrics.reached_evaluating` from the phase the embedding job was in. The canary
+  count counts that marker alongside the legacy `evaluating` shape. The gRPC server no longer
+  parses the output or writes embedding outcomes itself. `UpdateEmbeddingJobOutcome` stays on the
+  store but is no longer called by the server.
+- **Guard:** `internal/store/finalize_test.go` (planning, enum mapping, metrics; no database) and
+  `internal/store/finalize_integration_test.go` (linkage, every outcome, failed-task marker, canary
+  counts, transaction rollback, duplicate and concurrent completion, cancel, unlinked tasks, lock
+  order against cancel and phase updates), plus the server tests in `internal/grpc`.
+- **Watch for:** the write is still a second transaction after `CompleteTask` commits. If it
+  fails (logged as `FinalizeFinetuneJob failed (non-fatal)`) the task is complete and its jobs stay
+  in flight; nothing retries it. A superseded or duplicate completion never finalizes. Durable
+  reconciliation (lease, sweeper, outbox) is S5.2. An unrecognised outcome string is stored as
+  the finetune job's `status` and `outcome` unchanged (it counts toward the canary use count like
+  any other status outside `failed`, `no_failures` and `no_triplets`), while its embedding job is
+  `done`. Finalization writes a finetune job only while its status is `pending`, `mining`,
+  `training` or `promoting`, so that status is final.
 
 ### Before deploying S1.4 (cancel correctness): rollout checklist
 
