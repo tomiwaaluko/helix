@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # Rehearsal-only images for the SBX-02 local sandbox. Not a deployment artifact: the
-# build context is the repo root and the images are tagged helix-sandbox/*:rehearsal.
+# build context is the repo root and the images are tagged helix-sandbox/*:rehearsal. The context is filtered by
+# Dockerfile.dockerignore, an allow-list that also denies .env, key and credential files.
 
 FROM golang:1.25-alpine3.22 AS gobuild
 WORKDIR /src
@@ -33,3 +34,10 @@ WORKDIR /web
 COPY --from=webbuild --chown=node:node /web ./
 USER node
 ENTRYPOINT ["node", "node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", "3000"]
+
+# The verifier is python plus the stock psql client, so the checks use a real Postgres
+# client (SCRAM and all) instead of a hand-written one.
+FROM python:3.12-slim-bookworm AS verifier
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client \
+    && rm -rf /var/lib/apt/lists/*

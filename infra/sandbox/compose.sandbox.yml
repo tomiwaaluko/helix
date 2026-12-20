@@ -8,8 +8,12 @@
 #     bind loopback inside it and nothing is reachable from the host.
 #   - qdrant, redis and minio are not needed by the read-only path and are profile-gated.
 # Every credential is required from the env file and nothing falls back to a dev default.
+# The compose project name is helix-sbx-<run id>, passed with -p by verify.py, and every
+# service, network and volume carries the io.helix.sandbox.run=<run id> label so cleanup
+# can prove a resource belongs to the run that is cleaning up.
 
-name: helix-sandbox
+x-run-label: &run-label
+  io.helix.sandbox.run: ${SANDBOX_RUN_ID:?set SANDBOX_RUN_ID in the sandbox env file}
 
 x-hardened: &hardened
   cap_drop: [ALL]
@@ -19,34 +23,52 @@ networks:
   datastores:
     driver: bridge
     internal: true
+    labels: *run-label
 
 volumes:
-  tls_edge: {}
-  tls_ca: {}
+  tls_edge:
+    labels: *run-label
+  tls_ca:
+    labels: *run-label
+  qdrant_storage:
+    labels: *run-label
+  postgres_data:
+    labels: *run-label
+  nats_data:
+    labels: *run-label
+  clickhouse_data:
+    labels: *run-label
+  minio_data:
+    labels: *run-label
 
 services:
   qdrant:
+    labels: *run-label
     profiles: ["unused"]
     ports: !reset []
     networks: [datastores]
 
   redis:
+    labels: *run-label
     profiles: ["unused"]
     ports: !reset []
     networks: [datastores]
 
   minio:
+    labels: *run-label
     profiles: ["unused"]
     ports: !reset []
     networks: [datastores]
 
   postgres:
+    labels: *run-label
     ports: !reset []
     networks: [datastores]
     environment:
       POSTGRES_PASSWORD: ${HELIX_PG_PASSWORD:?set HELIX_PG_PASSWORD in the sandbox env file}
 
   clickhouse:
+    labels: *run-label
     ports: !reset []
     networks: [datastores]
     environment:
@@ -57,6 +79,7 @@ services:
         - 'clickhouse-client --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --query "SELECT 1"'
 
   nats:
+    labels: *run-label
     ports: !reset []
     networks: [datastores]
     command: !override
@@ -71,6 +94,7 @@ services:
       - ./infra/sandbox/nats/nats.conf:/etc/nats/nats.conf:ro
 
   ns:
+    labels: *run-label
     image: alpine:3.22
     command: ["sleep", "infinity"]
     init: true
@@ -79,6 +103,7 @@ services:
     <<: *hardened
 
   orchestrator:
+    labels: *run-label
     image: helix-sandbox/orchestrator:rehearsal
     build:
       context: .
@@ -106,6 +131,7 @@ services:
     <<: *hardened
 
   web:
+    labels: *run-label
     image: helix-sandbox/web:rehearsal
     build:
       context: .
@@ -130,6 +156,7 @@ services:
     <<: *hardened
 
   edge:
+    labels: *run-label
     image: nginx:1.30-alpine
     network_mode: service:ns
     depends_on:
@@ -154,6 +181,7 @@ services:
       retries: 10
 
   tlsgen:
+    labels: *run-label
     profiles: ["tools"]
     image: alpine/openssl:3.5.4
     network_mode: none
@@ -166,8 +194,13 @@ services:
       - tls_ca:/out/ca
 
   verifier:
+    labels: *run-label
     profiles: ["verify"]
-    image: python:3.12-slim
+    image: helix-sandbox/verifier:rehearsal
+    build:
+      context: .
+      dockerfile: infra/sandbox/Dockerfile
+      target: verifier
     network_mode: service:ns
     working_dir: /sandbox
     entrypoint: ["python", "-u", "/sandbox/verify.py"]
@@ -179,6 +212,7 @@ services:
       SANDBOX_HTTPS_PORT: ${SANDBOX_HTTPS_PORT:?set SANDBOX_HTTPS_PORT in the sandbox env file}
       SANDBOX_HTTP_PORT: ${SANDBOX_HTTP_PORT:?set SANDBOX_HTTP_PORT in the sandbox env file}
       SANDBOX_EDGE_LISTEN: ${SANDBOX_EDGE_LISTEN:?set SANDBOX_EDGE_LISTEN in the sandbox env file}
+      SANDBOX_RUN_ID: ${SANDBOX_RUN_ID:?set SANDBOX_RUN_ID in the sandbox env file}
       HELIX_PG_PASSWORD: ${HELIX_PG_PASSWORD:?set HELIX_PG_PASSWORD in the sandbox env file}
       HELIX_CH_PASSWORD: ${HELIX_CH_PASSWORD:?set HELIX_CH_PASSWORD in the sandbox env file}
       HELIX_NATS_TOKEN: ${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}

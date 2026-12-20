@@ -1,29 +1,28 @@
-"""Stdlib-only datastore clients for the sandbox verifier.
+"""Datastore clients for the sandbox verifier.
 
-The verifier runs in a bare python image inside the sandbox network namespace, so it
-speaks the Postgres wire protocol (SCRAM-SHA-256 only), the ClickHouse HTTP interface
-and the NATS text protocol itself. Credentials never appear in URLs or log lines.
+Postgres goes through the stock psql client (the verifier image installs it), ClickHouse
+through its HTTP interface and NATS through the few lines of its text protocol the probe
+needs. Credentials never appear in URLs, argv or log lines.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import json
 import os
 import re
 import socket
-import struct
+import subprocess
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 
 class PgError(Exception):
-    def __init__(self, message: str, code: str = "") -> None:
-        super().__init__(message)
-        self.code = code
+    @property
+    def auth_failed(self) -> bool:
+        text = str(self).lower()
+        return "password authentication failed" in text or "no password supplied" in text
 
 
 class ChError(Exception):
@@ -32,146 +31,35 @@ class ChError(Exception):
         self.status = status
 
 
-# ── Postgres ──
+# ── Postgres through the stock psql client ──
 
 
-def _hmac(key: bytes, msg: bytes) -> bytes:
-    return hmac.new(key, msg, hashlib.sha256).digest()
+def psql_run(
+    password: str,
+    *,
+    sql: str | None = None,
+    file: str | None = None,
+    host: str = "postgres",
+    port: int = 5432,
+    user: str = "helix",
+    database: str = "helix",
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> subprocess.CompletedProcess[str]:
+    """Run psql once. The password goes only through PGPASSWORD, never argv; -w never prompts."""
+    cmd = ["psql", "-X", "-q", "-w", "-A", "-t", "-F", "|", "-v", "ON_ERROR_STOP=1"]
+    cmd += ["-h", host, "-p", str(port), "-U", user, "-d", database]
+    cmd += ["-1", "-f", file] if file else ["-c", sql or "SELECT 1"]
+    env = {"PATH": os.environ.get("PATH", ""), "PGCONNECT_TIMEOUT": "5"}
+    if password:
+        env["PGPASSWORD"] = password
+    return runner(cmd, capture_output=True, text=True, env=env, check=False, timeout=60)
 
 
-def scram_client_final(
-    password: str, client_first_bare: str, server_first: str
-) -> tuple[str, bytes]:
-    """Return (client-final message, expected server signature) for SCRAM-SHA-256."""
-    attrs = dict(part.split("=", 1) for part in server_first.split(","))
-    client_nonce = dict(part.split("=", 1) for part in client_first_bare.split(","))["r"]
-    nonce, salt, iterations = attrs["r"], base64.b64decode(attrs["s"]), int(attrs["i"])
-    if not nonce.startswith(client_nonce):
-        raise PgError("server nonce does not extend the client nonce")
-    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
-    client_key = _hmac(salted, b"Client Key")
-    stored_key = hashlib.sha256(client_key).digest()
-    without_proof = f"c=biws,r={nonce}"
-    auth_message = f"{client_first_bare},{server_first},{without_proof}".encode()
-    signature = _hmac(stored_key, auth_message)
-    proof = bytes(a ^ b for a, b in zip(client_key, signature, strict=True))
-    final = f"{without_proof},p={base64.b64encode(proof).decode()}"
-    return final, _hmac(_hmac(salted, b"Server Key"), auth_message)
-
-
-def parse_data_row(payload: bytes) -> list[str | None]:
-    (count,) = struct.unpack_from("!h", payload, 0)
-    pos = 2
-    row: list[str | None] = []
-    for _ in range(count):
-        (length,) = struct.unpack_from("!i", payload, pos)
-        pos += 4
-        if length < 0:
-            row.append(None)
-            continue
-        row.append(payload[pos : pos + length].decode())
-        pos += length
-    return row
-
-
-def parse_error(payload: bytes) -> dict[str, str]:
-    fields: dict[str, str] = {}
-    for part in payload.split(b"\x00"):
-        if part:
-            fields[part[:1].decode()] = part[1:].decode(errors="replace")
-    return fields
-
-
-class PgConn:
-    def __init__(self, sock: socket.socket) -> None:
-        self.sock = sock
-
-    def _recv_exact(self, n: int) -> bytes:
-        buf = b""
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                raise PgError("connection closed by server")
-            buf += chunk
-        return buf
-
-    def _read(self) -> tuple[bytes, bytes]:
-        kind = self._recv_exact(1)
-        (length,) = struct.unpack("!i", self._recv_exact(4))
-        return kind, self._recv_exact(length - 4)
-
-    def _send(self, kind: bytes, payload: bytes) -> None:
-        self.sock.sendall(kind + struct.pack("!i", len(payload) + 4) + payload)
-
-    def authenticate(self, user: str, database: str, password: str) -> None:
-        params = f"user\x00{user}\x00database\x00{database}\x00\x00".encode()
-        self.sock.sendall(struct.pack("!ii", len(params) + 8, 196608) + params)
-        client_nonce = base64.b64encode(os.urandom(18)).decode()
-        client_first_bare = f"n=,r={client_nonce}"
-        expected_sig = b""
-        while True:
-            kind, payload = self._read()
-            if kind == b"E":
-                err = parse_error(payload)
-                raise PgError(err.get("M", "error"), err.get("C", ""))
-            if kind == b"Z":
-                return
-            if kind != b"R":
-                continue
-            (code,) = struct.unpack_from("!i", payload, 0)
-            if code == 0:
-                continue
-            if code == 10:
-                if b"SCRAM-SHA-256\x00" not in payload:
-                    raise PgError("server offers no SCRAM-SHA-256")
-                first = f"n,,{client_first_bare}".encode()
-                body = b"SCRAM-SHA-256\x00" + struct.pack("!i", len(first)) + first
-                self._send(b"p", body)
-            elif code == 11:
-                final, expected_sig = scram_client_final(
-                    password, client_first_bare, payload[4:].decode()
-                )
-                self._send(b"p", final.encode())
-            elif code == 12:
-                verifier = dict(p.split("=", 1) for p in payload[4:].decode().split(","))["v"]
-                if not hmac.compare_digest(base64.b64decode(verifier), expected_sig):
-                    raise PgError("server signature mismatch")
-            else:
-                raise PgError(f"unsupported authentication method {code} (cleartext/md5 refused)")
-
-    def query(self, sql: str) -> list[list[str | None]]:
-        self._send(b"Q", sql.encode() + b"\x00")
-        rows: list[list[str | None]] = []
-        error: PgError | None = None
-        while True:
-            kind, payload = self._read()
-            if kind == b"D":
-                rows.append(parse_data_row(payload))
-            elif kind == b"E":
-                err = parse_error(payload)
-                error = PgError(err.get("M", "error"), err.get("C", ""))
-            elif kind == b"Z":
-                if error:
-                    raise error
-                return rows
-
-    def close(self) -> None:
-        try:
-            self._send(b"X", b"")
-        finally:
-            self.sock.close()
-
-
-def pg_connect(
-    host: str, port: int, user: str, password: str, database: str, timeout: float = 5.0
-) -> PgConn:
-    conn = PgConn(socket.create_connection((host, port), timeout=timeout))
-    try:
-        conn.authenticate(user, database, password)
-    except Exception:
-        conn.sock.close()
-        raise
-    return conn
+def psql_rows(password: str, sql: str, **kw: Any) -> list[list[str]]:
+    proc = psql_run(password, sql=sql, **kw)
+    if proc.returncode != 0:
+        raise PgError(proc.stderr.strip().splitlines()[0] if proc.stderr.strip() else "psql failed")
+    return [line.split("|") for line in proc.stdout.splitlines() if line]
 
 
 # ── SQL file splitting (shared by the Postgres-free ClickHouse seed path) ──

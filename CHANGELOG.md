@@ -8,7 +8,14 @@
   the edge bind loopback and **no port is published and no host networking is used**. The
   overlay requires every credential from a generated, gitignored env file (compose renders
   fail without them; placeholders, dev defaults and weak values are refused everywhere),
-  enables NATS auth, and disables Qdrant, Redis and MinIO. The edge refuses unknown or
+  enables NATS auth, and disables Qdrant, Redis and MinIO. Each rehearsal takes an exclusive
+  lock and gets its own env file, compose project and ownership labels, resolves and pins
+  one local Docker endpoint before any daemon call, and cleans up only its own resources
+  (`--down` and the exit trap cannot remove another run, and a cleanup failure is reported
+  and keeps the lock). The image build context is an allow-list that denies dotenv, key and
+  credential files. The verifier uses the stock `psql` client instead of a hand-written
+  Postgres client and scans every asset referenced by every exercised page. Compose
+  >= 2.24.4 is required. The edge refuses unknown or
   missing SNI at the TLS layer, answers 421 for any Host other than the canonical
   authority, redirects HTTP to a fixed origin, allows only `GET`/`HEAD`, overwrites
   forwarding headers, strips client auth, rate-limits per IP with a static-asset

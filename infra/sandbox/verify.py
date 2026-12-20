@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Helix SBX-02 local sandbox: compose wrapper, static audit, seed and live verifier.
+"""Helix SBX-02 local sandbox: ownership, compose wrapper, static audit, seed, live verifier.
 
 Host side (needs only Python and the docker CLI):
-  init-env    write .local/sandbox.env with fresh random secrets
-  compose     run `docker compose` with the one canonical project, files and env file
-  static      render the compose config and audit it; needs no Docker daemon
-  preflight   refuse to start unless the host and project state are safe
-  host-ports  snapshot which loopback ports are open on the host
-  host-audit  prove no container publishes a port and the host gained no listener
-  redact      filter stdin, masking secret values, DSN credentials and bearer tokens
+  run-acquire  take exclusive ownership of the sandbox, pin one local Docker endpoint,
+               and write this run's private env file
+  run-status   print a field of the current lock (used by --down)
+  run-cleanup  remove exactly this run's resources and surface any failure
+  compose      run `docker compose` for a run: its project, the two files, its env file,
+               the pinned endpoint
+  static       render the compose config and audit it; needs no Docker daemon
+  preflight    refuse to start unless the pinned daemon and the build context are safe
+  host-ports   snapshot which loopback ports are open on the host
+  host-audit   prove no container publishes a port and the host gained no listener
+  redact       filter stdin, masking secret values, DSN credentials and bearer tokens
 
 Container side (runs inside the sandbox network namespace through the verifier service):
-  seed        apply the ClickHouse schema and the synthetic smoke seed
-  live        run the verification phases against the edge, the app and the datastores
+  seed         apply the ClickHouse schema and the synthetic smoke seed
+  live         run the verification phases against the edge, the app and the datastores
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ import http.client
 import json
 import os
 import re
-import shutil
+import shlex
 import socket
 import ssl
 import subprocess
@@ -38,15 +42,14 @@ from pathlib import Path
 from typing import Any
 
 import audit
+import ignore
+import runstate
 import wire
+from runstate import SandboxError
 
-PROJECT = "helix-sandbox"
-COMPOSE_FILES = ("infra/compose/docker-compose.yml", "infra/sandbox/compose.sandbox.yml")
-DEFAULT_ENV_FILE = "infra/sandbox/.local/sandbox.env"
-MIN_COMPOSE = (2, 24)
 WEB_PORT, ORCH_HTTP_PORT, ORCH_GRPC_PORT = 3000, 8080, 50051
 PROBE_PORTS = (5432, 8123, 9000, 4222, 8222, 6379, 9100, 9101, 6333, 6334, 8080, 50051, 3000)
-PG_HOST, PG_USER, PG_DB = "postgres", "helix", "helix"
+PG_HOST = "postgres"
 CH_URL, CH_USER = "http://clickhouse:8123", "helix"
 NATS_HOST, NATS_PORT, NATS_MON = "nats", 4222, "http://nats:8222"
 CA_PATH = "/etc/helix-ca/ca.pem"
@@ -65,13 +68,10 @@ PG_TABLES = (
 CH_TABLES = ("spans", "retrievals", "llm_calls", "eval_events")
 RATE_BURST = 20
 PACE_SECONDS = 2.1
+STATIC_PROJECT = "helix-sbx-static"
 STACK_MARKERS = re.compile(
     r"(\bat\s+\S+\s+\(|node_modules|ECONNREFUSED|\.(ts|js|go):\d+|Error:|panic|goroutine)"
 )
-
-
-class SandboxError(Exception):
-    pass
 
 
 # ── output / evidence ──
@@ -95,7 +95,7 @@ class Recorder:
 
     def evidence(self, meta: dict[str, Any]) -> str:
         stamp = datetime.now(UTC).isoformat(timespec="seconds")
-        body = {"timestamp": stamp, "project": PROJECT, **meta, "checks": self.records}
+        body = {"timestamp": stamp, **meta, "checks": self.records}
         return "EVIDENCE " + json.dumps(body, sort_keys=True)
 
     def finish(self, label: str) -> int:
@@ -104,65 +104,54 @@ class Recorder:
         return 1 if self.failures else 0
 
 
-# ── compose wrapper: one project, one file set, one env file ──
+# ── docker and compose: one run, one project, one pinned endpoint ──
 
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def compose_args(env_file: Path | str) -> list[str]:
-    cmd = [
-        "docker",
-        "compose",
-        "-p",
-        PROJECT,
-        "--project-directory",
-        ".",
-        "--env-file",
-        str(env_file),
-    ]
-    for f in COMPOSE_FILES:
-        cmd += ["-f", f]
-    return cmd
+def local_dir() -> Path:
+    return repo_root() / "infra" / "sandbox" / ".local"
 
 
-def scrubbed_env(environ: dict[str, str] | None = None) -> dict[str, str]:
-    """Environment for docker compose: the env file is the only source of sandbox inputs."""
-    source = os.environ if environ is None else environ
-    drop = set(audit.REQUIRED_SECRETS) | set(audit.REQUIRED_SETTINGS) | {"HELIX_HOLDOUT_UNLOCK"}
-    return {
-        k: v
-        for k, v in source.items()
-        if not k.startswith(("COMPOSE_", "SANDBOX_")) and k not in drop
-    }
+def host_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """CLI-side docker commands (context resolution) with the caller's own environment."""
+    try:
+        return subprocess.run(list(cmd), capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        raise SandboxError("docker CLI not found") from None
 
 
-def docker_endpoint_errors(host: str) -> list[str]:
-    if host.startswith(("unix://", "npipe://")):
-        return []
-    return [f"docker endpoint {host!r} is not a local socket or pipe; refusing to run"]
+def pinned_runner(endpoint: str) -> runstate.Runner:
+    def run(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            list(cmd),
+            cwd=repo_root(),
+            env=runstate.pinned_env(os.environ, endpoint),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
-
-def current_docker_host() -> str:
-    explicit = os.environ.get("DOCKER_HOST", "")
-    if explicit:
-        return explicit
-    proc = subprocess.run(
-        ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.stdout.strip() or "unknown"
+    return run
 
 
 def env_file_errors(env_file: Path) -> list[str]:
     if not env_file.is_file():
-        return [f"{env_file}: not found (run `python3.12 infra/sandbox/verify.py init-env`)"]
-    return audit.validate_env(audit.parse_env(env_file.read_text())) + audit.holdout_errors(
-        os.environ
-    )
+        return [f"{env_file}: not found (it is created by `verify.py run-acquire`)"]
+    env = audit.parse_env(env_file.read_text())
+    return audit.validate_env(env) + audit.holdout_errors(os.environ)
+
+
+def project_of(env_file: Path, default: str | None = None) -> str:
+    env = audit.parse_env(env_file.read_text()) if env_file.is_file() else {}
+    run_id = env.get("SANDBOX_RUN_ID", "")
+    if audit.RUN_ID_RE.match(run_id):
+        return runstate.project_name(run_id)
+    if default is not None:
+        return default
+    raise SandboxError(f"{env_file}: SANDBOX_RUN_ID missing or malformed")
 
 
 def run_compose(
@@ -172,54 +161,82 @@ def run_compose(
     validate: bool = True,
     capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    """Run docker compose for one run. Daemon-touching commands need the run's pinned endpoint."""
     if validate:
         errors = env_file_errors(env_file)
-        if not errors and args and args[0] not in ("config", "version"):
-            errors += docker_endpoint_errors(current_docker_host())
         if errors:
             raise SandboxError("; ".join(errors))
+    needs_daemon = runstate.compose_subcommand(args) not in ("config", "version")
+    if needs_daemon:
+        endpoint = runstate.pinned_endpoint(env_file)
+        if endpoint is None:
+            raise SandboxError(
+                f"{env_file}: no ownership record; compose only runs for an acquired run"
+            )
+        env = runstate.pinned_env(os.environ, endpoint)
+    else:
+        env = runstate.scrubbed_env(os.environ)
+    project = project_of(env_file, None if validate else STATIC_PROJECT)
     return subprocess.run(
-        compose_args(env_file) + list(args),
+        runstate.compose_args(env_file, project) + list(args),
         cwd=repo_root(),
-        env=scrubbed_env(),
+        env=env,
         capture_output=capture,
         text=True,
         check=False,
     )
 
 
-# ── init-env / redact ──
-
-
-def cmd_init_env(env_file: Path, force: bool) -> int:
-    if env_file.exists() and not force:
-        raise SandboxError(f"{env_file} exists; delete it or pass --force to regenerate")
-    env_file.parent.mkdir(parents=True, exist_ok=True)
-    env_file.write_text(audit.render_env(audit.generate_env()))
-    try:
-        env_file.chmod(0o600)
-    except OSError:
-        pass
-    print(f"wrote {env_file} (fresh random secrets, gitignored)")
-    return 0
-
-
 def secret_values(env: dict[str, str]) -> list[str]:
     return [env[n] for n in audit.REQUIRED_SECRETS if env.get(n)]
 
 
-def cmd_redact(env_file: Path) -> int:
-    secrets = secret_values(audit.parse_env(env_file.read_text())) if env_file.is_file() else []
+def cmd_redact(env_file: Path | None) -> int:
+    secrets: list[str] = []
+    if env_file is not None and env_file.is_file():
+        secrets = secret_values(audit.parse_env(env_file.read_text()))
     for line in sys.stdin:
         sys.stdout.write(audit.redact(line, secrets))
     return 0
 
 
+# ── run ownership commands ──
+
+
+def cmd_run_acquire(owner_pid: int, shell: bool) -> int:
+    errors = audit.holdout_errors(os.environ)
+    if errors:
+        raise SandboxError("; ".join(errors))
+    endpoint, source = runstate.resolve_endpoint(os.environ, host_runner)
+    run = runstate.acquire(local_dir(), owner_pid, endpoint)
+    if shell:
+        print(f"RUN_ID={shlex.quote(run.run_id)}")
+        print(f"ENV_FILE={shlex.quote(run.env_file.as_posix())}")
+        print(f"RUN_TOKEN={shlex.quote(run.token)}")
+    print(f"acquired run {run.run_id} on {endpoint} ({source})", file=sys.stderr)
+    return 0
+
+
+def cmd_run_status(field_name: str) -> int:
+    lock = runstate.read_lock(local_dir())
+    if lock is not None:
+        print(lock.get(field_name, ""))
+    return 0
+
+
+def cmd_run_cleanup(run_id: str, token: str | None, owner_dead: bool) -> int:
+    local = local_dir()
+    endpoint = runstate.pinned_endpoint(local / "runs" / run_id / "sandbox.env")
+    runner = pinned_runner(endpoint) if endpoint else host_runner
+    errors = runstate.cleanup_run(local, run_id, runner, token=token, owner_dead=owner_dead)
+    for e in errors:
+        print(f"CLEANUP FAILED: {e}", file=sys.stderr)
+    if not errors:
+        print(f"cleanup complete for run {run_id}")
+    return 1 if errors else 0
+
+
 # ── static tier ──
-
-
-def parse_version(text: str) -> tuple[int, ...]:
-    return tuple(int(p) for p in re.findall(r"\d+", text)[:3])
 
 
 def render(env_file: Path, *extra: str) -> tuple[dict[str, Any] | None, str]:
@@ -232,18 +249,29 @@ def render(env_file: Path, *extra: str) -> tuple[dict[str, Any] | None, str]:
     return parsed, ""
 
 
+def check_compose_version(rec: Recorder, phase: str) -> bool:
+    try:
+        version = subprocess.run(
+            ["docker", "compose", "version", "--short"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=runstate.scrubbed_env(os.environ),
+        )
+    except FileNotFoundError:
+        return rec.check(phase, "docker CLI present", False, "install the docker CLI (compose v2)")
+    ok = version.returncode == 0 and runstate.compose_meets_minimum(version.stdout)
+    return rec.check(
+        phase, "compose >= 2.24.4 (!reset/!override)", ok, version.stdout.strip() or "not found"
+    )
+
+
 def cmd_static(env_file: Path | None) -> int:
     rec = Recorder()
     phase = "static"
     root = repo_root()
-    if shutil.which("docker") is None:
-        rec.check(phase, "docker CLI present", False, "install the docker CLI (compose v2)")
-        return rec.finish("static")
-    version = subprocess.run(
-        ["docker", "compose", "version", "--short"], capture_output=True, text=True, check=False
-    )
-    ok = version.returncode == 0 and parse_version(version.stdout) >= MIN_COMPOSE
-    if not rec.check(phase, "compose >= 2.24 (!reset/!override)", ok, version.stdout.strip()):
+    here = Path(__file__).parent
+    if not check_compose_version(rec, phase):
         return rec.finish("static")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -282,6 +310,10 @@ def cmd_static(env_file: Path | None) -> int:
             (
                 "no published ports, shared namespace, internal datastore network",
                 audit.audit_publications(all_cfg),
+            ),
+            (
+                "every service, network and volume carries the run ownership label",
+                audit.audit_run_labels(all_cfg, env["SANDBOX_RUN_ID"]),
             ),
             (
                 "no dev defaults or placeholders in the rendered config",
@@ -326,7 +358,6 @@ def cmd_static(env_file: Path | None) -> int:
                     proc.returncode != 0 and name in proc.stderr,
                 )
 
-    here = Path(__file__).parent
     errs = audit.audit_template((here / "edge" / "default.conf.template").read_text())
     rec.check(phase, "edge template directives", not errs, "; ".join(errs))
     errs = audit.scan_pack(here / "seed")
@@ -336,9 +367,16 @@ def cmd_static(env_file: Path | None) -> int:
         "Makefile": (root / "Makefile").read_text(),
     }
     errs = audit.audit_scripts(scripts)
-    rec.check(phase, "scripts use only the canonical compose wrapper", not errs, "; ".join(errs))
-    ignore = (here / ".gitignore").read_text().split()
-    rec.check(phase, "env and evidence directory are gitignored", ".local/" in ignore)
+    rec.check(phase, "scripts use only the owned-run wrapper", not errs, "; ".join(errs))
+    errs = ignore.context_leaks(root, here / "Dockerfile.dockerignore")
+    rec.check(
+        phase,
+        "no untracked file would enter the image build context",
+        not errs,
+        "; ".join(errs[:5]),
+    )
+    gitignore = (here / ".gitignore").read_text().split()
+    rec.check(phase, "env and evidence directory are gitignored", ".local/" in gitignore)
     return rec.finish("static")
 
 
@@ -354,36 +392,39 @@ def preflight_checks(env_file: Path) -> Recorder:
         return rec
     env = audit.parse_env(env_file.read_text())
     rec.secrets = secret_values(env)
-    errs = docker_endpoint_errors(current_docker_host())
-    rec.check(phase, "docker endpoint is local", not errs, "; ".join(errs))
-    info = subprocess.run(
-        ["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True, check=False
+    endpoint = runstate.pinned_endpoint(env_file)
+    local = bool(endpoint and endpoint.startswith(runstate.LOCAL_SCHEMES))
+    rec.check(phase, "run is pinned to one local docker endpoint", local, endpoint or "none")
+    if not local or endpoint is None:
+        return rec
+    check_compose_version(rec, phase)
+    errs = ignore.context_leaks(repo_root(), Path(__file__).parent / "Dockerfile.dockerignore")
+    rec.check(
+        phase,
+        "no untracked file would enter the image build context",
+        not errs,
+        "; ".join(errs[:5]),
     )
+    run = pinned_runner(endpoint)
+    info = run(["docker", "info", "--format", "{{.OSType}}"])
     rec.check(
         phase,
         "docker daemon running Linux containers",
         info.stdout.strip() == "linux",
         info.stdout.strip() or info.stderr.strip(),
     )
-    ps = run_compose(env_file, ["ps", "-a", "-q"], capture=True)
-    rec.check(
-        phase,
-        "no existing sandbox containers",
-        ps.returncode == 0 and not ps.stdout.strip(),
-        "run `make sandbox-down` first",
-    )
-    vols = subprocess.run(
-        ["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    rec.check(
-        phase,
-        "no existing sandbox volumes",
-        vols.returncode == 0 and not vols.stdout.strip(),
-        "run `make sandbox-down` first",
-    )
+    label = f"label={audit.RUN_LABEL}={env['SANDBOX_RUN_ID']}"
+    for kind, cmd in (
+        ("containers", ["ps", "-a", "-q"]),
+        ("volumes", ["volume", "ls", "-q"]),
+        ("networks", ["network", "ls", "-q"]),
+    ):
+        proc = run(["docker", *cmd, "--filter", label])
+        rec.check(
+            phase,
+            f"no pre-existing {kind} for this run id",
+            proc.returncode == 0 and not proc.stdout.strip(),
+        )
     return rec
 
 
@@ -430,6 +471,10 @@ def cmd_host_audit(env_file: Path, baseline: Path) -> int:
     phase = "host-audit"
     env = audit.parse_env(env_file.read_text())
     rec.secrets = secret_values(env)
+    endpoint = runstate.pinned_endpoint(env_file)
+    if endpoint is None:
+        raise SandboxError(f"{env_file}: no ownership record")
+    run = pinned_runner(endpoint)
     ps = run_compose(env_file, ["ps", "-a", "--format", "json"], capture=True)
     rows = parse_compose_ps(ps.stdout) if ps.returncode == 0 else []
     names = {r.get("Service") for r in rows}
@@ -451,11 +496,7 @@ def cmd_host_audit(env_file: Path, baseline: Path) -> int:
     ]
     rec.check(phase, "compose ps shows no publishers", not published, published)
     ids = [r["ID"] for r in rows]
-    inspect = (
-        subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True, check=False)
-        if ids
-        else None
-    )
+    inspect = run(["docker", "inspect", *ids]) if ids else None
     containers = json.loads(inspect.stdout) if inspect and inspect.returncode == 0 else []
     bound = [
         c["Name"]
@@ -466,6 +507,12 @@ def cmd_host_audit(env_file: Path, baseline: Path) -> int:
     rec.check(
         phase, "docker inspect shows no host port bindings", bool(containers) and not bound, bound
     )
+    unlabeled = [
+        c["Name"]
+        for c in containers
+        if c["Config"]["Labels"].get(audit.RUN_LABEL) != env["SANDBOX_RUN_ID"]
+    ]
+    rec.check(phase, "every container carries this run's ownership label", not unlabeled, unlabeled)
     bad_mode = [
         c["Name"]
         for c in containers
@@ -479,18 +526,16 @@ def cmd_host_audit(env_file: Path, baseline: Path) -> int:
         if c["HostConfig"].get("Privileged") or c["HostConfig"]["NetworkMode"] == "host"
     ]
     rec.check(phase, "no privileged or host-network container", not privileged, privileged)
-    net = subprocess.run(
+    project = runstate.project_name(env["SANDBOX_RUN_ID"])
+    net = run(
         [
             "docker",
             "network",
             "inspect",
-            f"{PROJECT}_datastores",
+            f"{project}_datastores",
             "--format",
             "{{.Internal}} {{.Driver}}",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+        ]
     )
     rec.check(
         phase,
@@ -552,10 +597,16 @@ class LiveConfig:
     def origin(self) -> str:
         return f"https://{self.authority}"
 
-    def pg(self, password: str | None = None) -> wire.PgConn:
-        return wire.pg_connect(
-            PG_HOST, 5432, PG_USER, self.pg_password if password is None else password, PG_DB
-        )
+    def pg_rows(self, sql: str, password: str | None = None) -> list[list[str]]:
+        pw = self.pg_password if password is None else password
+        return wire.psql_rows(pw, sql, host=PG_HOST)
+
+    def pg_file(self, path: Path) -> None:
+        proc = wire.psql_run(self.pg_password, file=str(path), host=PG_HOST)
+        if proc.returncode != 0:
+            raise wire.PgError(
+                proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "psql failed"
+            )
 
     def ch(
         self,
@@ -599,12 +650,8 @@ def cmd_seed(seed_dir: Path, migrations: Path) -> int:
     want = latest_migration(migrations)
 
     def migrated() -> None:
-        conn = cfg.pg()
-        try:
-            row = conn.query("SELECT max(version), bool_and(NOT dirty) FROM schema_migrations")[0]
-        finally:
-            conn.close()
-        if row[0] is None or int(row[0]) < want or row[1] != "t":
+        row = cfg.pg_rows("SELECT max(version), bool_and(NOT dirty) FROM schema_migrations")[0]
+        if not row[0] or int(row[0]) < want or row[1] != "t":
             raise RuntimeError("postgres migrations not applied yet")
 
     retry(migrated)
@@ -619,11 +666,7 @@ def cmd_seed(seed_dir: Path, migrations: Path) -> int:
 
     for stmt in wire.split_statements((seed_dir / "clickhouse.sql").read_text()):
         cfg.ch(stmt, fmt=None)
-    conn = cfg.pg()
-    try:
-        conn.query((seed_dir / "postgres.sql").read_text())
-    finally:
-        conn.close()
+    cfg.pg_file(seed_dir / "postgres.sql")
     rec.check(phase, "synthetic smoke seed applied", True)
     return rec.finish("seed")
 
@@ -755,7 +798,8 @@ class Ctx:
     manifest: dict[str, Any]
     pacer: Pacer = field(default_factory=Pacer)
     blobs: dict[str, bytes | str] = field(default_factory=dict)
-    js_names: set[str] = field(default_factory=set)
+    pages: dict[str, str] = field(default_factory=dict)
+    assets: list[str] = field(default_factory=list)
 
     @property
     def expect(self) -> dict[str, Any]:
@@ -806,20 +850,14 @@ def failed_detail(mismatches: list[str]) -> str:
 
 def phase_datastores(ctx: Ctx) -> None:
     cfg, rec, p = ctx.cfg, ctx.rec, "datastores"
-    conn = cfg.pg()
-    try:
-        who = conn.query("SELECT current_user")[0][0]
-    finally:
-        conn.close()
-    rec.check(p, "postgres accepts the generated password (SCRAM)", who == PG_USER, f"user={who}")
+    who = cfg.pg_rows("SELECT current_user")[0][0]
+    rec.check(p, "postgres accepts the generated password (SCRAM)", who == "helix", f"user={who}")
     for label, pw in (("wrong", "x" * 48), ("empty", "")):
         try:
-            cfg.pg(pw).close()
+            cfg.pg_rows("SELECT 1", password=pw)
             rec.check(p, f"postgres rejects a {label} password", False)
         except wire.PgError as e:
-            rec.check(
-                p, f"postgres rejects a {label} password", e.code == "28P01", f"sqlstate={e.code}"
-            )
+            rec.check(p, f"postgres rejects a {label} password", e.auth_failed, str(e)[:80])
     rows = cfg.ch("SELECT 1 AS one")["data"]
     rec.check(p, "clickhouse accepts the generated password", rows == [{"one": 1}])
     for label, user, pw in (
@@ -1022,11 +1060,9 @@ def find_by(rows: Any, key: str, value: str) -> dict[str, Any] | None:
     return next((r for r in rows if isinstance(r, dict) and r.get(key) == value), None)
 
 
-def phase_reads(ctx: Ctx) -> None:
-    rec, exp, m, p = ctx.rec, ctx.expect, ctx.manifest, "reads"
+def page_paths(m: dict[str, Any]) -> list[str]:
     run, ev = m["trace_run_id"], m["eval_ids"][0]
-    fj, ej = m["finetune_job_ids"][0], m["embedding_job_ids"][0]
-    for path in [
+    return [
         "/runs",
         f"/runs/{run}",
         f"/runs/{run}/trace",
@@ -1036,14 +1072,19 @@ def phase_reads(ctx: Ctx) -> None:
         "/llm-calls",
         "/finetune-jobs",
         "/embeddings",
-    ]:
+    ]
+
+
+def phase_reads(ctx: Ctx) -> None:
+    rec, exp, m, p = ctx.rec, ctx.expect, ctx.manifest, "reads"
+    run, ev = m["trace_run_id"], m["eval_ids"][0]
+    fj, ej = m["finetune_job_ids"][0], m["embedding_job_ids"][0]
+    for path in page_paths(m):
         r = ctx.edge("GET", path)
-        rec.check(
-            p,
-            f"page {path}",
-            r.status == 200 and "text/html" in (r.header("content-type") or ""),
-            f"status={r.status}",
-        )
+        ok = r.status == 200 and "text/html" in (r.header("content-type") or "")
+        rec.check(p, f"page {path}", ok, f"status={r.status}")
+        if ok:
+            ctx.pages[path] = r.text
     r = ctx.edge("HEAD", "/api/runs")
     rec.check(p, "HEAD /api/runs is not a 5xx", r.status < 500, f"status={r.status}")
 
@@ -1117,21 +1158,23 @@ def phase_clickhouse_typed(ctx: Ctx) -> None:
     rec.check(p, "clickhouse seeded row counts", counts == exp["clickhouse_counts"], counts)
 
 
+def pg_snapshot_sql() -> str:
+    parts = [
+        f"SELECT '{t}', count(*)::text, "
+        f"md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) FROM {t} x"
+        for t in PG_TABLES
+    ]
+    parts.append(
+        "SELECT 'run_status', count(*)::text, "
+        "string_agg(id::text || ':' || status::text, ',' ORDER BY id) FROM runs"
+    )
+    return " UNION ALL ".join(parts)
+
+
 def state_snapshot(cfg: LiveConfig) -> dict[str, Any]:
     snap: dict[str, Any] = {}
-    conn = cfg.pg()
-    try:
-        for t in PG_TABLES:
-            row = conn.query(
-                "SELECT count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) "
-                f"FROM {t} x"
-            )[0]
-            snap[f"pg.{t}"] = [int(row[0] or 0), row[1]]
-        snap["pg.run_status"] = [
-            r[0] for r in conn.query("SELECT id::text || ':' || status::text FROM runs ORDER BY id")
-        ]
-    finally:
-        conn.close()
+    for name, count, digest in cfg.pg_rows(pg_snapshot_sql()):
+        snap[f"pg.{name}"] = [int(count), digest]
     for t in CH_TABLES:
         snap[f"ch.{t}"] = int(cfg.ch(f"SELECT count() AS c FROM {t}")["data"][0]["c"])
     with urllib.request.urlopen(f"{NATS_MON}/jsz", timeout=5) as resp:  # noqa: S310
@@ -1195,26 +1238,33 @@ def phase_mutations(ctx: Ctx) -> None:
 
 def phase_disclosure(ctx: Ctx) -> None:
     cfg, rec, p = ctx.cfg, ctx.rec, "disclosure"
-    html = next(
-        (
-            v
-            for k, v in ctx.blobs.items()
-            if k.startswith("GET /runs [200]") and not k.endswith("headers")
-        ),
-        b"",
-    )
-    text = html.decode(errors="replace") if isinstance(html, bytes) else html
-    assets = sorted(set(re.findall(r"/_next/static/[^\"'\\ )]+\.js", text)))[:40]
-    for path in assets:
-        r = ctx.client.edge("GET", path)
-        ctx.blobs[f"js {path}"] = r.body
-        ctx.blobs[f"js {path} headers"] = "\n".join(f"{k}: {v}" for k, v in r.headers)
-        ctx.js_names.update({f"js {path}", f"js {path} headers"})
+    expected_pages = set(page_paths(ctx.manifest))
     rec.check(
         p,
-        "dashboard HTML references static chunks that were scanned",
-        bool(assets),
-        f"{len(assets)} chunks",
+        "every exercised page was captured for asset discovery",
+        set(ctx.pages) == expected_pages,
+        sorted(expected_pages - set(ctx.pages)),
+    )
+
+    def fetch(path: str) -> tuple[int, list[tuple[str, str]], bytes]:
+        resp = ctx.client.edge("GET", path)
+        return resp.status, resp.headers, resp.body
+
+    report = audit.collect_assets(ctx.pages, fetch)
+    for path, (status, headers, body) in report.fetched.items():
+        ctx.collect(f"asset {path} [{status}]", Resp(status, headers, body))
+    ctx.assets = [path for path, (status, _, _) in report.fetched.items() if status == 200]
+    rec.check(
+        p,
+        f"each of {len(ctx.pages)} pages references static assets",
+        bool(report.per_page) and all(report.per_page.values()),
+        {k: v for k, v in report.per_page.items() if not v},
+    )
+    rec.check(
+        p,
+        f"all {len(report.fetched)} referenced assets returned 200 (none skipped, no cap)",
+        not report.errors,
+        report.errors[:5],
     )
     for path in ("/.env", "/infra/sandbox/.local/sandbox.env"):
         r = ctx.edge("GET", path)
@@ -1230,7 +1280,7 @@ def phase_disclosure(ctx: Ctx) -> None:
         k for k, v in header_blobs.items() if re.search(r"(?im)^server:.*\d", str(v))
     )
     rec.check(p, "Server header carries no version", not bad_server, bad_server[:3])
-    findings = audit.scan_secrets(ctx.blobs, cfg.secrets, bearer_exempt=ctx.js_names)
+    findings = audit.scan_secrets(ctx.blobs, cfg.secrets)
     rec.check(
         p,
         f"no secret value, dev default or bearer token in {len(ctx.blobs)} collected responses",
@@ -1252,9 +1302,7 @@ def phase_ratelimit(ctx: Ctx) -> None:
         audit.expect_ratelimit(statuses, RATE_BURST),
         f"leading_200={leading} 429s={statuses.count(429)}",
     )
-    asset = next(
-        (k[3:] for k in ctx.js_names if k.startswith("js ") and not k.endswith("headers")), None
-    )
+    asset = next((a for a in ctx.assets if a.endswith(".js")), None)
     if asset:
         codes = [ctx.edge("GET", asset, limited=False, collect=False).status for _ in range(30)]
         rec.check(
@@ -1335,26 +1383,32 @@ def build_parser() -> argparse.ArgumentParser:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
-    env_default = str(Path(DEFAULT_ENV_FILE))
 
-    s = sub.add_parser("init-env")
-    s.add_argument("--env-file", default=env_default)
-    s.add_argument("--force", action="store_true")
+    s = sub.add_parser("run-acquire")
+    s.add_argument("--owner-pid", type=int, required=True)
+    s.add_argument("--shell", action="store_true")
+    s = sub.add_parser("run-status")
+    s.add_argument("--field", default="run_id")
+    s = sub.add_parser("run-cleanup")
+    s.add_argument("--run", required=True)
+    group = s.add_mutually_exclusive_group(required=True)
+    group.add_argument("--token")
+    group.add_argument("--owner-dead", action="store_true")
     s = sub.add_parser("compose")
-    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--env-file", required=True)
     s.add_argument("args", nargs=argparse.REMAINDER)
     s = sub.add_parser("static")
     s.add_argument("--env-file", default=None)
     s = sub.add_parser("preflight")
-    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--env-file", required=True)
     s = sub.add_parser("host-ports")
-    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--env-file", required=True)
     s.add_argument("--out", required=True)
     s = sub.add_parser("host-audit")
-    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--env-file", required=True)
     s.add_argument("--baseline", required=True)
     s = sub.add_parser("redact")
-    s.add_argument("--env-file", default=env_default)
+    s.add_argument("--env-file", default=None)
     s = sub.add_parser("seed")
     s.add_argument("--seed-dir", default=SEED_DIR)
     s.add_argument("--migrations", default=MIGRATIONS_DIR)
@@ -1366,20 +1420,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     ns = build_parser().parse_args(argv)
-    root = (
-        repo_root()
-        if ns.cmd
-        in ("init-env", "compose", "static", "preflight", "host-ports", "host-audit", "redact")
-        else Path.cwd()
-    )
 
     def env_path() -> Path:
         p = Path(ns.env_file)
-        return p if p.is_absolute() else root / p
+        return p if p.is_absolute() else repo_root() / p
 
     try:
-        if ns.cmd == "init-env":
-            return cmd_init_env(env_path(), ns.force)
+        if ns.cmd == "run-acquire":
+            return cmd_run_acquire(ns.owner_pid, ns.shell)
+        if ns.cmd == "run-status":
+            return cmd_run_status(ns.field)
+        if ns.cmd == "run-cleanup":
+            return cmd_run_cleanup(ns.run, ns.token, ns.owner_dead)
         if ns.cmd == "compose":
             args = ns.args[1:] if ns.args[:1] == ["--"] else ns.args
             return run_compose(env_path(), args).returncode
@@ -1392,7 +1444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ns.cmd == "host-audit":
             return cmd_host_audit(env_path(), Path(ns.baseline))
         if ns.cmd == "redact":
-            return cmd_redact(env_path())
+            return cmd_redact(env_path() if ns.env_file else None)
         if ns.cmd == "seed":
             return cmd_seed(Path(ns.seed_dir), Path(ns.migrations))
         return cmd_live(ns.phases, Path(ns.manifest))

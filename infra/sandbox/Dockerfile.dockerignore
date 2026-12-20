@@ -1,3 +1,6 @@
+# Allow-list of what the rehearsal images may see, then explicit denials for anything
+# credential-shaped. `verify.py static` and `preflight` additionally fail if an untracked
+# file would still enter the context (see ignore.py).
 *
 !go.mod
 !go.sum
@@ -6,5 +9,29 @@
 !gen/
 !migrations/
 !web/
+
 web/node_modules
 web/.next
+**/.env
+**/.env.*
+**/*.env
+**/.envrc
+**/.npmrc
+**/.yarnrc
+**/.yarnrc.yml
+**/.pnpmrc
+**/.netrc
+**/.vercel
+**/.git
+**/.aws
+**/.ssh
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.crt
+**/*credentials*
+**/*secret*
+**/*.tsbuildinfo
+**/.DS_Store
+**/coverage

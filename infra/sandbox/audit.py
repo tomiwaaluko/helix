@@ -12,9 +12,11 @@ import json
 import re
 import secrets as _secrets
 import socket
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 REQUIRED_SECRETS = ("HELIX_PG_PASSWORD", "HELIX_CH_PASSWORD", "HELIX_NATS_TOKEN", "HELIX_API_TOKEN")
 REQUIRED_SETTINGS = (
@@ -22,7 +24,10 @@ REQUIRED_SETTINGS = (
     "SANDBOX_HTTPS_PORT",
     "SANDBOX_HTTP_PORT",
     "SANDBOX_EDGE_LISTEN",
+    "SANDBOX_RUN_ID",
 )
+RUN_LABEL = "io.helix.sandbox.run"
+RUN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 DEV_DEFAULTS = frozenset({"helix", "helixhelix", "dev-token"})
 EXPECTED_SERVICES = frozenset(
     {"postgres", "clickhouse", "nats", "ns", "edge", "web", "orchestrator"}
@@ -69,6 +74,7 @@ def generate_env() -> dict[str, str]:
         "SANDBOX_HTTPS_PORT": "8443",
         "SANDBOX_HTTP_PORT": "8081",
         "SANDBOX_EDGE_LISTEN": "127.0.0.1",
+        "SANDBOX_RUN_ID": _secrets.token_hex(6),
     }
     env.update({name: _secrets.token_hex(24) for name in REQUIRED_SECRETS})
     return env
@@ -101,6 +107,8 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
         errors.append("SANDBOX_EDGE_LISTEN: must be exactly 127.0.0.1 for the rehearsal")
     if not _SERVER_NAME.fullmatch(env.get("SANDBOX_SERVER_NAME", "")):
         errors.append("SANDBOX_SERVER_NAME: must be a lowercase name under the reserved .test TLD")
+    if not RUN_ID_RE.match(env.get("SANDBOX_RUN_ID", "")):
+        errors.append("SANDBOX_RUN_ID: must be 12 lowercase hex characters")
     ports: list[int] = []
     for name in ("SANDBOX_HTTPS_PORT", "SANDBOX_HTTP_PORT"):
         raw = env.get(name, "")
@@ -205,6 +213,18 @@ def audit_publications(cfg: Mapping[str, Any]) -> list[str]:
     ds = cfg.get("networks", {}).get("datastores")
     if ds is None or ds.get("internal") is not True:
         errors.append("datastores network must exist and be internal: true")
+    return errors
+
+
+def audit_run_labels(cfg: Mapping[str, Any], run_id: str) -> list[str]:
+    errors = []
+    for kind in ("services", "networks", "volumes"):
+        for name, item in (cfg.get(kind) or {}).items():
+            labels = (item or {}).get("labels") or {}
+            if labels.get(RUN_LABEL) != run_id:
+                errors.append(
+                    f"{kind[:-1]} {name}: missing the {RUN_LABEL}={run_id} ownership label"
+                )
     return errors
 
 
@@ -360,12 +380,7 @@ def scan_pack(pack: Path) -> list[str]:
 # ── disclosure scan / redaction ──
 
 
-def scan_secrets(
-    blobs: Mapping[str, bytes | str],
-    secrets: Iterable[str],
-    bearer_exempt: Iterable[str] = (),
-) -> list[str]:
-    exempt = set(bearer_exempt)
+def scan_secrets(blobs: Mapping[str, bytes | str], secrets: Iterable[str]) -> list[str]:
     needles = [s for s in secrets if len(s) >= 8]
     findings: list[str] = []
     for name, blob in blobs.items():
@@ -375,7 +390,7 @@ def scan_secrets(
         for literal in ("dev-token", "helixhelix"):
             if literal in text:
                 findings.append(f"{name}: dev default {literal}")
-        if "Bearer " in text and name not in exempt:
+        if "Bearer " in text:
             findings.append(f"{name}: Bearer token")
     return findings
 
@@ -519,4 +534,90 @@ def audit_scripts(texts: Mapping[str, str]) -> list[str]:
         for pattern, why in _SCRIPT_FORBIDDEN:
             if pattern.search(code):
                 errors.append(f"{name}: {why}")
+        if name == "rehearse.sh":
+            errors += _audit_rehearse(code)
     return errors
+
+
+_REHEARSE_FORBIDDEN = (
+    (re.compile(r"\bsbx\s+down\b"), "removes resources outside run-cleanup"),
+    (re.compile(r"run-cleanup[^\n]*\|\|\s*true"), "swallows a cleanup failure"),
+    (re.compile(r'eval\s+"\$\('), "eval of a command substitution hides the command's failure"),
+)
+
+
+def _audit_rehearse(code: str) -> list[str]:
+    errors = [f"rehearse.sh: {why}" for pattern, why in _REHEARSE_FORBIDDEN if pattern.search(code)]
+    acquire, armed = code.find("run-acquire"), code.find("trap cleanup EXIT")
+    if acquire < 0 or armed < 0 or armed < acquire:
+        errors.append("rehearse.sh: the exit trap must be armed only after run-acquire succeeds")
+    if "run-cleanup" not in code or "CLEANUP FAILED" not in code:
+        errors.append("rehearse.sh: cleanup must go through run-cleanup and report failure")
+    if "kill -0" not in code or "--owner-dead" not in code:
+        errors.append("rehearse.sh: --down must verify the owner is gone before cleaning")
+    return errors
+
+
+# ── referenced assets ──
+
+_ASSET = re.compile(
+    r"(?:/_next/)?(static/[A-Za-z0-9_@~%+./\[\]-]*?"
+    r"\.(?:js|css|woff2?|ttf|png|jpe?g|svg|ico|webp|avif|json))(?![A-Za-z0-9_])"
+)
+_CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")\s]+)['\"]?\s*\)")
+ASSET_LIMIT = 2000
+
+FetchFn = Callable[[str], tuple[int, list[tuple[str, str]], bytes]]
+
+
+def extract_assets(text: str, base: str = "/") -> list[str]:
+    """Same-origin /_next/static/ paths referenced by a page, script list or stylesheet."""
+    found = {"/_next/" + m.group(1) for m in _ASSET.finditer(text)}
+    if base.endswith(".css"):
+        for m in _CSS_URL.finditer(text):
+            ref = m.group(1)
+            if ref.startswith(("data:", "http:", "https:", "//")):
+                continue
+            resolved = urljoin(base, ref).split("?", 1)[0].split("#", 1)[0]
+            if resolved.startswith("/_next/static/"):
+                found.add(resolved)
+    return sorted(found)
+
+
+@dataclass
+class AssetReport:
+    per_page: dict[str, int] = field(default_factory=dict)
+    fetched: dict[str, tuple[int, list[tuple[str, str]], bytes]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+
+def collect_assets(
+    pages: Mapping[str, str], fetch: FetchFn, limit: int = ASSET_LIMIT
+) -> AssetReport:
+    """Fetch every asset referenced by every page (and by fetched stylesheets), once each.
+
+    Every response is kept for scanning. A non-200 response, a page that references no
+    asset, or exceeding `limit` is an error; nothing is skipped silently.
+    """
+    report = AssetReport()
+    queue: list[str] = []
+    for page, html in sorted(pages.items()):
+        refs = extract_assets(html)
+        report.per_page[page] = len(refs)
+        if not refs:
+            report.errors.append(f"{page}: references no static assets")
+        queue += [r for r in refs if r not in queue]
+    while queue:
+        if len(report.fetched) >= limit:
+            report.errors.append(f"asset limit {limit} reached with {len(queue)} still queued")
+            break
+        path = queue.pop(0)
+        status, headers, body = fetch(path)
+        report.fetched[path] = (status, headers, body)
+        if status != 200:
+            report.errors.append(f"{path}: HTTP {status}")
+            continue
+        if path.endswith(".css"):
+            more = extract_assets(body.decode(errors="replace"), base=path)
+            queue += [r for r in more if r not in report.fetched and r not in queue]
+    return report

@@ -347,9 +347,9 @@ def test_scan_secrets_finds_values_and_literals():
     assert secrets[0] not in " ".join(found)
 
 
-def test_scan_secrets_bearer_only_where_requested():
-    blobs = {"x.js": "return 'Bearer '+t", "h": "Authorization: Bearer abc"}
-    assert audit.scan_secrets(blobs, [], bearer_exempt={"x.js"}) == ["h: Bearer token"]
+def test_scan_secrets_has_no_exemptions():
+    blobs = {"asset x.js": "return 'Bearer '+t", "h": "Authorization: Bearer abc"}
+    assert audit.scan_secrets(blobs, []) == ["asset x.js: Bearer token", "h: Bearer token"]
 
 
 def test_redact_masks_secrets_dsns_and_bearer():
@@ -460,3 +460,155 @@ def test_seed_sql_uses_relative_timestamps_only():
     for name in ("postgres.sql", "clickhouse.sql"):
         text = (HERE / "seed" / name).read_text()
         assert not re.search(r"20\d\d-\d\d-\d\d", text), f"{name} hardcodes a date"
+
+
+# ── run id and ownership labels ──
+
+
+@pytest.mark.parametrize("bad", ["", "ABCDEF123456", "abc", "g" * 12, "0" * 13])
+def test_run_id_must_be_twelve_lowercase_hex(bad):
+    env = good_env()
+    env["SANDBOX_RUN_ID"] = bad
+    assert any("SANDBOX_RUN_ID" in e for e in audit.validate_env(env))
+
+
+def test_run_label_audit_covers_services_networks_and_volumes():
+    label = {audit.RUN_LABEL: "abc123abc123"}
+    cfg = {
+        "services": {"a": {"labels": dict(label)}},
+        "networks": {"n": {"labels": dict(label)}},
+        "volumes": {"v": {"labels": dict(label)}},
+    }
+    assert audit.audit_run_labels(cfg, "abc123abc123") == []
+    for kind, name in (("services", "a"), ("networks", "n"), ("volumes", "v")):
+        broken = copy.deepcopy(cfg)
+        broken[kind][name]["labels"][audit.RUN_LABEL] = "other0000000"
+        assert any(name in e for e in audit.audit_run_labels(broken, "abc123abc123"))
+        del broken[kind][name]["labels"]
+        assert audit.audit_run_labels(broken, "abc123abc123")
+
+
+# ── referenced assets: every page, every asset, nothing skipped ──
+
+PAGE = (
+    '<script src="/_next/static/chunks/webpack-aa11.js" defer></script>'
+    '<link rel="stylesheet" href="/_next/static/css/app-bb22.css"/>'
+    '<script>self.__next_f.push([1,"[\\"static/chunks/app/runs/[id]/page-cc33.js\\"]"])</script>'
+    "<p>static text and /runs links are not assets</p>"
+)
+
+
+def test_extract_assets_finds_absolute_bare_and_bracketed_references():
+    assert audit.extract_assets(PAGE) == [
+        "/_next/static/chunks/app/runs/[id]/page-cc33.js",
+        "/_next/static/chunks/webpack-aa11.js",
+        "/_next/static/css/app-bb22.css",
+    ]
+    assert audit.extract_assets("nothing here /runs static") == []
+
+
+def test_extract_assets_resolves_relative_css_urls_only_for_stylesheets():
+    css = "a{background:url(../media/f.woff2)} b{src:url('data:font/woff2;base64,AAA')}"
+    css += " c{x:url(https://cdn.example/x.png)}"
+    assert audit.extract_assets(css, base="/_next/static/css/a.css") == [
+        "/_next/static/media/f.woff2"
+    ]
+    assert audit.extract_assets(css, base="/runs") == []
+
+
+def fake_site(responses: dict[str, tuple[int, bytes]]):
+    calls: list[str] = []
+
+    def fetch(path: str):
+        calls.append(path)
+        status, body = responses.get(path, (404, b"nope"))
+        return status, [("Content-Type", "text/plain")], body
+
+    return fetch, calls
+
+
+def test_collect_assets_fetches_every_asset_once_including_css_closure():
+    fetch, calls = fake_site(
+        {
+            "/_next/static/chunks/webpack-aa11.js": (200, b"js"),
+            "/_next/static/css/app-bb22.css": (200, b"a{x:url(../media/f.woff2)}"),
+            "/_next/static/chunks/app/runs/[id]/page-cc33.js": (200, b"js"),
+            "/_next/static/media/f.woff2": (200, b"font"),
+        }
+    )
+    report = audit.collect_assets({"/runs": PAGE, "/evals": PAGE}, fetch)
+    assert report.errors == []
+    assert sorted(calls) == sorted(set(calls)) and len(calls) == 4
+    assert set(report.fetched) == set(calls)
+    assert report.per_page == {"/evals": 3, "/runs": 3}
+    assert report.fetched["/_next/static/media/f.woff2"][2] == b"font"
+
+
+def test_collect_assets_reports_non_200_and_empty_pages_loudly():
+    fetch, _ = fake_site({"/_next/static/chunks/webpack-aa11.js": (200, b"js")})
+    report = audit.collect_assets({"/runs": PAGE, "/blank": "<p>no assets</p>"}, fetch)
+    assert any("/blank: references no static assets" in e for e in report.errors)
+    assert any("css/app-bb22.css: HTTP 404" in e for e in report.errors)
+    assert any("page-cc33.js: HTTP 404" in e for e in report.errors)
+    assert len(report.fetched) == 3, "failed responses are still kept for scanning"
+
+
+def test_collect_assets_limit_is_an_error_not_a_silent_cap():
+    page = "".join(f'<script src="/_next/static/chunks/c{i}.js"></script>' for i in range(10))
+    fetch, calls = fake_site({f"/_next/static/chunks/c{i}.js": (200, b"") for i in range(10)})
+    report = audit.collect_assets({"/runs": page}, fetch, limit=4)
+    assert len(calls) == 4
+    assert any("asset limit 4 reached" in e for e in report.errors)
+    unlimited = audit.collect_assets({"/runs": page}, fetch)
+    assert unlimited.errors == [] and len(unlimited.fetched) == 10
+
+
+def test_a_secret_in_a_fetched_asset_is_found_and_never_exempt():
+    secret = "k" * 48
+    fetch, _ = fake_site({"/_next/static/chunks/a.js": (200, f"var t='{secret}'".encode())})
+    report = audit.collect_assets(
+        {"/runs": '<script src="/_next/static/chunks/a.js"></script>'}, fetch
+    )
+    blobs = {p: body for p, (_, _, body) in report.fetched.items()}
+    assert audit.scan_secrets(blobs, [secret]) == ["/_next/static/chunks/a.js: secret value"]
+
+
+# ── rehearse.sh guards ──
+
+
+def rehearse() -> str:
+    return (HERE / "rehearse.sh").read_text()
+
+
+def test_shipped_rehearse_script_passes_the_ownership_audit():
+    assert audit.audit_scripts({"rehearse.sh": rehearse()}) == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("trap cleanup EXIT\n", "trap cleanup EXIT\n  sbx down -v\n"),
+        ('eval "$ACQUIRED"', 'eval "$("${VERIFY[@]}" run-acquire --owner-pid "$$" --shell)"'),
+        ("kill -0", "true #"),
+        ("--owner-dead", "--force"),
+        ("CLEANUP FAILED", "cleanup problem"),
+    ],
+)
+def test_rehearse_audit_catches_regressions(old, new):
+    text = rehearse()
+    assert old in text, f"rehearse.sh lost the expected line {old!r}"
+    assert audit.audit_scripts({"rehearse.sh": text.replace(old, new, 1)})
+
+
+def test_rehearse_audit_requires_trap_after_acquire():
+    text = rehearse()
+    moved = "trap cleanup EXIT\n" + text.replace("trap cleanup EXIT\n", "", 1)
+    assert any("armed only after" in e for e in audit.audit_scripts({"rehearse.sh": moved}))
+
+
+def test_rehearse_audit_flags_swallowed_cleanup_failure():
+    text = rehearse().replace(
+        'elif ! "${VERIFY[@]}" run-cleanup --run "$RUN_ID" --token "$RUN_TOKEN"; then',
+        'elif "${VERIFY[@]}" run-cleanup --run "$RUN_ID" --token "$RUN_TOKEN" || true; then',
+    )
+    assert any("swallows" in e for e in audit.audit_scripts({"rehearse.sh": text}))

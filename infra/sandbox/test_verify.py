@@ -10,6 +10,7 @@ from pathlib import Path
 
 import audit
 import pytest
+import runstate
 import verify
 
 HERE = Path(__file__).parent
@@ -27,36 +28,15 @@ HAS_COMPOSE = (
 
 
 def test_compose_args_are_canonical():
-    assert verify.compose_args("/x/sandbox.env") == [
-        "docker", "compose", "-p", "helix-sandbox", "--project-directory", ".",
+    assert runstate.compose_args("/x/sandbox.env", "helix-sbx-abc123abc123") == [
+        "docker", "compose", "-p", "helix-sbx-abc123abc123", "--project-directory", ".",
         "--env-file", "/x/sandbox.env",
         "-f", "infra/compose/docker-compose.yml", "-f", "infra/sandbox/compose.sandbox.yml",
     ]  # fmt: skip
 
 
-def test_scrubbed_env_drops_compose_and_sandbox_inputs():
-    src = {
-        "PATH": "/bin", "HOME": "/h", "DOCKER_HOST": "npipe:////./pipe/x",
-        "COMPOSE_FILE": "evil.yml", "COMPOSE_PROFILES": "unused", "COMPOSE_PROJECT_NAME": "other",
-        "HELIX_PG_PASSWORD": "stale", "SANDBOX_EDGE_LISTEN": "0.0.0.0", "HELIX_HOLDOUT_UNLOCK": "1",
-    }  # fmt: skip
-    assert verify.scrubbed_env(src) == {
-        "PATH": "/bin",
-        "HOME": "/h",
-        "DOCKER_HOST": "npipe:////./pipe/x",
-    }
-
-
-@pytest.mark.parametrize(
-    "host", ["unix:///var/run/docker.sock", "npipe:////./pipe/dockerDesktopLinuxEngine"]
-)
-def test_local_docker_endpoints_accepted(host):
-    assert verify.docker_endpoint_errors(host) == []
-
-
-@pytest.mark.parametrize("host", ["tcp://10.0.0.5:2375", "ssh://user@vps", "unknown", ""])
-def test_remote_docker_endpoints_refused(host):
-    assert verify.docker_endpoint_errors(host)
+def acquire_run(tmp_path, endpoint="unix:///d.sock"):
+    return runstate.acquire(tmp_path / ".local", 1234, endpoint)
 
 
 def test_run_compose_refuses_placeholder_env_without_calling_docker(tmp_path, monkeypatch):
@@ -82,9 +62,18 @@ def test_run_compose_refuses_holdout_unlock(tmp_path, monkeypatch):
         verify.run_compose(env_file, ["config"])
 
 
-def test_run_compose_uses_scrubbed_env_and_repo_root(tmp_path, monkeypatch):
+def test_run_compose_needs_an_ownership_record_before_any_daemon_command(tmp_path, monkeypatch):
+    called = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: called.append(a) or None)
     env_file = tmp_path / "sandbox.env"
     env_file.write_text(audit.render_env(audit.generate_env()))
+    with pytest.raises(verify.SandboxError, match="ownership record"):
+        verify.run_compose(env_file, ["up", "-d"])
+    assert called == []
+
+
+def test_run_compose_pins_the_endpoint_and_scopes_to_the_run_project(tmp_path, monkeypatch):
+    run = acquire_run(tmp_path, endpoint="npipe:////./pipe/dockerDesktopLinuxEngine")
     seen = {}
 
     def fake_run(cmd, **kw):
@@ -92,29 +81,87 @@ def test_run_compose_uses_scrubbed_env_and_repo_root(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("DOCKER_HOST", "tcp://evil:2375")
+    monkeypatch.setenv("DOCKER_CONTEXT", "remote")
     monkeypatch.setenv("COMPOSE_FILE", "evil.yml")
     monkeypatch.setenv("HELIX_PG_PASSWORD", "stale-shell-value")
-    verify.run_compose(env_file, ["config", "--quiet"])
-    assert seen["cmd"][:4] == ["docker", "compose", "-p", "helix-sandbox"]
+    verify.run_compose(run.env_file, ["up", "-d"])
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("-p") + 1] == runstate.project_name(run.run_id)
     assert seen["cwd"] == verify.repo_root()
-    assert "COMPOSE_FILE" not in seen["env"] and "HELIX_PG_PASSWORD" not in seen["env"]
+    assert seen["env"]["DOCKER_HOST"] == "npipe:////./pipe/dockerDesktopLinuxEngine"
+    for gone in ("DOCKER_CONTEXT", "COMPOSE_FILE", "HELIX_PG_PASSWORD"):
+        assert gone not in seen["env"]
 
 
-# ── init-env / redact ──
+def test_render_commands_run_under_the_run_project(tmp_path, monkeypatch):
+    env_file = tmp_path / "sandbox.env"
+    env_file.write_text(audit.render_env(audit.generate_env()))
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(cmd=cmd, **kw)
+        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("DOCKER_HOST", "tcp://evil:2375")
+    verify.render(env_file)
+    assert seen["cmd"][seen["cmd"].index("-p") + 1] == runstate.project_name(
+        audit.parse_env(env_file.read_text())["SANDBOX_RUN_ID"]
+    )
+    assert seen["cmd"][-3:] == ["config", "--format", "json"]
 
 
-def test_init_env_writes_valid_env_and_never_overwrites(tmp_path, capsys):
-    target = tmp_path / ".local" / "sandbox.env"
-    assert verify.cmd_init_env(target, force=False) == 0
-    env = audit.parse_env(target.read_text())
-    assert audit.validate_env(env) == []
-    assert env["HELIX_PG_PASSWORD"] not in capsys.readouterr().out
-    first = target.read_text()
-    with pytest.raises(verify.SandboxError):
-        verify.cmd_init_env(target, force=False)
-    assert target.read_text() == first
-    verify.cmd_init_env(target, force=True)
-    assert target.read_text() != first
+# ── run-acquire / run-cleanup commands ──
+
+
+def test_acquire_rejects_a_remote_endpoint_before_creating_any_state(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(verify, "local_dir", lambda: tmp_path / ".local")
+    monkeypatch.setattr(
+        verify,
+        "host_runner",
+        lambda cmd: subprocess.CompletedProcess(
+            cmd, 0, "ssh://root@vps\n" if "inspect" in cmd else "prod\n", ""
+        ),
+    )
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    with pytest.raises(verify.SandboxError, match="not a local"):
+        verify.cmd_run_acquire(1, shell=True)
+    assert not (tmp_path / ".local").exists()
+    assert capsys.readouterr().out == ""
+
+
+def test_acquire_prints_shell_assignments_with_a_posix_env_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(verify, "local_dir", lambda: tmp_path / ".local")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///d.sock")
+    monkeypatch.delenv("HELIX_HOLDOUT_UNLOCK", raising=False)
+    assert verify.cmd_run_acquire(77, shell=True) == 0
+    lines = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    assert set(lines) == {"RUN_ID", "ENV_FILE", "RUN_TOKEN"}
+    assert "\\" not in lines["ENV_FILE"] and lines["ENV_FILE"].endswith("/sandbox.env")
+    with pytest.raises(verify.SandboxError, match=lines["RUN_ID"]):
+        verify.cmd_run_acquire(78, shell=True)
+
+
+def test_acquire_refuses_when_the_holdout_is_unlocked(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify, "local_dir", lambda: tmp_path / ".local")
+    monkeypatch.setenv("HELIX_HOLDOUT_UNLOCK", "1")
+    with pytest.raises(verify.SandboxError, match="HOLDOUT"):
+        verify.cmd_run_acquire(1, shell=False)
+    assert not (tmp_path / ".local").exists()
+
+
+def test_cleanup_command_surfaces_failure_in_its_exit_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(verify, "local_dir", lambda: tmp_path / ".local")
+    run = acquire_run(tmp_path)
+    monkeypatch.setattr(
+        verify,
+        "pinned_runner",
+        lambda endpoint: lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "daemon gone"),
+    )
+    assert verify.cmd_run_cleanup(run.run_id, run.token, False) == 1
+    assert "CLEANUP FAILED" in capsys.readouterr().err
+    assert runstate.read_lock(tmp_path / ".local")["run_id"] == run.run_id
 
 
 def test_redact_filter_masks_secrets(tmp_path, monkeypatch, capsys):
@@ -123,7 +170,7 @@ def test_redact_filter_masks_secrets(tmp_path, monkeypatch, capsys):
     env = audit.generate_env()
     env_file = tmp_path / "e.env"
     env_file.write_text(audit.render_env(env))
-    line = f'{{"clickhouse_url":"clickhouse://helix:{env["HELIX_CH_PASSWORD"]}@clickhouse:9000/default"}}\n'
+    line = f'{{"u":"clickhouse://helix:{env["HELIX_CH_PASSWORD"]}@clickhouse:9000/default"}}\n'
     monkeypatch.setattr("sys.stdin", io.StringIO(line))
     verify.cmd_redact(env_file)
     out = capsys.readouterr().out
@@ -197,14 +244,14 @@ def test_shipped_scripts_pass_the_script_audit():
     ],
 )
 def test_script_audit_flags_bypasses(line):
-    assert audit.audit_scripts({"rehearse.sh": f"python verify.py compose\n{line}\n"})
+    assert audit.audit_scripts({"other.sh": f"python verify.py compose\n{line}\n"})
     makefile = f"sandbox-x:\n\tbash infra/sandbox/rehearse.sh\n\t{line}\n"
     assert audit.audit_scripts({"Makefile": makefile})
 
 
 def test_script_audit_ignores_comments_and_other_make_targets():
     sh = "# docker compose is wrapped by verify.py\npython infra/sandbox/verify.py compose\n"
-    assert audit.audit_scripts({"rehearse.sh": sh}) == []
+    assert audit.audit_scripts({"other.sh": sh}) == []
     makefile = (
         "dev:\n\tdocker compose up -d\n"
         "sandbox-check:\n\tpython3.12 infra/sandbox/verify.py static\n"
@@ -366,13 +413,9 @@ def test_client_rejects_a_certificate_for_the_wrong_name(fake_edge):
         client.edge("GET", "/", sni="evil.example")
 
 
-def test_files_mounted_into_containers_use_lf_endings():
-    mounted = [
-        HERE / "tlsgen.sh",
-        HERE / "rehearse.sh",
-        HERE / "nats" / "nats.conf",
-        HERE / "edge" / "default.conf.template",
-        HERE / "Dockerfile",
-    ]
-    for path in mounted:
-        assert b"\r" not in path.read_bytes(), f"{path.name} has CR line endings"
+def test_every_sandbox_text_file_uses_lf_endings():
+    skip = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".local"}
+    files = [p for p in HERE.rglob("*") if p.is_file() and not skip & set(p.parts)]
+    assert files
+    crlf = [p.relative_to(HERE).as_posix() for p in files if b"\r" in p.read_bytes()]
+    assert crlf == [], f"CR line endings break bind-mounted scripts and templates: {crlf}"

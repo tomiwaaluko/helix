@@ -45,7 +45,49 @@
   tests render the base compose alone and assert the same audit fails on it, and that scripts
   calling `docker compose` directly are rejected.
 - **Watch for:** a new service added to the overlay or base file; the static audit covers it,
-  but only if it runs against a compose version that supports `!reset` (>= 2.24).
+  but only if it runs against a compose version that supports `!reset` and `!override` (>= 2.24.4; the first draft said 2.24).
+
+### One fixed project name let a second run or `--down` delete the first run's stack
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** (design review, not observed) `rehearse.sh --down` and the exit trap ran `compose
+  down -v` on the fixed project `helix-sandbox`, with `|| true` hiding failures, so a second
+  invocation or a stale trap could remove a live run's volumes and cleanup failures were silent.
+- **Root cause:** ownership was implied by a shared project name instead of being held and proven.
+- **Fix:** `runstate.py`: exclusive `O_EXCL` lock, per-run env file, unique project
+  `helix-sbx-<run id>`, `io.helix.sandbox.run` labels, token-gated cleanup that refuses foreign
+  resources, verifies nothing is left and keeps the lock on failure. The Docker endpoint is
+  resolved once, required to be local, and pinned for every later call.
+- **Guard:** `test_runstate.py` (concurrent acquire, wrong token, foreign resources, failed down,
+  leftovers, retry, endpoint precedence and rejection before any daemon call) and the
+  `rehearse.sh` audit in `verify.py static`.
+- **Watch for:** any new script that calls docker or compose directly instead of through
+  `verify.py compose` and `run-cleanup`.
+
+### An allow-listed build context still shipped untracked dotenv files
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** `Dockerfile.dockerignore` re-included all of `web/`, so an untracked `web/.env.local`
+  or `.npmrc` would have been sent to the daemon and copied into the dashboard build stage.
+- **Fix:** explicit denials for `.env*`, `.npmrc`, keys, certificates and credential names, plus
+  `ignore.context_leaks`, which fails `static` and `preflight` if any untracked path would still
+  enter the context.
+- **Guard:** `test_context.py` models the ignore rules and builds a throwaway git repo with stray
+  files; the rules are an offline model of Docker's matcher, not Docker itself.
+
+### Aggregate lint opens the holdout file
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** while verifying sandbox work I ran `scripts/check_holdout_integrity.py` (the
+  holdout step of `make lint`), which reads and hashes the sequestered holdout file, against an
+  explicit no-holdout brief.
+- **Root cause:** `make lint` bundles the holdout checksum with unrelated linters, so "run lint"
+  is not safe under a no-holdout constraint.
+- **Fix:** none needed in code. Sandbox work is checked with `pytest`, `ruff` and `mypy` on
+  `infra/sandbox` only; nothing in `infra/sandbox` reads or hashes the holdout (it only refuses
+  `HELIX_HOLDOUT_UNLOCK` and rejects packs that mention it).
+- **Watch for:** do not run `make lint`, `make eval-final` or the holdout checker when a task
+  forbids opening the holdout; run the component linters directly.
 
 ---
 

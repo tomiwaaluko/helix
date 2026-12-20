@@ -1,45 +1,14 @@
 """Unit tests for the stdlib datastore clients. Loopback fakes only, no Docker."""
 
-import base64
 import http.server
 import json
 import socket
-import struct
+import subprocess
 import threading
 from pathlib import Path
 
 import pytest
 import wire
-
-
-def test_scram_matches_rfc7677_vector():
-    client_first_bare = "n=user,r=rOprNGfwEbeRWgbNEkqO"
-    server_first = (
-        "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
-    )
-    final, expected_sig = wire.scram_client_final("pencil", client_first_bare, server_first)
-    assert final == (
-        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
-        "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
-    )
-    assert base64.b64encode(expected_sig).decode() == "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
-
-
-def test_scram_rejects_server_nonce_not_extending_client_nonce():
-    with pytest.raises(wire.PgError):
-        wire.scram_client_final("pw", "n=,r=abc", "r=zzz,s=c2FsdA==,i=4096")
-
-
-def test_parse_data_row_and_error_fields():
-    payload = struct.pack("!h", 3) + struct.pack("!i", 2) + b"ab" + struct.pack("!i", -1)
-    payload += struct.pack("!i", 0)
-    assert wire.parse_data_row(payload) == ["ab", None, ""]
-    err = b"SFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00"
-    assert wire.parse_error(err) == {
-        "S": "FATAL",
-        "C": "28P01",
-        "M": "password authentication failed",
-    }
 
 
 def test_split_statements_handles_comments_and_trailing():
@@ -150,137 +119,64 @@ def test_clickhouse_query_sends_creds_in_headers_not_url():
         srv.shutdown()
 
 
-# ── Postgres framing against a fake SCRAM-SHA-256 server ──
+# ── Postgres through psql ──
 
 
-def _recv_exact(conn: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = conn.recv(n - len(buf))
-        if not chunk:
-            raise OSError("closed")
-        buf += chunk
-    return buf
+class FakePsql:
+    def __init__(self, stdout="", stderr="", rc=0):
+        self.calls = []
+        self.result = subprocess.CompletedProcess([], rc, stdout, stderr)
+
+    def __call__(self, cmd, **kw):
+        self.calls.append((cmd, kw))
+        return self.result
 
 
-def _msg(kind: bytes, payload: bytes) -> bytes:
-    return kind + struct.pack("!i", len(payload) + 4) + payload
+def test_psql_password_travels_only_in_the_environment():
+    fake = FakePsql("helix\n")
+    wire.psql_run("s3cret-value", sql="SELECT current_user", runner=fake)
+    cmd, kw = fake.calls[0]
+    assert "s3cret-value" not in " ".join(cmd)
+    assert kw["env"]["PGPASSWORD"] == "s3cret-value"
+    assert {"-w", "-X", "ON_ERROR_STOP=1", "postgres", "helix"} <= set(cmd)
+    assert set(kw["env"]) <= {"PATH", "PGPASSWORD", "PGCONNECT_TIMEOUT"}
 
 
-def serve_pg(password: str, results: dict[str, list[list[str]]] | None = None):
-    import hashlib
-    import hmac
-    import os
-
-    results = results or {}
-    salt, iters = os.urandom(16), 4096
-    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iters)
-    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
-    stored_key = hashlib.sha256(client_key).digest()
-    server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(4)
-    startups: list[dict[str, str]] = []
-
-    def handle(conn: socket.socket) -> None:
-        try:
-            (length,) = struct.unpack("!i", _recv_exact(conn, 4))
-            body = _recv_exact(conn, length - 4)
-            fields = body[4:].split(b"\x00")
-            startups.append({fields[i].decode(): fields[i + 1].decode() for i in range(0, 4, 2)})
-            conn.sendall(_msg(b"R", struct.pack("!i", 10) + b"SCRAM-SHA-256\x00\x00"))
-            kind = _recv_exact(conn, 1)
-            (length,) = struct.unpack("!i", _recv_exact(conn, 4))
-            body = _recv_exact(conn, length - 4)
-            assert kind == b"p"
-            mech, rest = body.split(b"\x00", 1)
-            assert mech == b"SCRAM-SHA-256"
-            (dlen,) = struct.unpack("!i", rest[:4])
-            first = rest[4 : 4 + dlen].decode()
-            assert first.startswith("n,,")
-            bare = first[3:]
-            client_nonce = dict(p.split("=", 1) for p in bare.split(","))["r"]
-            nonce = client_nonce + "serverpart"
-            server_first = f"r={nonce},s={base64.b64encode(salt).decode()},i={iters}"
-            conn.sendall(_msg(b"R", struct.pack("!i", 11) + server_first.encode()))
-            _recv_exact(conn, 1)
-            (length,) = struct.unpack("!i", _recv_exact(conn, 4))
-            final = _recv_exact(conn, length - 4).decode()
-            attrs = dict(p.split("=", 1) for p in final.split(","))
-            without_proof = final.rsplit(",p=", 1)[0]
-            auth_message = f"{bare},{server_first},{without_proof}".encode()
-            sig = hmac.new(stored_key, auth_message, hashlib.sha256).digest()
-            proof = base64.b64decode(attrs["p"])
-            recovered = bytes(a ^ b for a, b in zip(proof, sig, strict=True))
-            if hashlib.sha256(recovered).digest() != stored_key:
-                err = b"SFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00"
-                conn.sendall(_msg(b"E", err))
-                return
-            v = base64.b64encode(hmac.new(server_key, auth_message, hashlib.sha256).digest())
-            conn.sendall(_msg(b"R", struct.pack("!i", 12) + b"v=" + v))
-            conn.sendall(_msg(b"R", struct.pack("!i", 0)))
-            conn.sendall(_msg(b"S", b"server_version\x0015.0\x00"))
-            conn.sendall(_msg(b"Z", b"I"))
-            while True:
-                kind = _recv_exact(conn, 1)
-                (length,) = struct.unpack("!i", _recv_exact(conn, 4))
-                body = _recv_exact(conn, length - 4)
-                if kind == b"X":
-                    return
-                sql = body.rstrip(b"\x00").decode()
-                if sql == "BOOM":
-                    conn.sendall(_msg(b"E", b"SERROR\x00C42P01\x00Mno such table\x00\x00"))
-                else:
-                    for row in results.get(sql, []):
-                        payload = struct.pack("!h", len(row))
-                        for col in row:
-                            payload += struct.pack("!i", len(col)) + col.encode()
-                        conn.sendall(_msg(b"D", payload))
-                    conn.sendall(_msg(b"C", b"SELECT\x00"))
-                conn.sendall(_msg(b"Z", b"I"))
-        except (OSError, AssertionError):
-            return
-        finally:
-            conn.close()
-
-    def loop() -> None:
-        while True:
-            try:
-                conn, _ = srv.accept()
-            except OSError:
-                return
-            threading.Thread(target=handle, args=(conn,), daemon=True).start()
-
-    threading.Thread(target=loop, daemon=True).start()
-    return srv, startups
+def test_psql_never_prompts_and_omits_empty_password():
+    fake = FakePsql()
+    wire.psql_run("", sql="SELECT 1", runner=fake)
+    cmd, kw = fake.calls[0]
+    assert "-w" in cmd and "PGPASSWORD" not in kw["env"]
 
 
-def test_pg_client_authenticates_and_queries_against_scram_server():
-    srv, startups = serve_pg("correct-horse", {"SELECT 1": [["1"], ["2"]]})
-    port = srv.getsockname()[1]
-    try:
-        conn = wire.pg_connect("127.0.0.1", port, "helix", "correct-horse", "helix")
-        assert conn.query("SELECT 1") == [["1"], ["2"]]
-        with pytest.raises(wire.PgError) as exc:
-            conn.query("BOOM")
-        assert exc.value.code == "42P01"
-        assert conn.query("SELECT 1") == [["1"], ["2"]]
-        conn.close()
-        assert startups[0] == {"user": "helix", "database": "helix"}
-    finally:
-        srv.close()
+def test_psql_file_mode_is_one_transaction_that_stops_on_error():
+    fake = FakePsql()
+    wire.psql_run("pw", file="/sandbox/seed/postgres.sql", runner=fake)
+    cmd, _ = fake.calls[0]
+    assert cmd[cmd.index("-1") :][:3] == ["-1", "-f", "/sandbox/seed/postgres.sql"]
+    assert "ON_ERROR_STOP=1" in cmd
 
 
-@pytest.mark.parametrize("password", ["wrong", ""])
-def test_pg_client_reports_28p01_for_bad_password(password):
-    srv, _ = serve_pg("correct-horse")
-    try:
-        with pytest.raises(wire.PgError) as exc:
-            wire.pg_connect("127.0.0.1", srv.getsockname()[1], "helix", password, "helix")
-        assert exc.value.code == "28P01"
-    finally:
-        srv.close()
+def test_psql_rows_parses_and_maps_errors():
+    fake = FakePsql("a|1\nb|2\n")
+    assert wire.psql_rows("pw", "SELECT 1", runner=fake) == [["a", "1"], ["b", "2"]]
+    bad = FakePsql(
+        stderr='FATAL:  password authentication failed for user "helix"\n',
+        rc=2,
+    )
+    with pytest.raises(wire.PgError) as exc:
+        wire.psql_rows("wrong", "SELECT 1", runner=bad)
+    assert exc.value.auth_failed
+    nopw = FakePsql(
+        stderr="psql: error: connection failed: fe_sendauth: no password supplied\n", rc=2
+    )
+    with pytest.raises(wire.PgError) as exc:
+        wire.psql_rows("", "SELECT 1", runner=nopw)
+    assert exc.value.auth_failed
+    other = FakePsql(stderr='ERROR:  relation "x" does not exist\n', rc=3)
+    with pytest.raises(wire.PgError) as exc:
+        wire.psql_rows("pw", "SELECT 1", runner=other)
+    assert not exc.value.auth_failed
 
 
 def test_real_sql_files_split_into_expected_statements():

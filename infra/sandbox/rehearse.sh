@@ -1,73 +1,103 @@
 #!/usr/bin/env bash
 # SBX-02 local rehearsal of the read-only sandbox edge.
 #
-#   bash infra/sandbox/rehearse.sh           run, then tear the stack down
-#   bash infra/sandbox/rehearse.sh --keep    run and leave the stack up for inspection
-#   bash infra/sandbox/rehearse.sh --down    remove this project's containers, networks, volumes
+#   bash infra/sandbox/rehearse.sh                 run, then remove this run's resources
+#   bash infra/sandbox/rehearse.sh --keep          run and leave the stack up for inspection
+#   bash infra/sandbox/rehearse.sh --down [--run ID]
+#                                                  remove the resources of a finished, kept or
+#                                                  crashed run; refuses a run that is still active
 #
 # Needs Docker Desktop with Linux containers, Python 3.12 and bash. Nothing is published
 # to the host, no host networking is used and no cloud or external endpoint is touched.
-# Every compose call goes through verify.py compose, so the project name, file set and
-# env file are identical for the static audit, the rehearsal and the teardown.
+#
+# Ownership: `run-acquire` takes an exclusive lock, pins one local Docker endpoint and
+# creates this run's private env file and unique compose project. Every later compose
+# call goes through `verify.py compose` for that run, and cleanup (the exit trap and
+# --down alike) runs `run-cleanup`, which only ever touches the run it was given and
+# reports any failure. The trap is armed only after the lock is held, so a refused second
+# run can never clean up the first.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${PYTHON:-python3.12}"
 LOCAL="$HERE/.local"
-ENV_FILE="${SANDBOX_ENV_FILE:-$LOCAL/sandbox.env}"
 VERIFY=("$PY" "$HERE/verify.py")
 
 KEEP=0
 DOWN=0
-for arg in "$@"; do
-  case "$arg" in
+RUN_ARG=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --keep) KEEP=1 ;;
     --down) DOWN=1 ;;
-    *) echo "usage: rehearse.sh [--keep|--down]" >&2; exit 2 ;;
+    --run) shift; RUN_ARG="${1:-}" ;;
+    *) echo "usage: rehearse.sh [--keep | --down [--run ID]]" >&2; exit 2 ;;
   esac
+  shift
 done
+
+if [ "$DOWN" = 1 ]; then
+  HOLDER="$("${VERIFY[@]}" run-status --field run_id)"
+  if [ -z "$HOLDER" ]; then
+    echo "no sandbox run holds the lock; nothing to remove"
+    exit 0
+  fi
+  if [ -n "$RUN_ARG" ] && [ "$RUN_ARG" != "$HOLDER" ]; then
+    echo "run $RUN_ARG does not hold the sandbox lock (holder: $HOLDER); refusing" >&2
+    exit 4
+  fi
+  OWNER_PID="$("${VERIFY[@]}" run-status --field owner_pid)"
+  if [ -n "$OWNER_PID" ] && kill -0 "$OWNER_PID" 2>/dev/null; then
+    echo "run $HOLDER is still active (pid $OWNER_PID); refusing to remove it" >&2
+    exit 4
+  fi
+  "${VERIFY[@]}" run-cleanup --run "$HOLDER" --owner-dead
+  exit $?
+fi
+
+"${VERIFY[@]}" static
+
+ACQUIRED="$("${VERIFY[@]}" run-acquire --owner-pid "$$" --shell)"
+eval "$ACQUIRED"
+RUN_DIR="$(dirname "$ENV_FILE")"
 
 sbx() { "${VERIFY[@]}" compose --env-file "$ENV_FILE" -- "$@"; }
 
-mkdir -p "$LOCAL"
-[ -f "$ENV_FILE" ] || "${VERIFY[@]}" init-env --env-file "$ENV_FILE"
-
-if [ "$DOWN" = 1 ]; then
-  sbx down -v --remove-orphans
-  exit 0
-fi
-
-"${VERIFY[@]}" static --env-file "$ENV_FILE"
-"${VERIFY[@]}" preflight --env-file "$ENV_FILE"
-"${VERIFY[@]}" host-ports --env-file "$ENV_FILE" --out "$LOCAL/host-ports.before.json"
-
 cleanup() {
   local rc=$?
+  trap - EXIT
   if [ "$rc" != 0 ]; then
     echo "--- rehearsal failed (exit $rc); last sanitized logs ---" >&2
     sbx logs --no-color --tail 120 2>&1 | "${VERIFY[@]}" redact --env-file "$ENV_FILE" >&2 || true
   fi
-  if [ "$KEEP" = 0 ]; then
-    sbx down -v --remove-orphans || true
-  else
-    echo "stack kept; remove it with: bash infra/sandbox/rehearse.sh --down" >&2
+  if [ "$KEEP" = 1 ]; then
+    echo "stack kept for run $RUN_ID; remove it with: bash infra/sandbox/rehearse.sh --down" >&2
+  elif ! "${VERIFY[@]}" run-cleanup --run "$RUN_ID" --token "$RUN_TOKEN"; then
+    echo "CLEANUP FAILED for run $RUN_ID: resources may remain; the sandbox lock is kept." >&2
+    echo "Inspect them, then run: bash infra/sandbox/rehearse.sh --down" >&2
+    [ "$rc" = 0 ] && rc=3
   fi
   exit "$rc"
 }
 trap cleanup EXIT
 
+mkdir -p "$LOCAL/logs"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-LOG="$LOCAL/live-$STAMP.log"
+LOG="$LOCAL/logs/live-$RUN_ID-$STAMP.log"
+
+"${VERIFY[@]}" preflight --env-file "$ENV_FILE"
+"${VERIFY[@]}" host-ports --env-file "$ENV_FILE" --out "$RUN_DIR/host-ports.before.json"
 
 sbx run --rm -T --no-deps tlsgen
+sbx build verifier
 sbx up -d --build --wait --wait-timeout 600
 sbx exec -T edge nginx -t
 sbx run --rm -T --no-deps verifier seed
-"${VERIFY[@]}" host-audit --env-file "$ENV_FILE" --baseline "$LOCAL/host-ports.before.json" | tee "$LOG"
+"${VERIFY[@]}" host-audit --env-file "$ENV_FILE" --baseline "$RUN_DIR/host-ports.before.json" | tee "$LOG"
 sbx run --rm -T --no-deps verifier live --phases main | tee -a "$LOG"
 sbx stop orchestrator
 sbx run --rm -T --no-deps verifier live --phases error-path | tee -a "$LOG"
 
-grep '^EVIDENCE ' "$LOG" | sed 's/^EVIDENCE //' > "$LOCAL/evidence-$STAMP.jsonl"
+grep '^EVIDENCE ' "$LOG" | sed 's/^EVIDENCE //' > "$LOCAL/logs/evidence-$RUN_ID-$STAMP.jsonl"
 echo "sanitized log: $LOG"
-echo "evidence:      $LOCAL/evidence-$STAMP.jsonl"
+echo "evidence:      $LOCAL/logs/evidence-$RUN_ID-$STAMP.jsonl"
