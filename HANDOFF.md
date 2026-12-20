@@ -5,6 +5,88 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-03: demo-v1 pack, one-shot restore, local images)
+
+**Timestamp:** 2026-12-19 22:45 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f814f67 SBX-03: document the demo pack contract; isolate netless.sh script tests
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** SBX-03 implemented locally on top of the reviewed SBX-02 object `46a1d96`, as
+separate commits: `353334d` SQL grammar and canonical schema, `2ae74a9` commit-pinned trust and
+local-images wrapper, `eee72bf` generator, committed pack and replay proof, `ca0ee99` restore
+gate, pack phase and image-check, then docs. No Docker daemon call, no compose run or up, no
+holdout or checksum, no push, no provisioning or spend; app code, migrations and proto are
+untouched; the smoke seed is byte-identical (pinned by SHA-256 in a test).
+
+**What shipped:**
+- `infra/sandbox/packs/demo-v1/` (9 files, 1,059,809 bytes, largest 441,850) generated offline
+  by a scripted model through the real workflow, retriever, cache and eval harness, in a fresh
+  `unshare --net` process (`netless.sh`). 420 docs, 24 questions, 21 replayed runs plus
+  failed/cancelled/running authored runs, 63 eval events, 45 LLM calls, all at exactly zero cost.
+- Trust: the pack is staged only from bytes whose git blob ids equal the tree of a pinned,
+  reachable, full-sha commit (the index is not trusted), validated, copied read-only to the
+  run's directory and mounted read-only; the verifier re-checks the digest from the mount.
+- Every compose call of a pack run is local-images-only (overlay with `pull_policy: never` and no
+  `build`, wrapper refuses build/pull/bare up), checked by `image-check` before any compose call.
+- One-shot restore: `fresh-target`, `fresh-volumes`, an in-`seed` gate (one clean migration row at
+  the pack's version, 12 empty application tables, no ClickHouse table), schema comparison, one
+  anchor, ClickHouse then Postgres in one transaction, exit 6 after the first insert on failure.
+- Pack phase: exact row comparison with narrow float tolerances, one anchor under 15 minutes
+  old, zero spend proved by a one-to-one llm_calls/llm span join, BFF envelope checked apart.
+
+**Evidence:**
+- Windows host, daemon-free: `uv run --python 3.12 --with pytest python -m pytest infra/sandbox`
+  822 passed, 2 skipped (the two worker-dependent modules skip without the worker environment);
+  `verify.py static` 31 passed, 0 failed; ruff (worker config) clean; mypy --strict clean on
+  win32 and linux for the 15 sandbox modules.
+- WSL Ubuntu, network-denied, worker venv (qdrant-client 1.20.0, rank-bm25 0.2.2, aiosqlite
+  0.22.1, httpx 0.29.0): `HELIX_PACKGEN_REQUIRED=1 netless.sh pytest test_packgen.py test_replay.py`
+  31 passed; `packgen.py check` printed `PACK files=9 total_bytes=1059809 max_file=441850
+  byte_identical=true`; `packgen.py replay` printed `REPLAY hits=45 misses=0 completion_calls=0
+  cost_calls=0 runs=21+3 profile=sbx03-hash16-bm25-overlap-v1`; two generations in separate
+  processes are byte-identical.
+- Linux stdlib suite (WSL, not network-denied): 815 passed, 37 skipped.
+- Mutation checks: 50 mutants over the trust, gate, comparison, wrapper and audit guards; all
+  killed.
+- Real staging check against the real repo: `stage_pack` of `demo-v1` at `eee72bf4...` verified
+  and its mount digest recomputed clean.
+
+**What's next (captain, approval-gated; nothing below was run):**
+1. `bash infra/sandbox/rehearse.sh --local-images` (smoke regression; every image must already
+   exist locally; the `pack` phase reports `format 1: n/a`).
+2. Twice, each with a fresh run id:
+   `bash infra/sandbox/rehearse.sh --pack demo-v1 --pack-commit eee72bf4cafdbd047579492c479d6bf809e23d41`
+   (any later ancestor of HEAD with the same pack tree also works). Expect `RESTORE
+   pg_rows=<n> ch_rows=<m> anchor_ok`, the same `restore_expect sha256=` both times, every phase
+   passing, exit 0 and no labelled leftovers.
+3. Separate review of this branch.
+
+**Open questions / gotchas:**
+- The restore SQL, the ClickHouse `INSERT ... SETTINGS async_insert=0 VALUES` form, `INTERVAL n
+  MILLISECOND` arithmetic, named-tuple JSON output and the `/api` response shapes were checked
+  against the repo's code and migrations but never against a running ClickHouse, Postgres or
+  orchestrator: the first live rehearsal is the real proof, and a mismatch there is most likely a
+  restore_expect or API-shape detail, not the trust logic.
+- `provider` on the restored LLM rows is `synthetic` (the real adapter would write `unknown` for
+  this model name); the three authored runs and both jobs are labelled authored.
+- `make sandbox-check` runs `python3.12 -m pytest`; the host python3.12 has no pytest (pre-existing),
+  so the same two recipe lines were run through `uv run --with pytest`. WSL has no `make`; the
+  netless targets were run as their recipe commands.
+- `test_context.py::test_every_tracked_file_the_dockerfile_copies_is_still_included` fails in WSL
+  only because git reports dubious ownership of the Windows-owned checkout (pre-existing, unrelated).
+- The pack's retrieval ranking depends on pinned qdrant-client and rank-bm25 versions; a drift
+  fails `sandbox-pack-check` and means a new pack (`demo-v2`), never an edit of `demo-v1`.
+- Captain files under `infra/sandbox/.local/` were not touched.
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 intermittent NATS startup: token contract)
 
 **Timestamp:** 2026-12-19 21:20 EST
