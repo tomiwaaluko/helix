@@ -5,6 +5,58 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images, local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5c3e740 Add local orchestrator, collector and web images with an offline-tested smoke script (S1.7)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** S1.7 Go and web image portion on origin/master 304d906 (the worktree started on
+1f435a4 and was fast-forwarded to 304d906). Local only: not pushed, no Docker daemon, build or run
+was used. The worker image is a separate part of the four-image plan.
+
+**What shipped:**
+- `infra/docker/Dockerfile.go` (targets `orchestrator`, `collector`) and `Dockerfile.web`: multi-stage,
+  digest-pinned bases (`golang:1.25-alpine3.24`, `alpine:3.24`, `node:22-alpine3.24`, index digests
+  read from Docker Hub on 2026-12-20), `USER 10001:10001`, exec-form entrypoints
+  (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`), `/app/migrations` with
+  `WORKDIR /app` for the orchestrator.
+- Per-Dockerfile allow-list ignore files (`Dockerfile.go.dockerignore`, `Dockerfile.web.dockerignore`):
+  tracked source only, no `data/`, `evals/`, `worker/`, tests or credential-shaped files.
+- Makefile: `images`, `image-orchestrator|collector|web` (BuildKit, local `helix-<name>:$(IMAGE_TAG)` tags,
+  default `local`), `image-check` (static pytest), `image-smoke`.
+- `scripts/image_smoke.sh`: real entrypoints fail fast without services (`--network none --read-only
+  --cap-drop ALL`), web published on `127.0.0.1` only, Host guard 403s, non-root uid. Docs:
+  `infra/docker/README.md`, `CHANGELOG.md`, two `ISSUES.md` entries.
+
+**Evidence:** `python -m pytest infra/docker` 124 passed (Python 3.14, pytest 9; ~55s because each smoke test
+starts bash). Mutations were caught: web publish on all interfaces, no `--network none`, `USER node`,
+an unpinned base, and a missing cleanup trap each failed a test. `ruff check` and `ruff format --check`
+(worker config) are clean; `make -n images image-check image-smoke` prints the expected commands. The
+Dockerfiles have only been parsed by the test helper, not by Docker.
+
+**What's next (captain):**
+1. `make images`, then `make image-smoke`. Expected first-build risks: `npm run build` runs `next lint`
+   and a type check inside the image on Node 22 (CI uses Node 20); `npm ci --ignore-scripts` skips
+   esbuild, fsevents and unrs-resolver install scripts (all dev-only); `adduser -S -D -H -u 10001` flags on
+   busybox; the cache mounts. The lockfile pins `@next/swc-*` 14.2.33 while `next` is 14.2.35 (untouched).
+2. Worker image (separate), then wire the image names into Helm and CI (not done here: Helm values still
+   point at `ghcr.io/tomiwaaluko/helix-*:0.2.0`, and `ci.yml` does not run `make image-check`).
+
+**Open questions / gotchas:**
+- `make image-check` also fails on any untracked file that would enter a build context (for example a
+  scratch file under `web/`); that is intentional.
+- `infra/helm/README.md` mentions `/app/orchestrator migrate`, which does not exist in the binary
+  (migrations run at startup). Not changed here (Helm is out of scope).
+- Windows host: run the smoke script from Git Bash; it sets `MSYS_NO_PATHCONV=1`.
+
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
 
 **Timestamp:** 2026-12-19 20:05 EST
