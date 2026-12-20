@@ -35,12 +35,13 @@ def _spy(monkeypatch: pytest.MonkeyPatch, attr: str, *, stop: bool = False) -> l
 
 @pytest.fixture(autouse=True)
 def _host_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in (mp.IMAGE_POLICY_ENV, "HF_HUB_OFFLINE", "HELIX_MODELS_DIR"):
+    for key in ("HELIX_MODEL_POLICY", "HF_HUB_OFFLINE", "HELIX_MODELS_DIR"):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(mp, "image_marker_present", lambda: False)
 
 
 def _image(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(mp.IMAGE_POLICY_ENV, mp.IMAGE_POLICY_VALUE)
+    monkeypatch.setattr(mp, "image_marker_present", lambda: True)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("HELIX_MODELS_DIR", "/models")
 
@@ -105,11 +106,28 @@ def test_image_reranker_refuses_other_models(monkeypatch: pytest.MonkeyPatch) ->
 def test_a_bad_marker_fails_the_load_instead_of_falling_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(mp.IMAGE_POLICY_ENV, "true")
-    calls = _spy(monkeypatch, "SentenceTransformer")
+    def broken() -> bool:
+        raise mp.ModelPolicyError("marker is writable by others")
+
+    monkeypatch.setattr(mp, "image_marker_present", broken)
+    st = _spy(monkeypatch, "SentenceTransformer")
+    ce = _spy(monkeypatch, "CrossEncoder")
     with pytest.raises(mp.ModelPolicyError):
         Embedder().load()
-    assert calls == []
+    with pytest.raises(mp.ModelPolicyError):
+        Reranker()._load()
+    assert st == [] and ce == []
+
+
+def test_the_retired_environment_flag_does_not_enable_image_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HELIX_MODEL_POLICY", "image-strict-v1")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("HELIX_MODELS_DIR", "/models")
+    calls = _spy(monkeypatch, "SentenceTransformer")
+    Embedder("some/model").load()
+    assert calls == [(("some/model",), {"trust_remote_code": True})]
 
 
 def test_trainer_base_model_goes_through_the_policy(monkeypatch: pytest.MonkeyPatch) -> None:

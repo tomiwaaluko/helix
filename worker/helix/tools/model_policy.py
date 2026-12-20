@@ -1,13 +1,20 @@
 """Model loading policy: host behavior by default, a strict policy inside the worker image.
 
-Two modes, chosen only by an exact marker in the environment:
+Two modes, chosen only by a fixed marker file that the image build installs and the worker
+cannot modify; no environment variable selects or relaxes the mode:
 
-* **Host** (marker unset): ``load_model`` calls the constructor exactly as the code did before
-  this module existed, so the CLI, tests and notebooks on a developer machine are unchanged.
-* **Image** (``HELIX_MODEL_POLICY=image-strict-v1``): the constructor is only ever given a fixed,
-  absolute, baked, reviewed location plus explicit offline kwargs. Hub ids, relative paths and
-  anything outside the trusted models root are refused. Any *other* marker value is an error, never
-  a silent fall back to host behavior.
+* **Host** (no ``/opt/helix/policy/strict``): ``load_model`` calls the constructor exactly as the
+  code did before this module existed, so the CLI, tests and notebooks on a developer machine are
+  unchanged.
+* **Image** (marker present and valid): the constructor is only ever given a fixed, absolute,
+  baked, reviewed location plus explicit offline kwargs. Hub ids, relative paths and anything
+  outside the trusted models root are refused.
+
+The marker is opened descriptor-relative with ``O_NOFOLLOW`` from ``/``. Every directory on the
+path and the file must be owned by root and closed to group/other writers, the file must be a
+regular single-link file with exactly the expected bytes, and the worker must not run as the
+owner. A missing path component means host mode. A marker that exists but fails any check is an
+error, never a silent fall back to host behavior.
 
 A fine-tuned checkpoint is untrusted data in image mode. It is validated against a fixed schema
 *before any constructor runs*: opened descriptor-relative with ``O_NOFOLLOW`` from the trusted
@@ -37,8 +44,14 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
-IMAGE_POLICY_ENV = "HELIX_MODEL_POLICY"
-IMAGE_POLICY_VALUE = "image-strict-v1"
+IMAGE_MARKER_PATH = "/opt/helix/policy/strict"
+IMAGE_MARKER_CONTENT = b"image-strict-v1\n"
+
+# The fixed anchor and owner of the marker. Module-private so tests can point them at a temp tree;
+# nothing in the environment can.
+_MARKER_ROOT = "/"
+_MARKER_OWNER_UID = 0
+_MARKER_PARTS = tuple(IMAGE_MARKER_PATH.strip("/").split("/"))
 
 _MODELS_DIR_ENV = "HELIX_MODELS_DIR"
 _OFFLINE_ENV = "HF_HUB_OFFLINE"
@@ -189,12 +202,20 @@ def _reject_constant(token: str) -> Any:
     raise ValueError(f"non-finite number {token}")
 
 
+def _parse_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"number {token} is not a finite float")
+    return value
+
+
 def _loads_strict(data: bytes) -> Any:
     try:
         return json.loads(
             data.decode("utf-8"),
             object_pairs_hook=_json_object_pairs,
             parse_constant=_reject_constant,
+            parse_float=_parse_float,
         )
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(f"invalid JSON: {exc}") from exc
@@ -204,7 +225,13 @@ def _type_ok(value: object, expected: _JsonType) -> bool:
     if isinstance(value, bool):
         return expected is bool
     if expected is float:
-        return isinstance(value, int | float)
+        if isinstance(value, int):
+            try:
+                float(value)
+            except OverflowError:
+                return False
+            return True
+        return isinstance(value, float) and math.isfinite(value)
     return isinstance(value, expected)
 
 
@@ -367,7 +394,13 @@ class _Reader:
             chunks: list[bytes] = []
             size = 0
             while True:
-                chunk = os.read(fd, min(_READ_CHUNK, spec.max_bytes - size + 1))
+                # Ask for no more than both remaining budgets allow, plus one byte to see overflow.
+                budget = min(
+                    _READ_CHUNK,
+                    spec.max_bytes - size,
+                    self._schema.max_total_bytes - self.total - size,
+                )
+                chunk = os.read(fd, budget + 1)
                 if not chunk:
                     break
                 size += len(chunk)
@@ -448,16 +481,101 @@ def _require_clean_root(root: str) -> None:
         )
 
 
-def policy_from_env(env: Mapping[str, str] | None = None) -> ModelPolicy | None:
-    """``None`` for host behavior; the strict policy only for the exact image marker."""
-    env = os.environ if env is None else env
-    marker = env.get(IMAGE_POLICY_ENV)
-    if marker is None:
+def _worker_uid() -> int:
+    return os.geteuid() if hasattr(os, "geteuid") else -1
+
+
+def _marker_error(message: str) -> ModelPolicyError:
+    return ModelPolicyError(f"image marker {IMAGE_MARKER_PATH}: {message}")
+
+
+def _check_marker_dir(fd: int, owner_uid: int, label: str) -> None:
+    info = os.fstat(fd)
+    if info.st_uid != owner_uid:
+        raise _marker_error(f"{label!r} is not owned by uid {owner_uid}")
+    if info.st_mode & 0o022:
+        raise _marker_error(f"{label!r} is writable by group or others")
+
+
+def _open_marker_entry(name: str, flags: int, dir_fd: int | None) -> int | None:
+    """Open one component; ``None`` if it does not exist, an error for anything else."""
+    try:
+        if dir_fd is None:
+            return os.open(name, flags | _O_CLOEXEC)
+        return os.open(name, flags | _O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
         return None
-    if marker != IMAGE_POLICY_VALUE:
-        raise ModelPolicyError(
-            f"{IMAGE_POLICY_ENV} must be exactly {IMAGE_POLICY_VALUE!r} (or unset), got {marker!r}"
+    except OSError as exc:
+        raise _marker_error(
+            f"cannot open {name!r} without following links: {exc.strerror}"
+        ) from exc
+
+
+def read_image_marker(root: str, *, owner_uid: int, worker_uid: int) -> bool:
+    """Whether a valid image marker exists under ``root``; an invalid one raises.
+
+    ``False`` only when the marker path is absent (or the platform cannot hold one).
+    """
+    if not PLATFORM_SUPPORTED:
+        return False
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
+    held: list[int] = []
+    try:
+        anchor = _open_marker_entry(root, dir_flags, None)
+        if anchor is None:
+            raise _marker_error(f"anchor {root!r} does not exist")
+        held.append(anchor)
+        _check_marker_dir(anchor, owner_uid, root)
+        for part in _MARKER_PARTS[:-1]:
+            fd = _open_marker_entry(part, dir_flags, held[-1])
+            if fd is None:
+                return False
+            held.append(fd)
+            _check_marker_dir(fd, owner_uid, part)
+        marker = _open_marker_entry(
+            _MARKER_PARTS[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, held[-1]
         )
+        if marker is None:
+            return False
+        held.append(marker)
+        info = os.fstat(marker)
+        if not stat.S_ISREG(info.st_mode):
+            raise _marker_error("is not a regular file")
+        if info.st_nlink != 1:
+            raise _marker_error(f"has {info.st_nlink} hard links, want exactly 1")
+        if info.st_uid != owner_uid:
+            raise _marker_error(f"is not owned by uid {owner_uid}")
+        if info.st_mode & 0o022:
+            raise _marker_error("is writable by group or others")
+        if worker_uid == owner_uid:
+            raise _marker_error("the worker runs as the marker's owner and could modify it")
+        data = b""
+        while len(data) <= len(IMAGE_MARKER_CONTENT):
+            chunk = os.read(marker, len(IMAGE_MARKER_CONTENT) + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if data != IMAGE_MARKER_CONTENT:
+            raise _marker_error("content is not the expected marker")
+        return True
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+def image_marker_present() -> bool:
+    return read_image_marker(_MARKER_ROOT, owner_uid=_MARKER_OWNER_UID, worker_uid=_worker_uid())
+
+
+def current_policy(env: Mapping[str, str] | None = None) -> ModelPolicy | None:
+    """``None`` (host behavior) unless the image marker is present and valid.
+
+    The environment only supplies the models root and the offline requirement of the strict
+    policy; it can neither enable nor disable it.
+    """
+    if not image_marker_present():
+        return None
+    env = os.environ if env is None else env
     if env.get(_OFFLINE_ENV) != "1":
         raise ModelPolicyError(f"the image policy requires {_OFFLINE_ENV}=1")
     return ModelPolicy(
@@ -483,7 +601,7 @@ def load_model[M](
     constructor.
     """
     if policy is None:
-        policy = policy_from_env()
+        policy = current_policy()
     if policy is None:
         return constructor(name, **host_kwargs)
     baked = policy.baked.get(kind)

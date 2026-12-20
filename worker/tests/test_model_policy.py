@@ -13,6 +13,7 @@ import os
 import stat
 import struct
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,66 +24,285 @@ from helix.tools import model_policy as mp
 POSIX = mp.PLATFORM_SUPPORTED
 needs_posix = pytest.mark.skipif(not POSIX, reason="descriptor-relative no-follow opens need POSIX")
 
-_OFFLINE = {"HF_HUB_OFFLINE": "1"}
+
+def _env(models: str = "/models") -> dict[str, str]:
+    return {"HELIX_MODELS_DIR": models, "HF_HUB_OFFLINE": "1"}
 
 
-def _image_env(models: str = "/models") -> dict[str, str]:
-    return {mp.IMAGE_POLICY_ENV: mp.IMAGE_POLICY_VALUE, "HELIX_MODELS_DIR": models, **_OFFLINE}
+def _marker_present(monkeypatch: pytest.MonkeyPatch, present: bool) -> None:
+    monkeypatch.setattr(mp, "image_marker_present", lambda: present)
 
 
-# --- marker --------------------------------------------------------------------
+# --- the fixed root-owned image marker ---------------------------------------------
 
 
-def test_no_marker_means_host_behavior() -> None:
-    assert mp.policy_from_env({}) is None
-    # Offline/model-dir variables alone never switch the strict policy on.
-    assert mp.policy_from_env({**_OFFLINE, "HELIX_MODELS_DIR": "/models"}) is None
+def test_the_marker_location_and_content_are_fixed() -> None:
+    assert mp.IMAGE_MARKER_PATH == "/opt/helix/policy/strict"
+    assert mp.IMAGE_MARKER_CONTENT == b"image-strict-v1\n"
+    assert not hasattr(mp, "IMAGE_POLICY_ENV")  # no environment flag selects the mode
 
 
-def test_exact_marker_builds_the_strict_policy() -> None:
-    policy = mp.policy_from_env(_image_env("/srv/models"))
+def test_no_marker_means_host_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
+    _marker_present(monkeypatch, False)
+    assert mp.current_policy({}) is None
+    # Offline, models-dir and the retired flag never switch the strict policy on.
+    legacy = {**_env(), "HELIX_MODEL_POLICY": "image-strict-v1"}
+    assert mp.current_policy(legacy) is None
+
+
+def test_the_marker_builds_the_strict_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    _marker_present(monkeypatch, True)
+    policy = mp.current_policy(_env("/srv/models"))
     assert policy is not None
     assert policy.checkpoint_root == "/srv/models"
     assert policy.checkpoint_schema is mp.GOLDEN_CHECKPOINT_SCHEMA is None
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
-        "1",
-        "true",
-        "image",
-        "IMAGE-STRICT-V1",
-        " image-strict-v1",
-        "image-strict-v1\n",
-        "image-strict-v2",
-        "",
-    ],
-)
-def test_a_marker_that_is_not_exact_is_an_error_not_host_mode(value: str) -> None:
-    env = {**_image_env(), mp.IMAGE_POLICY_ENV: value}
-    with pytest.raises(mp.ModelPolicyError, match="HELIX_MODEL_POLICY"):
-        mp.policy_from_env(env)
-
-
-def test_strict_policy_requires_explicit_offline_mode() -> None:
-    env = _image_env()
+def test_strict_policy_requires_explicit_offline_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    _marker_present(monkeypatch, True)
+    env = _env()
     del env["HF_HUB_OFFLINE"]
     with pytest.raises(mp.ModelPolicyError, match="HF_HUB_OFFLINE"):
-        mp.policy_from_env(env)
+        mp.current_policy(env)
     with pytest.raises(mp.ModelPolicyError, match="HF_HUB_OFFLINE"):
-        mp.policy_from_env({**env, "HF_HUB_OFFLINE": "0"})
+        mp.current_policy({**env, "HF_HUB_OFFLINE": "0"})
 
 
 @pytest.mark.parametrize("models", [None, "", "models", "../models", "/models/../etc", "/mod\\els"])
-def test_strict_policy_requires_an_absolute_normalized_models_dir(models: str | None) -> None:
-    env = _image_env()
+def test_strict_policy_requires_an_absolute_normalized_models_dir(
+    monkeypatch: pytest.MonkeyPatch, models: str | None
+) -> None:
+    _marker_present(monkeypatch, True)
+    env = _env()
     if models is None:
         del env["HELIX_MODELS_DIR"]
     else:
         env["HELIX_MODELS_DIR"] = models
     with pytest.raises(mp.ModelPolicyError, match="HELIX_MODELS_DIR"):
-        mp.policy_from_env(env)
+        mp.current_policy(env)
+
+
+def test_without_nofollow_dir_fd_support_the_marker_cannot_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mp, "PLATFORM_SUPPORTED", False)
+    assert mp.read_image_marker("/", owner_uid=0, worker_uid=1000) is False
+
+
+@pytest.fixture
+def marker_root(tmp_path: Path) -> Path:
+    root = tmp_path / "fs"
+    (root / "opt" / "helix" / "policy").mkdir(parents=True)
+    for part in (root, root / "opt", root / "opt" / "helix", root / "opt" / "helix" / "policy"):
+        part.chmod(0o755)
+    return root
+
+
+def _write_marker(root: Path, content: bytes = mp.IMAGE_MARKER_CONTENT, mode: int = 0o644) -> Path:
+    marker = root / "opt" / "helix" / "policy" / "strict"
+    marker.write_bytes(content)
+    marker.chmod(mode)
+    return marker
+
+
+def _probe(root: Path, *, owner_offset: int = 0, worker_offset: int = 1) -> bool:
+    uid = os.getuid()
+    return mp.read_image_marker(
+        str(root), owner_uid=uid + owner_offset, worker_uid=uid + worker_offset
+    )
+
+
+@needs_posix
+def test_absent_marker_is_host_at_any_depth(marker_root: Path, tmp_path: Path) -> None:
+    assert _probe(marker_root) is False  # policy dir exists, no marker file
+    (marker_root / "opt" / "helix" / "policy").rmdir()
+    assert _probe(marker_root) is False
+    (marker_root / "opt" / "helix").rmdir()
+    (marker_root / "opt").rmdir()
+    assert _probe(marker_root) is False
+
+
+@needs_posix
+def test_a_root_owned_read_only_marker_is_accepted(marker_root: Path) -> None:
+    _write_marker(marker_root)
+    assert _probe(marker_root) is True
+    _write_marker(marker_root, mode=0o444)
+    assert _probe(marker_root) is True
+
+
+@needs_posix
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"image-strict-v1", b"image-strict-v1\n\n", b"IMAGE-STRICT-V1\n", b"x" * 500],
+)
+def test_marker_content_must_be_exact(marker_root: Path, content: bytes) -> None:
+    _write_marker(marker_root, content)
+    with pytest.raises(mp.ModelPolicyError, match="content"):
+        _probe(marker_root)
+
+
+@needs_posix
+def test_a_present_but_invalid_marker_never_falls_back_to_host(
+    marker_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_marker(marker_root, b"junk")
+    uid = os.getuid()
+    monkeypatch.setattr(mp, "_MARKER_ROOT", str(marker_root))
+    monkeypatch.setattr(mp, "_MARKER_OWNER_UID", uid)
+    monkeypatch.setattr(mp, "_worker_uid", lambda: uid + 1)
+    spy = Spy()
+    with pytest.raises(mp.ModelPolicyError):
+        mp.load_model("some/hub-id", "embedder", constructor=spy, host_kwargs={})
+    assert spy.calls == []
+
+
+@needs_posix
+def test_the_marker_alone_selects_image_mode_end_to_end(
+    marker_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uid = os.getuid()
+    monkeypatch.setattr(mp, "_MARKER_ROOT", str(marker_root))
+    monkeypatch.setattr(mp, "_MARKER_OWNER_UID", uid)
+    monkeypatch.setattr(mp, "_worker_uid", lambda: uid + 1)
+    for key, value in _env().items():
+        monkeypatch.setenv(key, value)
+    # No marker: host, and the retired environment flag changes nothing.
+    monkeypatch.setenv("HELIX_MODEL_POLICY", "image-strict-v1")
+    spy = Spy()
+    mp.load_model("some/hub-id", "embedder", constructor=spy, host_kwargs={"a": 1})
+    assert spy.calls == [(("some/hub-id",), {"a": 1})]
+    # Marker present: baked location only, whatever the caller passed.
+    _write_marker(marker_root)
+    monkeypatch.delenv("HELIX_MODEL_POLICY")
+    spy = Spy()
+    mp.load_model(
+        mp.BAKED_MODELS["embedder"].name,
+        "embedder",
+        constructor=spy,
+        host_kwargs={"token": "nope"},
+    )
+    assert spy.calls == [
+        (
+            (mp.BAKED_MODELS["embedder"].path,),
+            {"trust_remote_code": True, "local_files_only": True},
+        )
+    ]
+    spy = Spy()
+    with pytest.raises(mp.ModelPolicyError):
+        mp.load_model("some/hub-id", "embedder", constructor=spy, host_kwargs={})
+    assert spy.calls == []
+    # The offline requirement still applies once the marker is present.
+    monkeypatch.delenv("HF_HUB_OFFLINE")
+    with pytest.raises(mp.ModelPolicyError, match="HF_HUB_OFFLINE"):
+        mp.load_model(mp.BAKED_MODELS["embedder"].name, "embedder", constructor=spy, host_kwargs={})
+
+
+@needs_posix
+def test_marker_owned_by_someone_else_is_rejected(marker_root: Path) -> None:
+    _write_marker(marker_root)
+    with pytest.raises(mp.ModelPolicyError, match="owned"):
+        _probe(marker_root, owner_offset=1, worker_offset=2)
+
+
+class _FakeStat:
+    """An ``fstat`` result with some fields replaced."""
+
+    def __init__(self, real: os.stat_result, **overrides: int) -> None:
+        self._real = real
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+@needs_posix
+@pytest.mark.parametrize("which", ["directories", "file"])
+def test_each_marker_component_must_be_owned_by_the_owner_on_its_own(
+    marker_root: Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    _write_marker(marker_root)
+    real_fstat = os.fstat
+
+    def fstat(fd: int) -> Any:
+        real = real_fstat(fd)
+        is_dir = stat.S_ISDIR(real.st_mode)
+        if (which == "directories") == is_dir:
+            return _FakeStat(real, st_uid=real.st_uid + 1)
+        return real
+
+    monkeypatch.setattr(mp.os, "fstat", fstat)
+    with pytest.raises(mp.ModelPolicyError, match="owned"):
+        _probe(marker_root)
+
+
+@needs_posix
+def test_marker_is_rejected_when_the_worker_would_own_it(marker_root: Path) -> None:
+    _write_marker(marker_root)
+    with pytest.raises(mp.ModelPolicyError, match="worker"):
+        _probe(marker_root, worker_offset=0)
+
+
+@needs_posix
+@pytest.mark.parametrize("mode", [0o664, 0o666, 0o646, 0o620, 0o660])
+def test_marker_writable_by_group_or_others_is_rejected(marker_root: Path, mode: int) -> None:
+    _write_marker(marker_root, mode=mode)
+    with pytest.raises(mp.ModelPolicyError, match="writable"):
+        _probe(marker_root)
+
+
+@needs_posix
+@pytest.mark.parametrize("depth", [0, 1, 2, 3])
+def test_every_directory_on_the_path_must_be_closed_to_other_writers(
+    marker_root: Path, depth: int
+) -> None:
+    _write_marker(marker_root)
+    chain = [
+        marker_root,
+        marker_root / "opt",
+        marker_root / "opt" / "helix",
+        marker_root / "opt" / "helix" / "policy",
+    ]
+    chain[depth].chmod(0o775)
+    with pytest.raises(mp.ModelPolicyError, match="writable"):
+        _probe(marker_root)
+
+
+@needs_posix
+def test_symlinked_marker_or_directory_is_rejected(marker_root: Path, tmp_path: Path) -> None:
+    real = tmp_path / "real_strict"
+    real.write_bytes(mp.IMAGE_MARKER_CONTENT)
+    real.chmod(0o644)
+    os.symlink(real, marker_root / "opt" / "helix" / "policy" / "strict")
+    with pytest.raises(mp.ModelPolicyError):
+        _probe(marker_root)
+    (marker_root / "opt" / "helix" / "policy" / "strict").unlink()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    elsewhere.chmod(0o755)
+    (elsewhere / "strict").write_bytes(mp.IMAGE_MARKER_CONTENT)
+    (elsewhere / "strict").chmod(0o644)
+    (marker_root / "opt" / "helix" / "policy").rmdir()
+    os.symlink(elsewhere, marker_root / "opt" / "helix" / "policy")
+    with pytest.raises(mp.ModelPolicyError):
+        _probe(marker_root)
+
+
+@needs_posix
+def test_hardlinked_directory_and_fifo_markers_are_rejected(
+    marker_root: Path, tmp_path: Path
+) -> None:
+    marker = _write_marker(marker_root)
+    os.link(marker, tmp_path / "alias")
+    with pytest.raises(mp.ModelPolicyError, match="link"):
+        _probe(marker_root)
+    marker.unlink()
+    marker.mkdir()
+    with pytest.raises(mp.ModelPolicyError, match="regular"):
+        _probe(marker_root)
+    marker.rmdir()
+    os.mkfifo(marker)
+    with pytest.raises(mp.ModelPolicyError, match="regular"):
+        _probe(marker_root)
 
 
 def test_baked_locations_are_fixed_absolute_and_reviewed() -> None:
@@ -116,7 +336,10 @@ def _policy(root: str = "/models", schema: mp.CheckpointSchema | None = None) ->
     return mp.ModelPolicy(baked=mp.BAKED_MODELS, checkpoint_root=root, checkpoint_schema=schema)
 
 
-def test_host_mode_calls_the_constructor_exactly_as_before() -> None:
+def test_host_mode_calls_the_constructor_exactly_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _marker_present(monkeypatch, False)
     spy = Spy()
     model = mp.load_model(
         "BAAI/bge-reranker-base", "reranker", constructor=spy, host_kwargs={}, policy=None
@@ -132,20 +355,6 @@ def test_host_mode_calls_the_constructor_exactly_as_before() -> None:
         policy=None,
     )
     assert spy.calls == [(("/anywhere/ckpt",), {"trust_remote_code": True})]
-
-
-def test_default_policy_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in (mp.IMAGE_POLICY_ENV, "HF_HUB_OFFLINE", "HELIX_MODELS_DIR"):
-        monkeypatch.delenv(key, raising=False)
-    spy = Spy()
-    mp.load_model("some/hub-id", "embedder", constructor=spy, host_kwargs={})
-    assert spy.calls == [(("some/hub-id",), {})]
-    for key, value in _image_env().items():
-        monkeypatch.setenv(key, value)
-    spy = Spy()
-    with pytest.raises(mp.ModelPolicyError):
-        mp.load_model("some/hub-id", "embedder", constructor=spy, host_kwargs={})
-    assert spy.calls == []
 
 
 @pytest.mark.parametrize(
@@ -286,7 +495,7 @@ def _schema(**overrides: Any) -> mp.CheckpointSchema:
             max_bytes=200,
             kind="json",
             keys={"model_type": str, "dim": int},
-            optional_keys={"note": str},
+            optional_keys={"note": str, "scale": float},
         ),
         "1_Pooling/config.json": mp.FileSpec(max_bytes=200, kind="json", keys={"pooling": str}),
         "tokenizer_config.txt": mp.FileSpec(max_bytes=50, kind="text", required=False),
@@ -518,6 +727,95 @@ def test_total_cap_is_enforced_on_actual_bytes_read(
     monkeypatch.setattr(mp.os, "read", lying_read)
     with pytest.raises(mp.CheckpointRefused, match="total"):
         _read(root, "job", schema=_schema(total=size))
+
+
+@needs_posix
+def test_each_read_request_is_bounded_by_the_remaining_file_and_total_budgets(
+    root: Path, ckpt: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pooling = (ckpt / "1_Pooling" / "config.json").stat().st_size
+    config = (ckpt / "config.json").stat().st_size
+    last_size = (ckpt / "model.safetensors").stat().st_size
+    requests: list[int] = []
+    real_read, real_fstat = os.read, os.fstat
+
+    def spy_read(fd: int, n: int) -> bytes:
+        requests.append(n)
+        return real_read(fd, n)
+
+    class Understated:
+        """An fstat result that claims the last file is tiny, so only the loop can catch it."""
+
+        def __init__(self, real: os.stat_result) -> None:
+            self._real = real
+            self.st_size = 1
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
+    def lying_fstat(fd: int) -> Any:
+        real = real_fstat(fd)
+        return (
+            Understated(real) if stat.S_ISREG(real.st_mode) and real.st_size == last_size else real
+        )
+
+    monkeypatch.setattr(mp.os, "read", spy_read)
+    monkeypatch.setattr(mp.os, "fstat", lying_fstat)
+    left = 5  # five bytes of total budget remain when the last file is read
+    with pytest.raises(mp.CheckpointRefused, match="total"):
+        _read(root, "job", schema=_schema(total=pooling + config + left))
+    # pooling and config: bounded by the larger remaining total; last file: left + 1 and no more.
+    assert requests[-1] == left + 1
+    assert all(n <= max(left, 200) + 1 for n in requests)
+
+
+@needs_posix
+def test_a_read_request_never_exceeds_the_files_own_remaining_budget(
+    root: Path, ckpt: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[int] = []
+    real_read = os.read
+
+    def spy_read(fd: int, n: int) -> bytes:
+        requests.append(n)
+        return real_read(fd, n)
+
+    monkeypatch.setattr(mp.os, "read", spy_read)
+    _read(root, "job")
+    # Files in order: 1_Pooling/config.json (cap 200), config.json (200), model.safetensors (400),
+    # each read once for data and once to see EOF, with plenty of total budget left.
+    assert requests[0] == 201 and requests[2] == 201 and requests[4] == 401
+    assert all(n <= 401 for n in requests)
+
+
+def test_non_finite_values_never_satisfy_a_float_field() -> None:
+    assert mp._type_ok(1.5, float) and mp._type_ok(3, float)
+    assert not mp._type_ok(float("inf"), float) and not mp._type_ok(float("nan"), float)
+    assert not mp._type_ok(10**400, float)
+    assert not mp._type_ok(True, float)
+
+
+def test_json_floats_that_overflow_to_infinity_are_rejected() -> None:
+    for token in ("1e999", "-1e999", "1E400", "NaN", "Infinity", "-Infinity"):
+        with pytest.raises(ValueError):
+            mp._loads_strict(f'{{"scale": {token}}}'.encode())
+    assert mp._loads_strict(b'{"scale": 1.5, "tiny": 1e-999}') == {"scale": 1.5, "tiny": 0.0}
+
+
+@needs_posix
+@pytest.mark.parametrize("token", ["1e999", "-1e999", "1E400", "1" + "0" * 400])
+def test_a_float_field_cannot_be_satisfied_by_an_overflowed_number(
+    root: Path, ckpt: Path, token: str
+) -> None:
+    body = f'{{"model_type": "bert", "dim": 8, "scale": {token}}}'
+    files = dict(_schema().files)
+    files["config.json"] = replace(files["config.json"], max_bytes=2000)
+    schema = _schema(files=files, total=3000)  # roomy enough that only the number can be refused
+    (ckpt / "config.json").write_text(body)
+    with pytest.raises(mp.CheckpointRefused, match="finite|float"):
+        _read(root, "job", schema=schema)
+    (ckpt / "config.json").write_text('{"model_type": "bert", "dim": 8, "scale": 0.5}')
+    assert b"0.5" in _read(root, "job", schema=schema).files["config.json"]
 
 
 @needs_posix
