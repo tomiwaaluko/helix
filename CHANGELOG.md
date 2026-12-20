@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Sandbox NATS token contract (SBX-02).** Generated secrets now always start with a letter and
+  `validate_env` refuses a digit-first `HELIX_NATS_TOKEN`. nats-server parses `$NATS_TOKEN` as a
+  config value, so about 7% of random hex tokens (`12e5...`, `7eb9...`) made it exit at startup,
+  an intermittent failure. `infra/sandbox/tools/natsconf` reproduces it with the real parser.
+
 - **Local sandbox rehearsal (SBX-02).** New `infra/sandbox/`: a compose overlay, nginx edge
   template, synthetic smoke seed and a stdlib verifier that rehearse a read-only public
   demo entirely on one machine, with no deployment config. Docker Desktop Linux containers

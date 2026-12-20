@@ -25,6 +25,30 @@
 
 ## Local sandbox
 
+### nats-server intermittently failed to start: a digit-first token parsed as a number
+
+- **Date / session:** 2026-12-19, Devin (SBX-02)
+- **Symptom:** Live run 23affeadf6ca: nats-server exited because it could not parse the value of
+  `$NATS_TOKEN` at `nats.conf` line 4. A retry (a2bfe5683618) passed 102+4. About one run in
+  fourteen.
+- **Root cause:** nats-server does not treat the value of a `$VAR` reference as a plain string. It
+  parses it as a config value, so a token starting with digits can be read as a number or
+  exponent. `audit.py` generated bare hex, which starts with a digit 10 times in 16. Measured
+  with the real parser (nats-server v2.10.29 `conf`, 300000 synthetic random 48-hex tokens):
+  20743 failed to parse, every one digit-first (mostly `12e5...` and `7eb9...` shapes, plus
+  all-digit tokens), and none of the letter-first tokens failed. Not every digit-first token
+  fails (`1abc...` parses), which is why it looked random. A further 300000 letter-first
+  alphanumeric tokens (length 32 to 71, mixed case) all parsed.
+- **Fix:** `audit.new_secret` generates `[a-f][0-9a-f]{47}` for every secret (47 hex characters
+  of entropy kept). `validate_env` refuses a `HELIX_NATS_TOKEN` that does not start with a
+  letter, naming the reason, so a hand-edited env file fails before compose. `nats.conf`
+  documents the rule. `infra/sandbox/tools/natsconf` reproduces the measurement.
+- **Guard:** `infra/sandbox/test_natstoken.py`: the observed failing shapes are rejected, the
+  generator is letter-first even when the RNG returns digit-first hex, and a run acquired under
+  such an RNG still validates. Five mutants (generator, rule, config quoting) were caught.
+- **Watch for:** nats-server exiting at startup with "variable reference ... could not be
+  parsed", or any new config value fed to nats-server through `$VAR`.
+
 ### A compose overlay inherited every dev port, and shell variables beat `--env-file`
 
 - **Date / session:** 2026-12-19, Devin (SBX-02)

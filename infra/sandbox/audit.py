@@ -35,6 +35,7 @@ EXPECTED_SERVICES = frozenset(
 )
 SHARED_NS_SERVICES = frozenset({"edge", "web", "orchestrator", "verifier"})
 MIN_SECRET_LEN = 32
+LETTER_FIRST_SECRETS = frozenset({"HELIX_NATS_TOKEN"})
 MANIFEST_KEYS = (
     "pack",
     "synthetic",
@@ -69,6 +70,17 @@ def parse_env(text: str) -> dict[str, str]:
     return out
 
 
+def new_secret() -> str:
+    """48 hex characters that always start with a letter.
+
+    nats-server parses `$NATS_TOKEN` as a config value, so a digit-first token such as
+    `12e5...` or `7eb9...` is read as a number and fails to parse (about 7% of random hex
+    tokens did). A letter first character can never start a number, so every generated
+    secret has one; the remaining 47 characters keep 188 bits of entropy.
+    """
+    return _secrets.choice("abcdef") + _secrets.token_hex(24)[1:]
+
+
 def generate_env() -> dict[str, str]:
     env = {
         "SANDBOX_SERVER_NAME": "sandbox.helix.test",
@@ -77,7 +89,7 @@ def generate_env() -> dict[str, str]:
         "SANDBOX_EDGE_LISTEN": "127.0.0.1",
         "SANDBOX_RUN_ID": _secrets.token_hex(6),
     }
-    env.update({name: _secrets.token_hex(24) for name in REQUIRED_SECRETS})
+    env.update({name: new_secret() for name in REQUIRED_SECRETS})
     return env
 
 
@@ -101,6 +113,11 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
             errors.append(f"{name}: still the CHANGE_ME placeholder")
         elif len(value) < MIN_SECRET_LEN or not re.fullmatch(r"[A-Za-z0-9]+", value):
             errors.append(f"{name}: must be >= {MIN_SECRET_LEN} alphanumeric characters")
+        elif name in LETTER_FIRST_SECRETS and not value[0].isalpha():
+            errors.append(
+                f"{name}: must start with a letter (nats-server parses $NATS_TOKEN as a config "
+                "value, so a digit-first token like 12e5... fails to parse)"
+            )
     nonempty = [v for v in values if v]
     if len(set(nonempty)) != len(nonempty):
         errors.append("secrets must be distinct from each other")

@@ -32,6 +32,12 @@ host ──(nothing published)──X
   fresh random secrets, mode 0600, deleted at cleanup). Postgres, ClickHouse and NATS fail
   closed: compose refuses to render without each secret, and every command refuses
   placeholder, dev-default or weak values (`helix`, `helixhelix`, `dev-token`, `CHANGE_ME*`).
+- **Generated secrets start with a letter.** nats-server parses the value of `$NATS_TOKEN` as a
+  config value, so a digit-first token (`12e5...`, `7eb9...`) can read as a number and the
+  server then fails to start. About 7% of random hex tokens were digit-first. `audit.new_secret`
+  makes every secret `[a-f][0-9a-f]{47}`, and `validate_env` refuses a `HELIX_NATS_TOKEN` that does
+  not start with a letter, so a hand-edited env file fails before compose. To reproduce with the
+  real parser (synthetic tokens only, needs network once): `cd infra/sandbox/tools/natsconf && go run .`
 - **One run owns the sandbox.** `run-acquire` creates `.local/rehearsal.lock` with an
   exclusive create, a private run directory and a unique compose project
   `helix-sbx-<run id>`. Every service, network and volume is labelled
