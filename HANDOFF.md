@@ -5,6 +5,62 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A review fixes: fixed image marker, bounded reads, finite JSON)
+
+**Timestamp:** 2026-12-20 02:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f4f4d10 Select the strict model policy by a fixed root-owned image marker (S1.7 phase A review)
+```
+```
+On branch t3/worker-model-policy
+Changes not staged for commit:
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+```
+
+**Current task:** review of 89a1edb (P1 to P3). Resumed after a quota interruption with the three modified
+files intact. Local only, not pushed. This entry supersedes the `HELIX_MODEL_POLICY` parts of the entry below.
+
+**What shipped:**
+- P1: the environment flag is gone. Strict mode is selected only by `/opt/helix/policy/strict`
+  (`read_image_marker`): opened descriptor-relative with no-follow from `/`; `/`, `opt`, `helix`, `policy` and the
+  file must be owned by uid 0 and not group/other writable; the file is regular, single-link, exactly
+  `image-strict-v1\n` (read with a bounded request); the worker must not run as uid 0. Any missing component
+  means host (constructor calls unchanged, no environment fallback); an existing marker that fails any check
+  raises `ModelPolicyError` and never falls back. Without `O_NOFOLLOW`/dir-fd support (Windows) no marker can
+  exist, so host. `HF_HUB_OFFLINE=1` and an absolute `HELIX_MODELS_DIR` are still required once the marker is
+  valid; they cannot enable or disable the mode. A leftover `HELIX_MODEL_POLICY` variable is ignored.
+- P2: each `os.read` asks for `min(chunk, remaining file budget, remaining total budget) + 1` bytes.
+- P3: JSON floats must be finite (`parse_float` rejects `1e999`; `_type_ok` also rejects non-finite floats and
+  ints too large for a float). `NaN`/`Infinity` were already rejected.
+- Golden schema still `None`, no applier: every checkpoint load is refused before any file is opened.
+
+**Evidence:** Linux (WSL Ubuntu, standard-library runner): `test_model_policy.py` 119 passed, 0 skipped.
+Windows: full worker suite 372 passed, 76 skipped (POSIX-only), 4 failed (the same 4 as on 304d906; see ISSUES.md
+"Windows host"; one extra timing flake in `test_promotion.py` appeared once while WSL ran in parallel and
+passes alone). Seventeen mutants (each marker check on its own, the owner checks separately for directories and
+the file, both read-budget terms, `parse_float`, both `_type_ok` branches, invalid-marker-is-host, an env flag
+enabling the mode) each fail at least one test. `ruff check .` and `ruff format --check` clean; `mypy --strict
+helix/` shows only the 2 pre-existing errors. Not run: `make lint` (holdout checksum), Go/web tests, Docker,
+network, models.
+
+**What's next (Go/web lane, not done here):** the worker image must contain `/opt/helix/policy/strict` with
+exactly `image-strict-v1` plus a newline, mode 0644 or stricter, and `/opt`, `/opt/helix`, `/opt/helix/policy` and
+`/` owned by root and not group/other writable (a plain `COPY` or `RUN printf ... >` as root, with no `--chown` to
+the worker user); the worker must run as a non-root numeric `USER`; set `HF_HUB_OFFLINE=1` and an absolute
+`HELIX_MODELS_DIR`; bake reviewed models at the provisional `BAKED_MODELS` paths. The marker must not be in a
+volume or tmpfs the worker can write. Host/dev images must not contain it. Later phases: real golden schema,
+`apply_checkpoint`, artifact lock.
+
+**Open questions / gotchas:**
+- `_MARKER_ROOT`/`_MARKER_OWNER_UID`/`_worker_uid` are module-private only so tests can aim them at a temp tree;
+  nothing reads them from the environment.
+- A root-owned marker with a worker running as uid 0 is refused (the worker could rewrite it).
+- Strict mode still opens `HELIX_MODELS_DIR` itself with `O_NOFOLLOW`; a symlinked models dir is refused.
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A: worker model policy)
 
 **Timestamp:** 2026-12-20 01:15 EST
