@@ -122,6 +122,30 @@ returns `superseded`). A checkpoint it sends afterwards is acknowledged and igno
 RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
 nor the embedding job phase changes. Neither can change any of the state above.
 
+Failure and rollout notes:
+
+- **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST
+  /api/v1/finetune-jobs` commits the job, run, task and embedding row together, then publishes the
+  task to NATS. If the publish fails, or the response is lost after the commit, the client sees a
+  `500` although the job exists (and, until it is cancelled, counts toward its eval split's canary
+  use count). Check for the original job (`GET /api/v1/finetune-jobs`) before retrying the `POST`,
+  or a retry creates a second job. The job can be cancelled from the dashboard either way. Durable
+  recovery of an undispatched task is the later S5.2 slice (no outbox here).
+- **Cancel does not interrupt a worker.** A running task keeps computing until it reports, and the
+  report is then superseded (worker-side propagation is S5.3).
+- **Runs cancelled before this change are not reconciled.** The old cancel marked only the run and
+  its tasks, so a legacy cancelled run can still have a live finetune job or an in-flight embedding
+  job. Repeating the cancel on it returns `200` and, by design, changes nothing; this slice makes no
+  retrospective data update. A read-only query to list them is in `ISSUES.md` ("Before deploying
+  S1.4").
+- **Rollout:** drain the old orchestrator's HTTP and gRPC writers before the new ones take
+  traffic. The old `CompleteTask` locked the task before the run, the reverse of the new order, so
+  both versions writing at once can deadlock (Postgres aborts one transaction) and the old version
+  ignores every terminal-state guard above. **Rollback** to the old version restores the old write
+  behaviour, including the guards' absence; rows the new version wrote use existing statuses
+  (`cancelled` finetune job, `failed` embedding job with `metrics.reason = "cancelled"`), so no data
+  change is needed either way. No schema change is involved.
+
 By-ID reads (`GET /runs/{run_id}`, `/runs/{run_id}/trace`, `/finetune-jobs/{job_id}`,
 `/embedding-jobs/{job_id}`) return `404` only when the row does not exist, and a generic `500`
 when the lookup itself failed. They keep returning `503` when the backing service is not configured.

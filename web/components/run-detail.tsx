@@ -48,12 +48,14 @@ export function RunDetail({ id }: { id: string }) {
   const cancel = useMutation({
     mutationFn: () => cancelRun(id),
     // Refetch on failure too: a 409 or 404 means the run changed under us, and the page should
-    // show the state that blocked the cancel rather than keep offering a Cancel button.
-    onSettled: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ["run", id] }),
-        qc.invalidateQueries({ queryKey: ["runs"] }),
-      ]),
+    // show the state that blocked the cancel rather than keep offering a Cancel button. The
+    // invalidations are deliberately not returned: react-query awaits a promise returned from
+    // onSettled before it settles the mutation, which would hide the cancel error (and keep the
+    // button disabled) until a slow or hung refetch finished.
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["run", id] });
+      void qc.invalidateQueries({ queryKey: ["runs"] });
+    },
   });
 
   if (isLoading) return <Skeleton className="h-40 w-full" />;

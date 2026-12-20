@@ -87,10 +87,9 @@
 - **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
   phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
   (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
-  creation is best-effort). A redelivered task that judges twice counts once. Two jobs created at
-  the same instant can share a count: the count and the INSERT are separate statements with no
-  lock. An exact count would take `pg_advisory_xact_lock(hashtext(eval_split))` in one
-  transaction; not done, since the count only warns.
+  creation is best-effort). A redelivered task that judges twice counts once. (Earlier, two jobs
+  created at the same instant could share a count; S1.4 follow-up serialized creation per eval
+  split with `pg_advisory_xact_lock`, see "Before deploying S1.4".)
 
 ### The promotion gate promoted on any positive mean
 
@@ -464,6 +463,45 @@
 ---
 
 ## Pipeline / design traps
+
+### Before deploying S1.4 (cancel correctness): rollout checklist
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Drain old writers.** Do not run old and new orchestrators against one database together. The
+  old `CompleteTask` locked task then run; the new code locks run then task, so a mixed fleet can
+  deadlock (Postgres aborts one transaction with `40P01`, and that request returns an error) and
+  the old writers ignore the terminal-state guards. Stop or drain the old HTTP and gRPC servers,
+  then start the new ones. Workers need no change.
+- **Rollback restores the old write behaviour.** After a rollback, a late result can revive a
+  cancelled run again and cancel is unconditional. Rows the new code wrote use existing statuses
+  (`finetune_jobs.status = 'cancelled'`, `embedding_jobs.status = 'failed'` with
+  `metrics.reason = 'cancelled'`), so no data change is needed in either direction. There is no
+  migration.
+- **Legacy cancelled runs are not reconciled.** Runs cancelled by the old code can still have a
+  live finetune job or an in-flight embedding job (and finished tasks marked `cancelled`). A repeat
+  cancel returns 200 and changes nothing, because the run is already cancelled. No retrospective
+  update ships in this slice. To list them (read-only):
+
+  ```sql
+  SELECT r.id AS run_id, fj.id AS finetune_job_id, fj.status AS finetune_status,
+         ej.id AS embedding_job_id, ej.status AS embedding_status
+  FROM runs r
+  JOIN finetune_jobs fj ON fj.run_id = r.id
+  LEFT JOIN embedding_jobs ej ON ej.finetune_job_id = fj.id
+  WHERE r.status = 'cancelled'
+    AND (fj.status NOT IN ('promoted','archived','no_failures','no_triplets','done','failed','cancelled')
+         OR ej.status IN ('queued','mining','training','evaluating'));
+  ```
+
+- **Cancel does not stop a worker (S5.3).** The task runs until it reports; the report is superseded.
+- **Commit, response and NATS publish are not atomic**, as at the base. `POST /finetune-jobs` commits
+  the job, then publishes. A publish failure or a lost response returns 500 with the job already
+  present; check for the original job before retrying, or a second job is created (and counts as a
+  canary use). Durable recovery (lease, sweeper, outbox) is S5.2.
+- **Canary counts are serialized per eval split** by a transaction-scoped advisory lock taken in
+  both `CreateFinetuneJob` and `SubmitFinetuneJob`; no schema change. Guard:
+  `TestCanaryUses_ConcurrentCreationsOnOneSplitGetDistinctCounts` (failed with `[1 1 1 1 1 1]`
+  before the lock).
 
 ### Cancel did not hold: a late result revived a cancelled run, and cancel and complete deadlocked
 

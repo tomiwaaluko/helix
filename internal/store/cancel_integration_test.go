@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -901,6 +902,60 @@ func TestEmbeddingOutcome_TerminalFinetuneJobDoesNotUnprotectACancelledEmbedding
 	}
 	if after := e.embeddingRow(sub.Job.ID); after != before {
 		t.Errorf("finalizer rewrote a cancelled embedding job\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+// ── canary-use count serialization ────────────────────────────────────────────
+
+// Two jobs on the same eval split must not both count the same earlier jobs. A trigger that holds
+// each job's insert open for 300ms makes the window deterministic: without serialization every
+// concurrent creation counts before any other has committed, and they all get 1.
+func TestCanaryUses_ConcurrentCreationsOnOneSplitGetDistinctCounts(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`CREATE FUNCTION itest_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$`)
+	e.exec(`CREATE TRIGGER itest_slow BEFORE INSERT ON finetune_jobs FOR EACH ROW EXECUTE FUNCTION itest_slow()`)
+
+	const perEntryPoint = 3
+	start := make(chan struct{})
+	var calls []<-chan result[int]
+	for i := 0; i < perEntryPoint; i++ {
+		// SubmitFinetuneJob (the REST path) and CreateFinetuneJob (the standalone entry point).
+		calls = append(calls, async(e, func(ctx context.Context) (int, error) {
+			<-start
+			sub, err := e.fjs.SubmitFinetuneJob(ctx, store.FinetuneSubmitInput{
+				FinetuneJobInput: store.FinetuneJobInput{TrainSplit: "train", EvalSplit: "shared_canary"},
+				TaskInput:        func(j store.FinetuneJob) ([]byte, error) { return json.Marshal(map[string]string{"job_id": j.ID}) },
+			})
+			return sub.Job.CanaryUses, err
+		}))
+		calls = append(calls, async(e, func(ctx context.Context) (int, error) {
+			<-start
+			job, err := e.fjs.CreateFinetuneJob(ctx, store.FinetuneJobInput{TrainSplit: "train", EvalSplit: "shared_canary"})
+			return job.CanaryUses, err
+		}))
+	}
+	// A job on another split is neither counted by them nor delayed by their lock.
+	other := async(e, func(ctx context.Context) (int, error) {
+		<-start
+		job, err := e.fjs.CreateFinetuneJob(ctx, store.FinetuneJobInput{TrainSplit: "train", EvalSplit: "other_canary"})
+		return job.CanaryUses, err
+	})
+	close(start)
+
+	var got []int
+	for _, c := range calls {
+		r := await(t, c)
+		if r.err != nil {
+			t.Fatalf("create: %v", r.err)
+		}
+		got = append(got, r.val)
+	}
+	sort.Ints(got)
+	if want := []int{1, 2, 3, 4, 5, 6}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("canary uses on one split = %v, want %v (each job counts every earlier job exactly once)", got, want)
+	}
+	if r := await(t, other); r.err != nil || r.val != 1 {
+		t.Errorf("job on another split = %d, %v; want canary use 1", r.val, r.err)
 	}
 }
 

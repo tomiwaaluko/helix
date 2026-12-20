@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -101,24 +102,52 @@ func (s *PostgresFinetuneJobStore) Close() {
 }
 
 func (s *PostgresFinetuneJobStore) CreateFinetuneJob(ctx context.Context, in FinetuneJobInput) (FinetuneJob, error) {
-	return createFinetuneJob(ctx, s.pool, in)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return FinetuneJob{}, fmt.Errorf("finetune store: begin create tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
+
+	j, err := createFinetuneJob(ctx, tx, in)
+	if err != nil {
+		return FinetuneJob{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return FinetuneJob{}, fmt.Errorf("finetune store: commit create tx: %w", err)
+	}
+	return j, nil
 }
 
-// createFinetuneJob counts the eval split's canary uses and inserts the job, on a pool or in a transaction.
-func createFinetuneJob(ctx context.Context, q queryer, in FinetuneJobInput) (FinetuneJob, error) {
+// createFinetuneJob counts the eval split's canary uses and inserts the job. It must run in a
+// transaction: it takes a transaction-scoped advisory lock on the eval split first, and holds it
+// until the caller commits, so the next job on the same split counts this one. Both entry points
+// (CreateFinetuneJob and SubmitFinetuneJob) go through it.
+func createFinetuneJob(ctx context.Context, tx pgx.Tx, in FinetuneJobInput) (FinetuneJob, error) {
 	alias := in.CorpusAlias
 	if alias == "" {
 		alias = "corpus.active"
+	}
+
+	// Serializes creation per eval split only; jobs on other splits do not wait. The lock is taken
+	// before the count statement, so under READ COMMITTED that statement's snapshot already
+	// includes every job whose creation committed before this one was allowed to proceed. A hash
+	// collision between two splits only adds a harmless wait.
+	if _, err := tx.Exec(ctx,
+		`SELECT pg_advisory_xact_lock(hashtextextended('helix.finetune_jobs.canary:' || $1::text, 0))`,
+		in.EvalSplit,
+	); err != nil {
+		return FinetuneJob{}, fmt.Errorf("finetune store: lock canary count: %w", err)
 	}
 
 	// Counts every earlier job on the split except those that ended before the gate. In-flight
 	// jobs count, so jobs queued together see each other; one never finalized (cancelled,
 	// undispatched, dead worker) keeps counting (high). A failed job counts when its embedding
 	// job had reached the evaluating phase, which a failed task leaves in place. It counts low
-	// when two jobs are created at the same instant (separate statements, no lock), when a
-	// redelivered task judges twice, and for a failed job with no linked embedding job.
+	// when a redelivered task judges twice and for a failed job with no linked embedding job.
+	// Jobs created at the same instant on one split no longer both count low: creation is
+	// serialized above.
 	var prior int
-	if err := q.QueryRow(ctx,
+	if err := tx.QueryRow(ctx,
 		`SELECT count(*) FROM finetune_jobs fj
 		 WHERE fj.eval_split = $1
 		   AND (fj.status NOT IN ('failed', 'no_failures', 'no_triplets')
@@ -131,7 +160,7 @@ func createFinetuneJob(ctx context.Context, q queryer, in FinetuneJobInput) (Fin
 	}
 
 	j := FinetuneJob{CanaryUses: prior + 1}
-	err := q.QueryRow(ctx,
+	err := tx.QueryRow(ctx,
 		`INSERT INTO finetune_jobs (train_split, eval_split, corpus_alias)
 		 VALUES ($1, $2, $3)
 		 RETURNING id, status, train_split, eval_split, corpus_alias, created_at, updated_at`,

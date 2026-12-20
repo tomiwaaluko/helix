@@ -124,4 +124,18 @@ describe("RunDetail", () => {
     renderWithClient(<RunDetail id="run-1" />);
     expect(await screen.findByText(/failed to load run/i)).toBeInTheDocument();
   });
+
+  it("shows a cancel failure at once, while the follow-up refetch is still pending", async () => {
+    mockFetchRun
+      .mockResolvedValueOnce(runDetail({ status: "running" }))
+      .mockReturnValue(new Promise(() => {})); // the refetch never settles
+    mockCancelRun.mockRejectedValue(new Error("Cancel failed (500)."));
+    renderWithClient(<RunDetail id="run-1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cancel failed (500)");
+    expect(mockFetchRun).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
 });

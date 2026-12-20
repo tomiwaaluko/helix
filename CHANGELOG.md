@@ -21,8 +21,14 @@
   only for a missing row and a generic 500 for a failed lookup (503 when unconfigured, unchanged).
   A 500 from cancel is ambiguous if the commit acknowledgement was lost, so clients should refetch
   or retry (cancel is idempotent). The dashboard shows the 404/409/500 reason on the run page,
-  refetches the run after any cancel outcome, and keeps the cancel error visible if that refetch
-  fails. No migration, proto or worker change; a running worker is not interrupted.
+  refetches the run after any cancel outcome, and shows the cancel error at once, keeping it
+  visible even if that refetch is slow or fails. Jobs created at the same instant on one eval
+  split now count each other: creation is serialized per split with a transaction-scoped advisory
+  lock, in both `CreateFinetuneJob` and `SubmitFinetuneJob`, so the promotion gate's canary-reuse
+  count no longer undercounts under concurrency. Rollout caveats (drain old writers, legacy
+  cancelled runs are not reconciled, rollback restores the old write behaviour, the commit and
+  publish gap) are in `docs/api.md` and `ISSUES.md`. No migration, proto or worker change; a
+  running worker is not interrupted.
 - **Test fix: S3 resolver refusal test no longer inherits `S3_ENDPOINT`.**
   `test_an_s3_checkpoint_without_an_artifact_store_is_refused` now pins the env with
   `monkeypatch` and runs with the endpoint absent and with a dummy inherited one. Test-only.
