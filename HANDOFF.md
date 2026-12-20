@@ -5,6 +5,60 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-03 authorization guards: complete render, run-bound seed claim)
+
+**Timestamp:** 2026-12-19 23:24 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+b5afaa1 SBX-03: require a complete render and bind the seed claim to the acquired run
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** two coupled P2 guard findings on `4322ab8`, fixed in `b5afaa1` with regressions.
+No Docker daemon call, no compose run or up, no holdout or checksum, no push, no provisioning or
+spend. The pack bytes (`infra/sandbox/packs/`) and the smoke seed are byte-identical to `4322ab8`,
+so `--pack-commit 8b7022dd4b27395bb9a1ab4aa3ef1227aada0b07` from the previous entry still names a
+commit with exactly this pack; either it or the new fix commit works.
+
+**What shipped:**
+- Effective no-pull check: `effective_local_images_errors` requires compose to exit 0 and the JSON
+  to parse; `audit.audit_local_images` now errors on a missing, empty or non-mapping `services`,
+  on a service that is not a mapping, and (with `expected`) on any missing or unexpected service.
+  `run`/`up` use `audit.ALL_SERVICES` (the 12 services of both compose files); `image-check` uses
+  `IMAGE_CHECK_SERVICES` (the 9 a rehearsal starts); the static overlay check uses `ALL_SERVICES`.
+- Seed claim: `runstate.bind_run_dir` ties the supplied env path to
+  `.local/runs/<its SANDBOX_RUN_ID>/sandbox.env` (resolved, no link on the path), the active lock
+  naming that run, and an `active` ownership record with the same run id and the lock's owner pid
+  and start. `claim_seed` calls it first and creates the marker in the returned canonical directory.
+
+**Evidence:**
+- Windows, daemon-free: 1015 passed, 2 skipped; `verify.py static` 31 passed, 0 failed; ruff clean;
+  mypy --strict clean on win32 and linux (15 modules).
+- WSL, network-denied, worker venv: 31 generator and replay tests passed; `PACK files=9
+  total_bytes=1055290 max_file=439097 byte_identical=true`; `REPLAY hits=45 misses=0
+  completion_calls=0 cost_calls=0 runs=21+3 profile=sbx03-hash16-bm25-overlap-v1`.
+- WSL Linux stdlib suite: 1008 passed, 37 skipped, 1 deselected (the pre-existing git
+  dubious-ownership test).
+- 16 mutants over the new guards (exit-code, service-map, completeness, binding, lock and owner
+  checks, symlink): all killed. The new tests were written against the old behaviour first (54
+  failures).
+
+**What's next (captain, approval-gated; nothing below was run):** unchanged: `rehearse.sh
+--local-images`, then twice `rehearse.sh --pack demo-v1 --pack-commit <sha>`, separate review.
+
+**Open questions / gotchas:**
+- A seed attempt claims its marker before the effective-config render, so a render failure also
+  spends that run's one seed (start a fresh run).
+- Still unverified against a live daemon, Postgres, ClickHouse and the BFF.
+- Every compose call in a local-images run still renders only for `up` and `run`; `exec`, `stop`,
+  `logs`, `ps` and `config` start no image and skip it.
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-03 review fixes: fail-closed dispatch, flat readback, compose shapes)
 
 **Timestamp:** 2026-12-19 23:35 EST
