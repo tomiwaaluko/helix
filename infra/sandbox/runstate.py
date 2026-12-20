@@ -354,6 +354,22 @@ def _ids(runner: Runner, kind: str, label: str) -> tuple[set[str], str]:
     return set(proc.stdout.split()), ""
 
 
+def _remove_owned_leftovers(
+    runner: Runner, kind: str, run_label: str, project_label: str
+) -> list[str]:
+    """Remove volumes or networks that still carry BOTH this run's label and its project
+    label after `compose down`. Anything with only one of the two is not provably ours and
+    is left alone (the final leftover check then reports it)."""
+    in_run, err1 = _ids(runner, kind, run_label)
+    in_project, err2 = _ids(runner, kind, project_label)
+    errors = [e for e in (err1, err2) if e]
+    for rid in sorted(in_run & in_project):
+        proc = runner(["docker", kind, "rm", rid])
+        if proc.returncode != 0:
+            errors.append(f"could not remove owned {kind} {rid}: {proc.stderr.strip()[:200]}")
+    return errors
+
+
 def cleanup_run(
     local: Path,
     run_id: str,
@@ -421,9 +437,15 @@ def _cleanup_locked(
     if errors:
         return errors + ["compose down was not run"]
 
-    down = runner([*compose_args(env_file, project), "down", "-v", "--remove-orphans"])
+    # `--profile '*'` so volumes and networks used only by profile-gated services (tlsgen,
+    # verifier) are part of the project being taken down.
+    down = runner(
+        [*compose_args(env_file, project), "--profile", "*", "down", "-v", "--remove-orphans"]
+    )
     if down.returncode != 0:
         errors.append(f"compose down failed (exit {down.returncode}): {down.stderr.strip()[:200]}")
+    for kind in ("volume", "network"):
+        errors += _remove_owned_leftovers(runner, kind, run_label, f"{PROJECT_LABEL}={project}")
     for kind in ("ps", "volume", "network"):
         for label in (run_label, f"{PROJECT_LABEL}={project}"):
             left, err = _ids(runner, kind, label)

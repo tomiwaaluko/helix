@@ -318,6 +318,43 @@ def audit_template(text: str) -> list[str]:
         errors.append("missing static asset location")
     elif "limit_req" in body.split(marker, 1)[1].split("}", 1)[0]:
         errors.append("static assets must be exempt from the rate limit")
+    errors += _audit_server_blocks(text)
+    return errors
+
+
+def server_blocks(text: str) -> list[str]:
+    """Top-level `server { ... }` blocks of an nginx config, comments removed."""
+    code = re.sub(r"#[^\n]*", "", text)
+    blocks = []
+    for m in re.finditer(r"\bserver\s*\{", code):
+        depth, i = 1, m.end()
+        while i < len(code) and depth:
+            depth += (code[i] == "{") - (code[i] == "}")
+            i += 1
+        blocks.append(code[m.start() : i])
+    return blocks
+
+
+def _audit_server_blocks(text: str) -> list[str]:
+    """nginx chooses each request's server from its Host header, not from the SNI, so a
+    foreign Host over a valid handshake is served by the HTTPS default_server. That block
+    must refuse unknown SNI at the handshake and answer 421 itself, and must never proxy."""
+    errors = []
+    blocks = server_blocks(text)
+    defaults = [_norm(b) for b in blocks if re.search(r"\bssl\s+default_server\b", b)]
+    if len(defaults) != 1:
+        errors.append("expected exactly one HTTPS `ssl default_server` block")
+    else:
+        default = defaults[0]
+        if "ssl_reject_handshake on;" not in default:
+            errors.append("default_server block must keep ssl_reject_handshake on")
+        if "return 421" not in default:
+            errors.append("default_server block must return 421 itself (foreign Host lands here)")
+        if "proxy_pass" in default:
+            errors.append("default_server block must never proxy")
+    named = [_norm(b) for b in blocks if "server_name ${SANDBOX_SERVER_NAME};" in _norm(b)]
+    if len(named) != 1 or "return 421" not in named[0]:
+        errors.append("the sandbox server block must return 421 for a wrong name or port")
     return errors
 
 

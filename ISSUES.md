@@ -64,6 +64,27 @@
 - **Watch for:** any new script that calls docker or compose directly instead of through
   `verify.py compose` and `run-cleanup`.
 
+### First live rehearsal: foreign Host got 404, and cleanup left the `tls_ca` volume
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 live-run fix)
+- **Symptom:** after a valid TLS handshake, `Host: evil.example`, `evil.example:8443`,
+  `<name>.evil.example`, `127.0.0.1:8443` and `localhost` returned 404 instead of 421 (96 other
+  main checks passed); after cleanup exactly one volume, `tls_ca`, remained.
+- **Root cause:** nginx chooses each request's server from the Host header, not from the SNI,
+  so those requests went to the HTTPS `default_server`, whose only content was
+  `ssl_reject_handshake on` and so served nginx's default 404. Separately, `compose down -v`
+  only removes volumes of services in the active profiles, and `tls_ca` is referenced only by
+  the profile-gated `tlsgen` and `verifier`.
+- **Fix:** the default server now also has `return 421`; `ssl_reject_handshake on` stays for
+  unknown or missing SNI. `run-cleanup` runs `compose --profile '*' down -v` and then removes any
+  volume or network that still carries both this run's label and its project label, by exact
+  id, before the leftover check. Anything with only one of the labels is never removed, and
+  the pre-`down` foreign-resource guard is unchanged.
+- **Guard:** `audit_template` parses the server blocks and requires the `ssl default_server`
+  block to keep `ssl_reject_handshake`, return 421 and never proxy; `test_runstate.py` uses a
+  stateful fake daemon for owned, project-only, run-only and unremovable leftovers; a compose
+  render test pins the set of profile-only volumes.
+
 ### Parentheses ended quoted asset URLs, and a failed winpid lookup fell back to the MSYS pid
 
 - **Date / session:** 2026-12-19, Devin (SBX-02 final review)

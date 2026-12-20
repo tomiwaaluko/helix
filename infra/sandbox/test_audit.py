@@ -839,3 +839,63 @@ def test_json_escaped_quotes_delimit_an_unbalanced_url_too():
 )
 def test_unquoted_urls_keep_balanced_parentheses_and_still_end_at_the_closing_one(text, want):
     assert audit.extract_assets(text) == ["/_next/static/media/" + want]
+
+
+# ── the HTTPS default_server must answer 421 itself ──
+
+
+def test_server_blocks_are_parsed_with_nested_braces():
+    blocks = audit.server_blocks(template())
+    assert len(blocks) == 3
+    assert any("ssl_reject_handshake on;" in b for b in blocks)
+    assert sum("location @upstream_error" in b for b in blocks) == 1
+
+
+def https_default(text: str) -> str:
+    blocks = [b for b in audit.server_blocks(text) if "ssl default_server" in b]
+    assert len(blocks) == 1
+    return blocks[0]
+
+
+def test_the_https_default_server_rejects_handshakes_and_returns_421_for_foreign_hosts():
+    default = https_default(template())
+    assert "ssl_reject_handshake on;" in default
+    assert "return 421" in default
+    assert "proxy_pass" not in default, "a foreign Host must never reach the app"
+
+
+def test_template_without_421_in_the_default_server_is_rejected():
+    text = template()
+    default = https_default(text)
+    broken = text.replace(default, default.replace("return 421", "return 200", 1), 1)
+    assert broken != text
+    assert any("default_server" in e and "421" in e for e in audit.audit_template(broken))
+
+
+def test_a_421_in_the_real_server_alone_does_not_satisfy_the_default_server():
+    text = template()
+    default = https_default(text)
+    stripped = text.replace(
+        default, "\n".join(ln for ln in default.splitlines() if "return 421" not in ln), 1
+    )
+    assert text.count("return 421") == 2 and stripped.count("return 421") == 1
+    assert any("default_server" in e for e in audit.audit_template(stripped))
+
+
+def test_the_real_server_must_keep_its_own_421_for_a_bad_port_or_name():
+    text = template()
+    head, _, tail = text.rpartition("return 421")
+    assert head and tail
+    assert audit.audit_template(head + "return 200" + tail)
+
+
+def test_default_server_must_keep_ssl_reject_handshake():
+    text = template()
+    default = https_default(text)
+    broken = text.replace(default, default.replace("ssl_reject_handshake on;", "", 1), 1)
+    assert any("ssl_reject_handshake" in e for e in audit.audit_template(broken))
+
+
+def test_a_missing_https_default_server_is_rejected():
+    text = template().replace("ssl default_server;", "ssl;", 1)
+    assert any("default_server" in e for e in audit.audit_template(text))

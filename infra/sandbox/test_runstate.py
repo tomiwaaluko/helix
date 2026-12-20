@@ -722,3 +722,130 @@ def test_acquire_never_writes_a_malformed_start_token(tmp_path, token):
     with pytest.raises(runstate.SandboxError, match="identity"):
         runstate.acquire(tmp_path / ".local", 111, LOCAL_ENDPOINT, probe=probe)
     assert not (tmp_path / ".local" / "rehearsal.lock").exists()
+
+
+# ── owned volumes that only profile services reference are removed too ──
+
+
+class Daemon:
+    """Stateful fake docker: resources carry labels; `compose down` removes only what is in
+    `down_removes`; `volume rm` / `network rm` really remove."""
+
+    def __init__(self, resources: dict[str, dict[str, set[str]]], down_removes=(), rm_fails=()):
+        self.resources = {k: dict(v) for k, v in resources.items()}  # kind -> id -> labels
+        self.down_removes, self.rm_fails = set(down_removes), set(rm_fails)
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        if cmd[:2] == ["docker", "compose"]:
+            for kind in self.resources:
+                for rid in list(self.resources[kind]):
+                    if rid in self.down_removes:
+                        del self.resources[kind][rid]
+            return done()
+        kind = {"ps": "ps", "volume": "volume", "network": "network"}[cmd[1]]
+        if cmd[2] == "rm" or (cmd[1] in ("volume", "network") and cmd[2] == "rm"):
+            rid = cmd[3]
+            if rid in self.rm_fails:
+                return done(rc=1, stderr="volume is in use")
+            self.resources[kind].pop(rid, None)
+            return done()
+        wanted = {cmd[i + 1][len("label=") :] for i, a in enumerate(cmd) if a == "--filter"}
+        ids = [rid for rid, labels in self.resources[kind].items() if wanted <= labels]
+        return done("\n".join(ids) + "\n" if ids else "")
+
+    def removed(self, kind: str) -> list[str]:
+        return [c[3] for c in self.calls if c[1:3] == [kind, "rm"]]
+
+
+def owned_labels(run) -> set[str]:
+    return {
+        f"{runstate.RUN_LABEL}={run.run_id}",
+        f"{runstate.PROJECT_LABEL}={runstate.project_name(run.run_id)}",
+    }
+
+
+def test_compose_down_enables_every_profile_so_profile_only_volumes_go_too(tmp_path):
+    run = acquire(tmp_path)
+    daemon = Daemon({"ps": {}, "volume": {}, "network": {}})
+    assert runstate.cleanup_run(tmp_path / ".local", run.run_id, daemon, token=run.token) == []
+    down = project_calls_of(daemon)[0]
+    assert down[down.index("--profile") + 1] == "*"
+    assert down.index("--profile") < down.index("down")
+    assert down[-3:] == ["down", "-v", "--remove-orphans"]
+
+
+def project_calls_of(daemon: Daemon) -> list[list[str]]:
+    return [c for c in daemon.calls if c[:2] == ["docker", "compose"]]
+
+
+def test_an_owned_profile_volume_left_behind_by_down_is_removed_by_name(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    mine = owned_labels(run)
+    daemon = Daemon({"ps": {}, "volume": {"tls_ca": mine, "tls_edge": mine}, "network": {}},
+                    down_removes={"tls_edge"})  # fmt: skip
+    assert runstate.cleanup_run(local, run.run_id, daemon, token=run.token) == []
+    assert daemon.removed("volume") == ["tls_ca"]
+    assert daemon.resources["volume"] == {}
+    assert runstate.read_lock(local) is None and not run.env_file.exists()
+
+
+def test_recovery_also_removes_an_owned_leftover_volume(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    daemon = Daemon({"ps": {}, "volume": {"tls_ca": owned_labels(run)}, "network": {}})
+    errors = runstate.cleanup_run(local, run.run_id, daemon, recover=True, probe=Probe({111: GONE}))
+    assert errors == [] and daemon.removed("volume") == ["tls_ca"]
+
+
+def test_an_owned_leftover_network_is_removed_too(tmp_path):
+    run = acquire(tmp_path)
+    daemon = Daemon({"ps": {}, "volume": {}, "network": {"datastores": owned_labels(run)}})
+    assert runstate.cleanup_run(tmp_path / ".local", run.run_id, daemon, token=run.token) == []
+    assert daemon.removed("network") == ["datastores"]
+
+
+def test_foreign_project_resources_are_still_refused_and_never_removed(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    project_only = {f"{runstate.PROJECT_LABEL}={runstate.project_name(run.run_id)}"}
+    daemon = Daemon(
+        {"ps": {}, "volume": {"tls_ca": owned_labels(run), "stray": project_only}, "network": {}}
+    )
+    errors = runstate.cleanup_run(local, run.run_id, daemon, token=run.token)
+    assert any("stray" in e for e in errors)
+    assert project_calls_of(daemon) == [] and daemon.removed("volume") == []
+    assert runstate.read_lock(local) is not None
+
+
+def test_a_resource_with_only_the_run_label_is_never_removed_after_down(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    run_only = {f"{runstate.RUN_LABEL}={run.run_id}"}
+    daemon = Daemon({"ps": {}, "volume": {"half": run_only}, "network": {}})
+    errors = runstate.cleanup_run(local, run.run_id, daemon, token=run.token)
+    assert any("half" in e for e in errors) and daemon.removed("volume") == []
+    assert runstate.read_lock(local) is not None and run.env_file.exists()
+
+
+def test_an_unremovable_owned_volume_is_a_surfaced_failure_that_keeps_the_lock(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    daemon = Daemon({"ps": {}, "volume": {"tls_ca": owned_labels(run)}, "network": {}},
+                    rm_fails={"tls_ca"})  # fmt: skip
+    errors = runstate.cleanup_run(local, run.run_id, daemon, token=run.token)
+    assert any("tls_ca" in e for e in errors)
+    assert runstate.read_lock(local) is not None
+    assert json.loads((run.env_file.parent / "owner.json").read_text())["state"] == "cleanup-failed"
+
+
+def test_an_owned_container_is_never_force_removed_only_reported(tmp_path):
+    local = tmp_path / ".local"
+    run = acquire(tmp_path)
+    daemon = Daemon({"ps": {"c1": owned_labels(run)}, "volume": {}, "network": {}})
+    errors = runstate.cleanup_run(local, run.run_id, daemon, token=run.token)
+    assert any("c1" in e for e in errors)
+    assert not [c for c in daemon.calls if c[1] in ("rm", "kill", "stop")]

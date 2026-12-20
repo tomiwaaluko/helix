@@ -51,7 +51,9 @@ host ──(nothing published)──X
   assert liveness. Every cleanup or recovery runs under an exclusive, non-blocking OS file
   lock (`cleanup.lock`, released automatically if the process dies), so attempts never
   interleave. Cleanup refuses to run `compose down` if the project contains a resource
-  without the run label, lists leftovers by label afterwards, prints any failure, exits
+  without the run label, takes the project down with every profile enabled (so volumes used
+  only by `tlsgen` and the verifier go too), removes by id any leftover volume or network that
+  carries both the run label and the project label, lists leftovers by label afterwards, prints any failure, exits
   non-zero (3 when the rehearsal itself passed) and keeps the lock until a later `--down`
   succeeds.
 - **One local Docker endpoint.** `run-acquire` resolves the endpoint with Docker CLI 29.4.3
@@ -115,7 +117,7 @@ JSON line per run in `.local/evidence-<ts>.jsonl` plus the sanitized log
 | datastores | authenticated probes (Postgres through the stock `psql` client): accepted with the generated password, wrong or empty password refused; ClickHouse accepted, wrong password and passwordless `default` rejected; NATS requires auth, token accepted, none or wrong rejected |
 | isolation | `/proc/net/tcp{,6}` listeners are exactly the five expected loopback ports (no `0.0.0.0` or `::`), and nothing answers on the namespace's non-loopback addresses |
 | tls | chain verifies against the rehearsal CA, TLS >= 1.2, unknown or missing SNI gets a refused handshake (separate from 421), `http://` returns 308 to the fixed origin with path and query preserved |
-| host | name, name with port, upper case, trailing dot accepted; other names, wrong port, IPs 421; app middleware still 403s an untrusted Host and ignores `x-middleware-subrequest` |
+| host | name, name with port, upper case, trailing dot accepted; other names, wrong port, IPs 421 (from the sandbox block for a wrong port, from the HTTPS `default_server` for a foreign name, which also refuses unknown or missing SNI at the handshake); app middleware still 403s an untrusted Host and ignores `x-middleware-subrequest` |
 | reads | 9 dashboard pages 200; BFF JSON with exact field checks on fixture rows; HEAD never 5xx; typed ClickHouse read (column types, values, fresh timestamps, row counts) |
 | mutations | POST, PUT, PATCH, DELETE, OPTIONS refused at the edge with `read-only sandbox`; Postgres row hashes, ClickHouse counts and NATS message count unchanged before and after; upstream CSRF control also rejected |
 | disclosure | every one of the 9 exercised pages is parsed for referenced `/_next/static/` assets (markup, `Link` preload headers, JSON flight data and fetched stylesheets, every asset type including `.otf`, each fetched with its exact query, parentheses included when the URL is quoted, and only the fragment dropped); each must return 200, with no cap and no exemption (a page with no assets, a non-200 asset or reaching the 2000-asset ceiling is a FAIL). Headers and bodies of all pages and assets are scanned: no secret value, dev default or bearer token, no `Authorization`, `X-Powered-By` or versioned `Server` header; `/.env` not served |

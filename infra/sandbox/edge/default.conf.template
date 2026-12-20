@@ -45,11 +45,15 @@ server {
 }
 
 # Unknown or missing SNI: refuse the TLS handshake. This is separate from the 421 Host
-# rejection below, which only applies after a handshake for the sandbox name.
+# rejection, which applies after a valid handshake for the sandbox name. nginx picks the
+# server for each request from the Host header, so a foreign Host sent over a good
+# connection lands in this default server and must be answered here, explicitly.
 server {
     listen ${SANDBOX_EDGE_LISTEN}:${SANDBOX_HTTPS_PORT} ssl default_server;
     server_name _;
     ssl_reject_handshake on;
+    default_type application/json;
+    return 421 '{"error":"misdirected request"}';
 }
 
 server {

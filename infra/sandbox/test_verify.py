@@ -569,3 +569,28 @@ def test_disclosure_fetches_urls_with_parentheses_exactly_as_written():
     fetched = sorted(p for _, p in ctx.client.requests if p.startswith("/_next/"))
     assert fetched == sorted(routes), fetched
     assert not [line for line in lines if line.startswith("FAIL")], lines
+
+
+@pytest.mark.skipif(not HAS_COMPOSE, reason="docker compose CLI not installed")
+def test_volumes_used_only_by_profile_services_are_known_and_labelled(tmp_path):
+    env_file = tmp_path / "sandbox.env"
+    env = audit.generate_env()
+    env_file.write_text(audit.render_env(env))
+    default, err = verify.render(env_file)
+    everything, err2 = verify.render(env_file, "--profile", "*")
+    assert default is not None and everything is not None, err or err2
+
+    def used(cfg):
+        return {
+            v["source"]
+            for svc in cfg["services"].values()
+            for v in svc.get("volumes", [])
+            if v.get("type") == "volume"
+        }
+
+    profile_only = used(everything) - used(default)
+    assert profile_only == {"tls_ca", "qdrant_storage", "minio_data"}, (
+        "a new profile-only volume needs cleanup coverage"
+    )
+    for name in profile_only:
+        assert everything["volumes"][name]["labels"][audit.RUN_LABEL] == env["SANDBOX_RUN_ID"]
