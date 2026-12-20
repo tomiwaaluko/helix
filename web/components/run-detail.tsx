@@ -47,15 +47,25 @@ export function RunDetail({ id }: { id: string }) {
 
   const cancel = useMutation({
     mutationFn: () => cancelRun(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["run", id] }),
+    onSettled: (_data, error) => {
+      const refresh = Promise.all([
+        qc.invalidateQueries({ queryKey: ["run", id] }),
+        qc.invalidateQueries({ queryKey: ["runs"] }),
+      ]);
+      // Show failures immediately, even if the follow-up GET has stalled.
+      if (!error) return refresh;
+      void refresh;
+    },
   });
 
   if (isLoading) return <Skeleton className="h-40 w-full" />;
-  if (isError)
-    return (
+  // A failed refetch keeps the last known run (react-query leaves `data` in place), so the page,
+  // and any cancel error on it, stay visible; only a run we never loaded is a load failure.
+  if (!run) {
+    return isError ? (
       <p className="text-sm text-destructive">Failed to load run: {(error as Error).message}</p>
-    );
-  if (!run) return null;
+    ) : null;
+  }
 
   const canCancel = !TERMINAL.includes(run.status);
 
@@ -85,6 +95,17 @@ export function RunDetail({ id }: { id: string }) {
           </div>
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-3 text-sm">
+          {cancel.isError && (
+            <p role="alert" className="col-span-2 text-sm text-destructive">
+              {cancel.error.message}
+            </p>
+          )}
+          {isError && (
+            <p className="col-span-2 text-xs text-muted-foreground">
+              Couldn&apos;t refresh this run ({(error as Error).message}); showing the last known
+              state.
+            </p>
+          )}
           <Field label="Workflow" value={run.workflow_id} mono />
           <Field label="Trace" value={run.trace_id} mono />
           <Field label="Submitted by" value={run.submitted_by || "—"} />

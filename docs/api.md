@@ -35,7 +35,7 @@ service Orchestrator {
 
 - **RegisterWorker** returns a worker_id, the pools the worker is assigned to, and a lease duration.
 - **Heartbeat** is bidi-streaming. Workers push load metrics every 5s; the orchestrator returns dispatch hints and drain signals. Connection loss past `lease_duration` marks the worker dead and reassigns its in-flight tasks.
-- **CompleteTask** is **idempotent on `(task_id, attempt_number)`**. Workers may retry it freely after partial network failure. The response indicates whether the result was accepted, superseded, or dropped (e.g., the run was already canceled).
+- **CompleteTask** is **idempotent on `(task_id, attempt_number)`**. Workers may retry it freely after partial network failure. The response indicates whether the result was accepted or superseded. A result is superseded, and writes nothing, when its task is already succeeded, failed, cancelled or dead, or its run is already succeeded, failed or cancelled (e.g., the run was canceled).
 - **Checkpoint** persists progress for a long-running task. Stored to Postgres; visibility timeout extends automatically.
 - **GetWorkflow** returns the materialized DAG for the run a task belongs to, used by workers that branch on prior task outputs.
 
@@ -85,7 +85,7 @@ Request bodies are capped at 1 MiB; a larger body gets `413 {"error":"request bo
 | POST | `/api/v1/runs` | Submit a run. Body: `{workflow_id, input, idempotency_key?}` |
 | GET | `/api/v1/runs/{run_id}` | Fetch run state including task tree |
 | GET | `/api/v1/runs` | List runs, filterable by `workflow_id`, `status`, `created_after` |
-| POST | `/api/v1/runs/{run_id}/cancel` | Cancel a running run. Idempotent. |
+| POST | `/api/v1/runs/{run_id}/cancel` | Cancel a run that has not finished. Repeating it on a cancelled run is a no-op. See "Cancelling a run". |
 | GET | `/api/v1/runs/{run_id}/events` | SSE stream of lifecycle events (`task.started`, `task.completed`, `task.failed`, `run.completed`, `run.failed`, `checkpoint.created`) |
 | POST | `/api/v1/runs/{run_id}/replay` | Create a new run that replays this one. Body: `{mode: "deterministic"|"live", overrides?}` |
 
@@ -99,6 +99,55 @@ Request bodies are capped at 1 MiB; a larger body gets `413 {"error":"request bo
 > or `artifacts/`; any other value, `s3://` or not, is returned as text. Returns
 > 503 when `CLICKHOUSE_URL` is not set. `web/openapi.yaml` (now includes `SpanRecord` +
 > `TraceResponse`) is the source for dashboard-generated types. SSE and `replay` not yet.
+
+#### Cancelling a run
+
+`POST /api/v1/runs/{run_id}/cancel` has no body. In one transaction it cancels the run, its
+pending, ready and running tasks, and the finetune and embedding jobs linked to it. Tasks that
+already succeeded, failed or died keep their status and attempt history.
+
+| Status | Body | When |
+|---|---|---|
+| `200` | `{"status":"cancelled","run_id":"..."}` | The run was pending or running, or was already cancelled. A repeat is identical to the first call and changes nothing. |
+| `404` | `{"error":"run not found"}` | No such run (an ID that is not a UUID counts as unknown). |
+| `409` | `{"error":"run already finished"}` | The run already `succeeded` or `failed`. Nothing is changed. |
+| `500` | `{"error":"failed to cancel run"}` | Anything unexpected. Normally the transaction rolled back and nothing changed, but if the connection is lost while the outcome is being committed, the cancel may or may not have taken effect: refetch the run, or repeat the request (cancel is idempotent). |
+
+A cancelled finetune job gets `finetune_jobs.status = 'cancelled'`. Its embedding job, if it was
+still in flight (`queued`, `mining`, `training`, `evaluating`), becomes `failed` with
+`metrics.reason = "cancelled"`; metrics already recorded stay. Jobs already in a terminal status
+are left alone. A cancel does not interrupt a worker that is already running the task (worker-side
+propagation is a later slice). A result the worker sends afterwards is rejected (`CompleteTask`
+returns `superseded`). A checkpoint it sends afterwards is acknowledged and ignored: the `Checkpoint`
+RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
+nor the embedding job phase changes. Neither can change any of the state above.
+
+Failure and rollout notes:
+
+- **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST
+  /api/v1/finetune-jobs` commits the job, run, task and embedding row together, then publishes the
+  task to NATS. If the publish fails, or the response is lost after the commit, the client sees a
+  `500` although the job exists. It counts toward its eval split's canary use count even after cancellation. Check for the original job (`GET /api/v1/finetune-jobs`) before retrying the `POST`,
+  or a retry creates a second job. The job can be cancelled from the dashboard either way. Durable
+  recovery of an undispatched task is the later S5.2 slice (no outbox here).
+- **Cancel does not interrupt a worker.** A running task keeps computing until it reports, and the
+  report is then superseded (worker-side propagation is S5.3).
+- **Runs cancelled before this change are not reconciled.** The old cancel marked only the run and
+  its tasks, so a legacy cancelled run can still have a live finetune job or an in-flight embedding
+  job. Repeating the cancel on it returns `200` and, by design, changes nothing; this slice makes no
+  retrospective data update. A read-only query to list them is in `ISSUES.md` ("Before deploying
+  S1.4").
+- **Rollout:** drain the old orchestrator's HTTP and gRPC writers before the new ones take
+  traffic. The old `CompleteTask` locked the task before the run, the reverse of the new order, so
+  both versions writing at once can deadlock (Postgres aborts one transaction) and the old version
+  ignores every terminal-state guard above. **Rollback** to the old version restores the old write
+  behaviour, including the guards' absence; rows the new version wrote use existing statuses
+  (`cancelled` finetune job, `failed` embedding job with `metrics.reason = "cancelled"`), so no data
+  change is needed either way. No schema change is involved.
+
+By-ID reads (`GET /runs/{run_id}`, `/runs/{run_id}/trace`, `/finetune-jobs/{job_id}`,
+`/embedding-jobs/{job_id}`) return `404` only when the row does not exist, and a generic `500`
+when the lookup itself failed. They keep returning `503` when the backing service is not configured.
 
 Replay modes:
 - `deterministic` short-circuits every recorded LLM call, retrieval, and tool call by `(input_hash, model_id, tool_name)`. Used for debugging and regression. Bytewise-identical output is the contract.

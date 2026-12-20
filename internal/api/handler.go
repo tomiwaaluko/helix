@@ -64,15 +64,13 @@ type llmCallQuerier interface {
 
 // finetuneJobStorer manages finetune job CRUD in Postgres.
 type finetuneJobStorer interface {
-	CreateFinetuneJob(ctx context.Context, in store.FinetuneJobInput) (store.FinetuneJob, error)
-	SetFinetuneJobRun(ctx context.Context, jobID, runID string) error
+	SubmitFinetuneJob(ctx context.Context, in store.FinetuneSubmitInput) (store.FinetuneSubmission, error)
 	GetFinetuneJob(ctx context.Context, jobID string) (store.FinetuneJob, error)
 	ListFinetuneJobs(ctx context.Context) ([]store.FinetuneJob, error)
 }
 
 // embeddingJobStorer manages embedding job CRUD in Postgres.
 type embeddingJobStorer interface {
-	CreateEmbeddingJob(ctx context.Context, baseModel string, finetuneJobID string) (store.EmbeddingJob, error)
 	GetEmbeddingJob(ctx context.Context, jobID string) (store.EmbeddingJob, error)
 	ListEmbeddingJobs(ctx context.Context) ([]store.EmbeddingJob, error)
 }
@@ -372,8 +370,11 @@ func (h *Handler) getRun(w http.ResponseWriter, r *http.Request) {
 			"run_id", runID,
 			"error", err,
 		)
-		// Treat "not found" as 404 when the error message matches.
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load run"})
 		return
 	}
 
@@ -394,20 +395,27 @@ func (h *Handler) getRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // cancelRun handles POST /api/v1/runs/{run_id}/cancel.
+// 200 for a first or repeated cancel (same body), 404 for an unknown run, 409 for a run that
+// already succeeded or failed, and a generic 500 for anything else.
 func (h *Handler) cancelRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 
-	if err := h.store.CancelRun(r.Context(), runID); err != nil {
+	switch err := h.store.CancelRun(r.Context(), runID); {
+	case err == nil:
+		h.logger.InfoContext(r.Context(), "run cancelled", "run_id", runID)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled", "run_id": runID})
+	case errors.Is(err, store.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+	case errors.Is(err, store.ErrAlreadyTerminal):
+		h.logger.InfoContext(r.Context(), "cancelRun: run already finished", "run_id", runID, "error", err)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "run already finished"})
+	default:
 		h.logger.ErrorContext(r.Context(), "cancelRun: store.CancelRun failed",
 			"run_id", runID,
 			"error", err,
 		)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to cancel run"})
-		return
 	}
-
-	h.logger.InfoContext(r.Context(), "run cancelled", "run_id", runID)
-	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled", "run_id": runID})
 }
 
 // traceResponse is the GET /api/v1/runs/{run_id}/trace response body.
@@ -448,7 +456,11 @@ func (h *Handler) getTrace(w http.ResponseWriter, r *http.Request) {
 	run, err := h.store.GetRun(r.Context(), runID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "getTrace: store.GetRun failed", "run_id", runID, "error", err)
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load run"})
 		return
 	}
 
@@ -843,49 +855,38 @@ func (h *Handler) createFinetuneJob(w http.ResponseWriter, r *http.Request) {
 		body.CorpusAlias = "corpus.active"
 	}
 
-	job, err := h.finetuneJobs.CreateFinetuneJob(r.Context(), store.FinetuneJobInput{
-		TrainSplit:  body.TrainSplit,
-		EvalSplit:   body.EvalSplit,
-		CorpusAlias: body.CorpusAlias,
-	})
+	// The job, its run and root task, and (when embedding jobs are configured) its embedding row
+	// are created and linked in one transaction before anything is dispatched. If that fails
+	// nothing exists and nothing is published; once it commits, a cancel can always find the
+	// linkage, even if the dispatch below fails.
+	in := store.FinetuneSubmitInput{
+		FinetuneJobInput: store.FinetuneJobInput{
+			TrainSplit:  body.TrainSplit,
+			EvalSplit:   body.EvalSplit,
+			CorpusAlias: body.CorpusAlias,
+		},
+		SubmittedBy: "api",
+		TaskInput: func(job store.FinetuneJob) ([]byte, error) {
+			return json.Marshal(map[string]any{
+				"job_id":       job.ID,
+				"train_split":  body.TrainSplit,
+				"eval_split":   body.EvalSplit,
+				"corpus_alias": body.CorpusAlias,
+				"canary_uses":  job.CanaryUses, // the worker's gate warns past its max_canary_uses
+			})
+		},
+	}
+	if h.embeddingJobs != nil {
+		in.EmbeddingBaseModel = "nomic-ai/nomic-embed-text-v1.5"
+	}
+
+	sub, err := h.finetuneJobs.SubmitFinetuneJob(r.Context(), in)
 	if err != nil {
-		h.logger.ErrorContext(r.Context(), "createFinetuneJob: CreateFinetuneJob failed", "error", err)
+		h.logger.ErrorContext(r.Context(), "createFinetuneJob: SubmitFinetuneJob failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create finetune job"})
 		return
 	}
-
-	// Build task input JSON and create a run/task.
-	inputBytes, _ := json.Marshal(map[string]any{
-		"job_id":       job.ID,
-		"train_split":  body.TrainSplit,
-		"eval_split":   body.EvalSplit,
-		"corpus_alias": body.CorpusAlias,
-		"canary_uses":  job.CanaryUses, // the worker's gate warns past its max_canary_uses
-	})
-
-	run, task, err := h.store.CreateRun(r.Context(), store.CreateRunInput{
-		WorkflowName: "finetune_job",
-		Input:        inputBytes,
-		SubmittedBy:  "api",
-	})
-	if err != nil {
-		h.logger.ErrorContext(r.Context(), "createFinetuneJob: CreateRun failed", "job_id", job.ID, "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create run for finetune job"})
-		return
-	}
-
-	if err := h.finetuneJobs.SetFinetuneJobRun(r.Context(), job.ID, run.ID); err != nil {
-		h.logger.WarnContext(r.Context(), "createFinetuneJob: SetFinetuneJobRun failed (non-fatal)",
-			"job_id", job.ID, "run_id", run.ID, "error", err)
-	}
-
-	// Best-effort: create a linked embedding job row so the embeddings view tracks this pipeline.
-	if h.embeddingJobs != nil {
-		if _, ejErr := h.embeddingJobs.CreateEmbeddingJob(r.Context(), "nomic-ai/nomic-embed-text-v1.5", job.ID); ejErr != nil {
-			h.logger.WarnContext(r.Context(), "createFinetuneJob: CreateEmbeddingJob failed (non-fatal)",
-				"job_id", job.ID, "error", ejErr)
-		}
-	}
+	job, run, task := sub.Job, sub.Run, sub.Task
 
 	env := &helixv1.TaskEnvelope{
 		TaskId:          task.ID,
@@ -893,7 +894,7 @@ func (h *Handler) createFinetuneJob(w http.ResponseWriter, r *http.Request) {
 		WorkflowName:    "finetune_job",
 		WorkflowVersion: 1,
 		NodeId:          "root",
-		InputJson:       inputBytes,
+		InputJson:       task.Input,
 		AttemptNumber:   1,
 		TraceId:         run.TraceID,
 		Deadline:        time.Now().Add(2 * time.Hour).Format(time.RFC3339),
@@ -947,7 +948,11 @@ func (h *Handler) getFinetuneJob(w http.ResponseWriter, r *http.Request) {
 	job, err := h.finetuneJobs.GetFinetuneJob(r.Context(), jobID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "getFinetuneJob: GetFinetuneJob failed", "job_id", jobID, "error", err)
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "finetune job not found"})
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "finetune job not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load finetune job"})
 		return
 	}
 	writeJSON(w, http.StatusOK, job)
@@ -1025,7 +1030,11 @@ func (h *Handler) getEmbeddingJob(w http.ResponseWriter, r *http.Request) {
 	job, err := h.embeddingJobs.GetEmbeddingJob(r.Context(), jobID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "getEmbeddingJob: GetEmbeddingJob failed", "job_id", jobID, "error", err)
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "embedding job not found"})
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "embedding job not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load embedding job"})
 		return
 	}
 	h.presignArtifact(r.Context(), &job)

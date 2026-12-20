@@ -268,3 +268,50 @@ func TestCheckpoint_StoreError_ReturnsInternal(t *testing.T) {
 		t.Errorf("want codes.Internal, got %v", status.Code(err))
 	}
 }
+
+// ── superseded completions ────────────────────────────────────────────────────
+
+// countingJobs counts how often the finetune and embedding finalizers run.
+type countingJobs struct{ finalized, outcomes int }
+
+func (c *countingJobs) FinalizeFinetuneJob(context.Context, string, []byte, string) error {
+	c.finalized++
+	return nil
+}
+
+func (c *countingJobs) UpdateEmbeddingJobOutcome(context.Context, string, string, int, []byte, []byte, string, bool) error {
+	c.outcomes++
+	return nil
+}
+
+func (c *countingJobs) UpdateEmbeddingJobPhase(context.Context, string, string) error { return nil }
+
+// A completion the store supersedes (late result after a cancel, or a duplicate) must not run
+// the finalizers: they would overwrite the cancelled job state the store just protected.
+func TestCompleteTask_Superseded_SkipsTheJobFinalizers(t *testing.T) {
+	for _, tc := range []struct {
+		disposition string
+		wantRuns    int
+	}{{"superseded", 0}, {"accepted", 1}} {
+		t.Run(tc.disposition, func(t *testing.T) {
+			jobs := &countingJobs{}
+			ms := &testutil.MockStore{
+				CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) { return tc.disposition, nil },
+			}
+			srv := grpcserver.NewServer(ms, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).
+				WithFinetuneJobs(jobs).WithEmbeddingJobs(jobs)
+			resp, err := srv.CompleteTask(context.Background(), &helixv1.CompleteTaskRequest{
+				Result: &helixv1.TaskResult{
+					TaskId: "task-1", Status: "succeeded", WorkerId: "w",
+					OutputJson: []byte(`{"job_id":"fj-1","outcome":"promoted"}`),
+				},
+			})
+			if err != nil || resp.GetDisposition() != tc.disposition {
+				t.Fatalf("CompleteTask = %v, %v; want disposition %q", resp, err, tc.disposition)
+			}
+			if jobs.finalized != tc.wantRuns || jobs.outcomes != tc.wantRuns {
+				t.Errorf("finalizers ran finetune=%d embedding=%d times, want %d each", jobs.finalized, jobs.outcomes, tc.wantRuns)
+			}
+		})
+	}
+}

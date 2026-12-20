@@ -5,6 +5,152 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
+
+**Timestamp:** 2026-12-19 20:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+7b9cfa0 fix: serialize canary counts per eval split; show cancel errors at once (S1.4 review)
+```
+```
+On branch t3/s14-cancel-state
+nothing to commit, working tree clean
+```
+
+**Current task:** CodeRabbit review of PR 25 at head 27d9dde. Local only: not pushed.
+
+**What shipped:**
+- `createFinetuneJob` runs in a transaction and takes `pg_advisory_xact_lock` on the eval split
+  before counting, in both entry points (`CreateFinetuneJob` and `SubmitFinetuneJob`). Concurrent
+  jobs on one split now count each other; other splits do not wait. No schema change.
+- The run page no longer returns the refetch promise from `onSettled` (react-query awaits it
+  before settling a mutation), so a cancel failure appears at once and the button re-enables while
+  the follow-up GET is pending.
+- Docs: rollout notes in `docs/api.md` and `ISSUES.md` ("Before deploying S1.4"): drain old
+  HTTP/gRPC writers, legacy cancelled runs are not reconciled (read-only detection query),
+  rollback restores the old write behaviour, workers are not interrupted (S5.3), and the commit,
+  response and NATS publish gap needs a check of the original job before retrying (S5.2).
+  `docs/data-model.md` and the old "counts low at the same instant" note in `ISSUES.md` updated.
+
+**Evidence:** new `TestCanaryUses_ConcurrentCreationsOnOneSplitGetDistinctCounts` (3 Submit + 3
+Create + 1 other-split job, 300ms insert trigger) failed with `[1 1 1 1 1 1]` before the lock and
+passes, stable at `-count=5`. The pending-GET vitest case failed (`Unable to find role="alert"`)
+before the fix. Store integration and `cmd/orchestrator` pass on the captain's loopback Postgres
+(no `itest_*` schemas left); `internal/api` and `internal/grpc` unit tests pass; `go vet` clean
+with and without `-tags integration`; web lint, prettier, tsc, vitest (127) and build pass.
+`make lint` was not run (it includes the holdout checksum).
+
+**What's next:** S1.5, S5.2, S5.3 as before.
+
+**Open questions / gotchas:**
+- Windows host: test binaries are intermittently blocked by an application-control policy; rerun
+  the package (ISSUES.md "Windows host").
+
+## 2026-12-19 — Devin (T3 Code) → next session (S1.4 review fixes: late checkpoints, embedding finalizer)
+
+**Timestamp:** 2026-12-19 19:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8fac35d fix: guard late checkpoints and the embedding finalizer against cancel (S1.4 review)
+```
+```
+On branch t3/s14-cancel-state
+nothing to commit, working tree clean
+```
+
+**Current task:** independent review of S1.4 (head 6467406). Follow-up commit on the same branch;
+local only, not pushed.
+
+**What shipped:**
+- `UpsertCheckpoint` takes the run lock, then the task lock (`lockRunAndTask`, shared with
+  `CompleteTask` and `UpdateEmbeddingJobPhase`) and writes only while both are live. A late
+  checkpoint returns nil and changes nothing, so the `Checkpoint` RPC still acks with the same empty
+  response and neither the stored payload nor `updated_at` moves. No proto or worker change.
+- `UpdateEmbeddingJobOutcome` refuses a row that is `failed` with `metrics.reason = 'cancelled'`,
+  tested inside the UPDATE (re-checked after a lock wait). The old guard read the finetune job from
+  the statement snapshot and ignored a terminal finetune job whose embedding job was cancelled.
+- Dashboard: the cancel error and the last known run stay on screen when the refetch fails; a
+  one-line "couldn't refresh" note appears; a run that never loaded still shows the load failure.
+- Docs: a cancel 500 is ambiguous if the commit acknowledgement is lost (refetch or retry; cancel is
+  idempotent); a late checkpoint is acknowledged and ignored. `ISSUES.md` entry extended.
+- Tests: lock holder rolls back and closes at cleanup, async store calls are bounded (10s),
+  `snapshot` now includes the checkpoint row; dropped two redundant cases (`AcceptedOnceThenSuperseded`,
+  `CountsCanaryUses`) and the duplicate handler "repeat cancel" row. Kept the competing lock-order and
+  atomic-rollback cases.
+
+**Evidence:** store integration (real Postgres 15, throwaway schemas, none left) and
+`cmd/orchestrator` pass; the race, checkpoint and finalizer tests pass `-count=4`. The new tests
+failed before the fix (late checkpoint rewrote state and timestamp; finalizer promoted a cancelled
+embedding job). Swapping the lock order in `lockRunAndTask` still fails with `deadlock detected`.
+`go test ./cmd/... ./internal/... ./gen/...` green, `go vet` clean with and without
+`-tags integration`, `make fmt` no diff, web lint/prettier/tsc/vitest (126)/build green.
+
+**What's next:** unchanged from the previous entry (S1.5, S5.3).
+
+**Open questions / gotchas:**
+- `golangci-lint`, `mypy` and `pytest` are still not installed on this host; run `make lint` and
+  `make test` where they are.
+- Windows host: test binaries are intermittently blocked by an application-control policy; rerun
+  the package (ISSUES.md "Windows host").
+
+## 2026-12-19 — Devin (T3 Code) → next session (S1.4: cancel correctness, store + API + dashboard)
+
+**Timestamp:** 2026-12-19 18:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; the code
+commit is the one shown, this entry is a follow-up commit on top):
+```
+e83ac9b fix: cancelling a run holds, with 404/409 outcomes and atomic linkage (S1.4)
+```
+```
+On branch t3/s14-cancel-state
+nothing to commit, working tree clean
+```
+
+**Current task:** Helix S1.4 from `origin/master` 7296bf7, worktree branch `t3/s14-cancel-state`.
+Local only: not pushed, no PR.
+
+**What shipped:**
+- `internal/store`: `ErrNotFound` / `ErrAlreadyTerminal`; `CancelRun` is one transaction, idempotent,
+  locks run -> tasks -> finetune job -> embedding job (`FOR NO KEY UPDATE`), cancels only
+  pending/ready/running tasks, sets `runs.finished_at` once, marks the finetune job `cancelled` and an
+  in-flight embedding job `failed` + `metrics.reason="cancelled"` through the stored links.
+  `CompleteTask` takes the run lock before the task lock and returns `superseded` (writes nothing)
+  for a terminal task (incl. `dead`) or terminal run. `UpdateEmbeddingJobPhase` is now a locked
+  transaction; `FinalizeFinetuneJob` / `UpdateEmbeddingJobOutcome` refuse a cancelled job.
+  `SubmitFinetuneJob` creates and links job + run + task + (configured) embedding row atomically.
+- `internal/api`: cancel returns 200 (first and repeat identical) / 404 / 409 / generic 500;
+  by-ID reads on run, trace, finetune and embedding detail return 404 only for `ErrNotFound`,
+  else a generic 500 (503 for unconfigured unchanged); `createFinetuneJob` dispatches only after
+  `SubmitFinetuneJob` commits.
+- `web/`: cancel error text (404/409/other) in an alert, run and runs-list refetch after every
+  cancel outcome; `openapi.yaml` documents 404/409/500; `api-types.ts` regenerated.
+- Docs: `docs/api.md` ("Cancelling a run"), `CHANGELOG.md`, `ISSUES.md` (3 pipeline traps, 1
+  environment entry).
+
+**Evidence:** store integration tests (real Postgres 15, throwaway schemas) 26 top-level tests pass, race
+tests stable over `-count=5`; deadlock reproduced by reverting `CompleteTask` lock order (tests
+fail), and the old `UpdateEmbeddingJobPhase` fails the late-checkpoint tests. `go test ./cmd/...
+./internal/... ./gen/...` green; `go vet` (with and without `-tags integration`) clean;
+`make fmt` no diff; web lint, prettier, tsc, vitest (124) and `next build` green.
+
+**What's next:** S1.5 (derive the finetune job from task -> run -> `finetune_jobs.run_id`, not
+`output_json.job_id`) can now use `SubmitFinetuneJob`'s linkage as given. S5.3 (worker-side cancel
+propagation) is still open: a cancelled task keeps running until it reports, then is superseded.
+
+**Open questions / gotchas:**
+- `golangci-lint` and `mypy` are not installed on this host, so `make lint` ran only its other
+  parts (holdout integrity, `ruff check`, `go vet`, web lint). Run `make lint` and
+  `make test-store` on the captain's machine or CI.
+- A dispatch failure after a committed submission still returns 500 and leaves a `running`
+  finetune run that nothing will execute; it is now cancellable from the dashboard, but not
+  auto-failed. Left as is (out of scope).
+- `CompleteTask` for an unknown task now wraps `ErrNotFound`; gRPC still maps it to
+  `codes.Internal` (unchanged, to avoid changing worker retry behaviour).
+- Windows host: test binaries are sometimes blocked by an application-control policy; rerun
+  (see ISSUES.md "Windows host").
 ## 2026-12-19 — Devin → next session (S2.4 test env fix + local dense run note)
 
 **Timestamp:** 2026-12-19 EST

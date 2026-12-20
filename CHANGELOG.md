@@ -1,5 +1,34 @@
 ## Unreleased
 
+- **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
+  /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
+  unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a
+  generic 500 otherwise (behaviour change: it used to return 200 for an unknown or a finished run, and 500
+  for a malformed ID). Cancel runs in one transaction that locks the run, then its tasks, then the linked
+  finetune and embedding jobs (stored linkage, not the task payload): unfinished tasks become
+  `cancelled`, succeeded, failed and dead tasks and their attempt history are left alone, the
+  finetune job becomes `cancelled`, and an in-flight embedding job becomes `failed` with
+  `metrics.reason = "cancelled"` (existing metrics kept; no enum migration). `CompleteTask` now takes
+  the run lock before the task lock and returns `superseded`, writing nothing, when the task is
+  succeeded/failed/cancelled/dead or its run is terminal, so a late result can no longer revive a
+  cancelled run and cancel and complete can no longer deadlock. Checkpoints (the stored state
+  and its timestamp, and the embedding job phase) and the job finalizers cannot overwrite a
+  cancelled job; a late `Checkpoint` is acknowledged and ignored, and the embedding finalizer is
+  refused by the embedding row's own cancellation marker. `POST /api/v1/finetune-jobs` creates the job, run,
+  task and embedding row and links them in one transaction before dispatching, so a failed
+  submission publishes nothing and a committed one is always cancellable.
+  `GET /runs/{id}`, `/runs/{id}/trace`, `/finetune-jobs/{id}` and `/embedding-jobs/{id}` return 404
+  only for a missing row and a generic 500 for a failed lookup (503 when unconfigured, unchanged).
+  A 500 from cancel is ambiguous if the commit acknowledgement was lost, so clients should refetch
+  or retry (cancel is idempotent). The dashboard shows the 404/409/500 reason on the run page,
+  refetches the run after any cancel outcome, and shows the cancel error at once, keeping it
+  visible even if that refetch is slow or fails. Jobs created at the same instant on one eval
+  split now count each other: creation is serialized per split with a transaction-scoped advisory
+  lock, in both `CreateFinetuneJob` and `SubmitFinetuneJob`, so the promotion gate's canary-reuse
+  count no longer undercounts under concurrency. Rollout caveats (drain old writers, legacy
+  cancelled runs are not reconciled, rollback restores the old write behaviour, the commit and
+  publish gap) are in `docs/api.md` and `ISSUES.md`. No migration, proto or worker change; a
+  running worker is not interrupted.
 - **Test fix: S3 resolver refusal test no longer inherits `S3_ENDPOINT`.**
   `test_an_s3_checkpoint_without_an_artifact_store_is_refused` now pins the env with
   `monkeypatch` and runs with the endpoint absent and with a dummy inherited one. Test-only.

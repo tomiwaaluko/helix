@@ -55,4 +55,87 @@ describe("RunDetail", () => {
     await screen.findByText("run-1");
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
+
+  it("refetches the run after a cancel and shows the final status", async () => {
+    mockFetchRun
+      .mockResolvedValueOnce(runDetail({ status: "running" }))
+      .mockResolvedValue(runDetail({ status: "cancelled" }));
+    mockCancelRun.mockResolvedValue(undefined);
+    renderWithClient(<RunDetail id="run-1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(mockFetchRun).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("explains a 409 and refetches so the run shows the state that blocked the cancel", async () => {
+    mockFetchRun
+      .mockResolvedValueOnce(runDetail({ status: "running" }))
+      .mockResolvedValue(runDetail({ status: "succeeded" }));
+    mockCancelRun.mockRejectedValue(
+      new Error("This run already finished, so it can't be cancelled."),
+    );
+    renderWithClient(<RunDetail id="run-1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/already finished/i);
+    await waitFor(() => expect(mockFetchRun).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("keeps the Cancel button and shows the error when the cancel fails unexpectedly", async () => {
+    mockFetchRun.mockResolvedValue(runDetail({ status: "running" }));
+    mockCancelRun.mockRejectedValue(new Error("Cancel failed (500)."));
+    renderWithClient(<RunDetail id="run-1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cancel failed (500)");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
+
+  it("keeps the cancel error and the last known run visible when the refresh also fails", async () => {
+    mockFetchRun
+      .mockResolvedValueOnce(runDetail({ status: "running" }))
+      .mockRejectedValue(new Error("request failed (502): bad gateway"));
+    mockCancelRun.mockRejectedValue(
+      new Error("This run already finished, so it can't be cancelled."),
+    );
+    renderWithClient(<RunDetail id="run-1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(mockFetchRun).toHaveBeenCalledTimes(2));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/already finished/i);
+    expect(screen.getByText("run-1")).toBeInTheDocument();
+    expect(screen.getByText(/couldn't refresh/i)).toHaveTextContent(/502/);
+    expect(screen.queryByText(/failed to load run/i)).not.toBeInTheDocument();
+  });
+
+  it("still shows a load failure when there is no run to show", async () => {
+    mockFetchRun.mockRejectedValue(new Error("request failed (500): boom"));
+    renderWithClient(<RunDetail id="run-1" />);
+    expect(await screen.findByText(/failed to load run/i)).toBeInTheDocument();
+  });
+
+  it("shows a cancel failure at once, while the follow-up refetch is still pending", async () => {
+    mockFetchRun
+      .mockResolvedValueOnce(runDetail({ status: "running" }))
+      .mockReturnValue(new Promise(() => {})); // the refetch never settles
+    mockCancelRun.mockRejectedValue(new Error("Cancel failed (500)."));
+    renderWithClient(<RunDetail id="run-1" />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Cancel failed (500)");
+    expect(mockFetchRun).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  });
 });

@@ -91,7 +91,7 @@ type Store interface {
 	// CreateRun creates a new run and its root task, returning both.
 	CreateRun(ctx context.Context, in CreateRunInput) (Run, Task, error)
 
-	// GetRun retrieves a run by ID, populating TaskIDs.
+	// GetRun retrieves a run by ID, populating TaskIDs. An unknown or malformed ID wraps ErrNotFound.
 	GetRun(ctx context.Context, runID string) (Run, error)
 
 	// ListTasksForRun returns the tasks belonging to a run, ordered by id.
@@ -100,7 +100,10 @@ type Store interface {
 	// ListRuns returns up to 100 runs, optionally filtered by status.
 	ListRuns(ctx context.Context, status string) ([]Run, error)
 
-	// CancelRun cancels a run and all its pending/ready/running tasks.
+	// CancelRun cancels a run, its pending/ready/running tasks, and the finetune and embedding
+	// jobs linked to it, atomically. Repeating it on a cancelled run is a no-op returning nil.
+	// Returns an error wrapping ErrNotFound for an unknown run and ErrAlreadyTerminal for a run
+	// that already succeeded or failed.
 	CancelRun(ctx context.Context, runID string) error
 
 	// RegisterWorker registers a new worker and returns its ID and lease.
@@ -113,10 +116,12 @@ type Store interface {
 	IsWorkerDraining(ctx context.Context, workerID string) (bool, error)
 
 	// CompleteTask records a task attempt result and advances run/task status.
-	// Returns "accepted" or "superseded".
+	// Returns "accepted", or "superseded" (nothing written) when the task is already
+	// succeeded/failed/cancelled/dead or its run is already terminal.
 	CompleteTask(ctx context.Context, result TaskResult) (disposition string, err error)
 
-	// UpsertCheckpoint stores or replaces a task's checkpoint state.
+	// UpsertCheckpoint stores or replaces a task's checkpoint state. For a terminal task or run it
+	// is acknowledged (nil) and ignored, so a late checkpoint cannot rewrite what was stored.
 	UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, state []byte) error
 
 	// Close releases underlying resources (e.g. connection pool).

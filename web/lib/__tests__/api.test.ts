@@ -70,3 +70,29 @@ describe("fetchTrace", () => {
     await expect(fetchTrace("run-xyz")).rejects.toThrow("503");
   });
 });
+
+describe("cancelRun", () => {
+  it("POSTs to the BFF cancel path and resolves on 200", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ status: "cancelled", run_id: "run-1" }), { status: 200 }),
+    );
+    const { cancelRun } = await import("@/lib/api");
+    await expect(cancelRun("run-1")).resolves.toBeUndefined();
+    expect(fetch).toHaveBeenCalledWith("/api/runs/run-1/cancel", { method: "POST" });
+  });
+
+  it.each([
+    [404, /not found/i],
+    [409, /already finished/i],
+    [500, /\(500\)/],
+  ])("rejects a %i with a message and the status", async (status, message) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "x" }), { status }),
+    );
+    const { cancelRun, CancelError } = await import("@/lib/api");
+    const err = await cancelRun("run-1").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CancelError);
+    expect((err as InstanceType<typeof CancelError>).status).toBe(status);
+    expect((err as Error).message).toMatch(message);
+  });
+});
