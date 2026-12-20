@@ -5,6 +5,61 @@
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: second review round, still local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern); resumed after a quota interruption
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+bfee07f Build images from commit objects, harden smoke cleanup, select Git Bash (S1.7 review)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** two review findings on 0e0086b plus the Windows Git Bash harness issue. Local only: not pushed;
+no Docker daemon, build or run, network service, security probe, holdout access or checksum was used. The
+uncommitted edits and untracked fixtures left by the interrupted session were inspected, kept and finished.
+
+**What shipped:**
+- `scripts/image_build.sh` now builds from the git objects of one resolved commit: `git archive <commit>` of the roots
+  plus the tracked Dockerfile and `.dockerignore`, with `core.autocrlf` neutralised. Before docker runs it requires
+  regular blobs only (symlinks and submodules refused), regular-file/directory archive members with safe names, and
+  extracted files that match the commit's blob IDs (`git hash-object --no-filters`). Working-tree reads are gone, so a
+  tracked path replaced by a directory or symlinked parent cannot add files; uncommitted edits are not built (the
+  script says so and prints the commit). `GIT` and `DOCKER` override the binaries.
+- `scripts/image_smoke.sh`: each run labels its containers `io.helix.image-smoke=<random id>`; removal verifies the
+  label first (mismatch refused, never removed); a failed removal keeps the ID for 3 bounded rounds at exit; a create
+  whose reply is lost is recovered by listing the label; survivors print `UNRECOVERED ...` and force a non-zero
+  exit; `SMOKE_TIMEOUT`, `CALL_TIMEOUT`, `KILL_GRACE`, `WEB_READY_TIMEOUT` must be positive integers (0 rejected
+  before any docker call); `TIMEOUT_CMD` selects the timeout binary.
+- Git Bash: `infra/docker/gitbash.py` picks Git Bash for the harness (`HELIX_GIT_BASH`, the `bash` beside `git`,
+  standard install paths; probed with `uname -s`, never the WSL launcher); Makefile `IMAGE_BASH ?= bash`
+  (`IMAGE_BASH="C:/Program Files/Git/bin/bash.exe"` per command). The captain's one failing test (fake `timeout` not
+  selected) was the same Git Bash `PATH` ordering that hides fakes on `PATH`; the fixture now pins `TIMEOUT_CMD`,
+  `DOCKER`, `CURL` (and `GIT` for the build wrapper) explicitly.
+- Docs: README (commit-object contexts, Windows, cleanup semantics), CHANGELOG bullet, three `ISSUES.md` entries
+  updated in place.
+
+**Evidence:** `python -m pytest infra/docker` 207 passed (~10.5 min on this host; the smoke tests each spawn bash).
+New regressions: tracked path replaced by a directory, symlinked parent, staged and working-tree edits,
+`core.autocrlf=true`, symlink and submodule entries in the commit, forged archives (extra member, symlink,
+hardlink, three traversal names, altered bytes via a `GIT` shim), failed-then-successful removal, permanently
+failing removal, label mismatch, ambiguous create, zero/malformed deadlines (24 cases), non-GNU timeout, Git Bash
+selection. Mutations that failed the intended test: dropping the blob-ID compare, dropping label adoption,
+forgetting IDs after a failed removal, bare `timeout` in the probe. `ruff check` and `ruff format --check` (worker
+config), `bash -n` on both scripts and `git diff --check` are clean. Dockerfiles are still only parsed by the test
+helper, never by Docker.
+
+**What's next (captain):** `make images IMAGE_BASH=...` from Git Bash if needed, then `make image-smoke`. Commit
+before building: the image contains HEAD, not edits. Worker image, Helm and CI wiring remain separate.
+
+**Open questions / gotchas:**
+- Under Git Bash a fake on `PATH` is not found first (it prepends its own directories); anything the tests need to
+  fake must be selected through an env override (`DOCKER`, `CURL`, `GIT`, `TIMEOUT_CMD`).
+- `make image-check` uses `python3.12`; this host has pytest only for 3.14, so I ran `python -m pytest infra/docker`.
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: review fixes, still local only)
 
 **Timestamp:** 2026-12-20, local session (US Eastern)
