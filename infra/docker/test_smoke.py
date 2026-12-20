@@ -2,17 +2,21 @@
 
 import os
 import re
-import shutil
 import subprocess
 import time
 from pathlib import Path
 
+import gitbash
 import pytest
 
 ROOT = Path(__file__).parent.parent.parent
 SCRIPT = ROOT / "scripts" / "image_smoke.sh"
-BASH = shutil.which("bash")
-pytestmark = pytest.mark.skipif(BASH is None, reason="bash not installed")
+BASH = gitbash.find_bash()
+pytestmark = pytest.mark.skipif(
+    BASH is None,
+    reason="needs a POSIX bash (on Windows Git Bash; set HELIX_GIT_BASH to override)",
+)
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 echo "docker $*" >> "$FAKE_LOG"
@@ -37,10 +41,17 @@ case "$cmd" in
     exit 0 ;;
   create)
     [ -z "${FAKE_CREATE_FAIL:-}" ] || { echo "create refused" >&2; exit 1; }
-    n=$(( $(cat "$FAKE_STATE/count" 2>/dev/null || echo 0) + 1 ))
-    echo "$n" > "$FAKE_STATE/count"
+    n=$(( $(cat "$FAKE_STATE/_count" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$FAKE_STATE/_count"
     id=$(printf '%064x' "$n")
-    echo "$*" > "$FAKE_STATE/$id"
+    stored="$*"
+    key=io.helix.image-smoke
+    [ -z "${FAKE_STRIP_LABEL:-}" ] || stored="${stored//$key=/$key=foreign-}"
+    echo "$stored" > "$FAKE_STATE/$id"
+    if [ -n "${FAKE_CREATE_AMBIGUOUS:-}" ] && [ "$n" = 1 ]; then
+      echo "context deadline exceeded" >&2
+      exit 1
+    fi
     echo "$id"
     exit 0 ;;
   start)
@@ -63,7 +74,33 @@ case "$cmd" in
     exit "${FAKE_GO_EXIT:-1}" ;;
   port) echo "${FAKE_PORT_ADDR:-127.0.0.1:49153}"; exit 0 ;;
   exec) echo "${FAKE_EXEC_UID:-10001}"; exit 0 ;;
-  rm|stop|logs|kill) exit 0 ;;
+  ps)
+    id=""; lab=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --filter) case "$2" in id=*) id="${2#id=}" ;; label=*) lab="${2#label=}" ;; esac; shift ;;
+      esac
+      shift
+    done
+    for f in "$FAKE_STATE"/[0-9a-f]*[0-9a-f]; do
+      [ -f "$f" ] || continue
+      cid=$(basename "$f")
+      [ ! -e "$FAKE_STATE/removed/$cid" ] || continue
+      [ -z "$id" ] || [ "$cid" = "$id" ] || continue
+      if [ -n "$lab" ]; then grep -Eq -- "--label ${lab}( |\$)" "$f" || continue; fi
+      echo "$cid"
+    done
+    exit 0 ;;
+  rm)
+    id="${@: -1}"
+    [ "${FAKE_RM_FAIL:-}" != always ] || { echo "removal in progress" >&2; exit 1; }
+    if [ -n "${FAKE_RM_FAIL_FIRST:-}" ] && [ ! -e "$FAKE_STATE/rmtried/$id" ]; then
+      mkdir -p "$FAKE_STATE/rmtried"; : > "$FAKE_STATE/rmtried/$id"
+      echo "removal in progress" >&2; exit 1
+    fi
+    mkdir -p "$FAKE_STATE/removed"; : > "$FAKE_STATE/removed/$id"
+    exit 0 ;;
+  stop|logs|kill) exit 0 ;;
 esac
 exit 0
 """
@@ -113,6 +150,9 @@ def run_smoke(
         # Pinned to the fakes whatever the caller's environment says.
         "DOCKER": (bindir / "docker").as_posix(),
         "CURL": (bindir / "curl").as_posix(),
+        # Git Bash puts its own /usr/bin ahead of PATH additions, so a fake `timeout` on PATH is
+        # never found by name: select it (or the real one) explicitly, never by ambient lookup.
+        "TIMEOUT_CMD": (bindir / "timeout").as_posix() if bad_timeout else "timeout",
         "FAKE_LOG": log.as_posix(),
         "FAKE_STATE": state.as_posix(),
         "WEB_READY_TIMEOUT": "5",
@@ -123,13 +163,22 @@ def run_smoke(
     for ambient in ("IMAGE_TAG", "ORCHESTRATOR_IMAGE", "COLLECTOR_IMAGE", "WEB_IMAGE"):
         env.pop(ambient, None)
     proc = subprocess.run(
-        [BASH, SCRIPT.as_posix(), *[]], env=env, capture_output=True, text=True, timeout=120
+        [BASH, SCRIPT.as_posix()], env=env, capture_output=True, text=True, timeout=120
     )
     return proc, log.read_text().splitlines()
 
 
 def created_ids(calls: list[str], tmp_path: Path) -> list[str]:
-    return sorted(p.name for p in (tmp_path / "state").iterdir() if p.name != "count")
+    return sorted(p.name for p in (tmp_path / "state").iterdir() if HEX64.match(p.name))
+
+
+def marked_removed(tmp_path: Path) -> list[str]:
+    d = tmp_path / "state" / "removed"
+    return sorted(p.name for p in d.iterdir()) if d.exists() else []
+
+
+def rm_calls(calls: list[str], cid: str) -> int:
+    return sum(1 for c in calls if c == f"docker rm -f {cid}")
 
 
 def removed_ids(calls: list[str]) -> list[str]:
@@ -271,8 +320,15 @@ def test_a_stuck_go_container_hits_a_hard_deadline_and_is_removed(tmp_path):
 def test_refuses_to_run_without_a_working_gnu_timeout(tmp_path):
     proc, calls = run_smoke(tmp_path, bad_timeout=True)
     assert proc.returncode != 0
-    assert "timeout" in output(proc)
-    assert not [c for c in calls if c.startswith("docker create")]
+    assert "GNU timeout is required" in proc.stderr, "the fake timeout must have been selected"
+    assert calls == []
+
+
+def test_ambient_timeout_cmd_cannot_replace_the_pinned_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("TIMEOUT_CMD", "/nonexistent/timeout")
+    proc, calls = run_smoke(tmp_path)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls
 
 
 @pytest.mark.parametrize("user", ["root", "0", "0:0", "", "helix", "10001:0x"])
@@ -308,3 +364,89 @@ def test_rejects_a_dashboard_that_never_becomes_ready(tmp_path):
     proc, _ = run_smoke(tmp_path, FAKE_GOOD_CODE="000")
     assert proc.returncode != 0
     assert "ready" in output(proc)
+
+
+def run_ids(calls: list[str]) -> set[str]:
+    return {
+        m.group(1)
+        for c in calls
+        if c.startswith("docker create")
+        and (m := re.search(r"--label io\.helix\.image-smoke=(\S+)", c))
+    }
+
+
+def test_every_container_carries_this_runs_ownership_label(tmp_path):
+    _, calls = run_smoke(tmp_path)
+    creates = [c for c in calls if c.startswith("docker create")]
+    assert creates and all("--label io.helix.image-smoke=" in c for c in creates)
+    ids = run_ids(calls)
+    assert len(ids) == 1 and re.fullmatch(r"[0-9a-f]{16}", next(iter(ids)))
+
+
+def test_each_run_gets_its_own_label_value(tmp_path):
+    values = []
+    for n in range(2):
+        sub = tmp_path / str(n)
+        sub.mkdir()
+        _, calls = run_smoke(sub)
+        values.append(run_ids(calls))
+    assert values[0] != values[1]
+
+
+def test_ownership_is_verified_before_every_removal(tmp_path):
+    _, calls = run_smoke(tmp_path)
+    for cid in created_ids(calls, tmp_path):
+        rm_at = calls.index(f"docker rm -f {cid}")
+        before = calls[:rm_at]
+        assert any(
+            c.startswith("docker ps") and f"id={cid}" in c and "label=io.helix.image-smoke=" in c
+            for c in before
+        ), f"no ownership check before removing {cid}"
+
+
+def test_a_failed_removal_keeps_the_id_and_is_retried_until_it_succeeds(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_RM_FAIL_FIRST="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ids = created_ids(calls, tmp_path)
+    assert ids and marked_removed(tmp_path) == ids
+    assert all(rm_calls(calls, i) >= 2 for i in ids)
+
+
+def test_a_container_that_cannot_be_removed_is_reported_and_fails_the_run(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_RM_FAIL="always")
+    ids = created_ids(calls, tmp_path)
+    assert proc.returncode != 0, "a leaked container must not look like a pass"
+    assert "image smoke checks passed" in proc.stdout
+    for cid in ids:
+        assert cid in proc.stderr and "UNRECOVERED" in proc.stderr
+        assert 2 <= rm_calls(calls, cid) <= 5, "retries are bounded"
+    assert marked_removed(tmp_path) == []
+
+
+def test_it_refuses_to_remove_a_container_it_cannot_prove_it_owns(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_STRIP_LABEL="1")
+    assert proc.returncode != 0
+    assert not [c for c in calls if c.startswith("docker rm")], "never remove on a label mismatch"
+    assert "refus" in output(proc)
+    for cid in created_ids(calls, tmp_path):
+        assert cid in proc.stderr
+
+
+def test_a_create_whose_reply_was_lost_is_recovered_by_the_run_label(tmp_path):
+    proc, calls = run_smoke(tmp_path, FAKE_CREATE_AMBIGUOUS="1")
+    assert proc.returncode != 0
+    ids = created_ids(calls, tmp_path)
+    assert len(ids) == 1, "the fake created exactly one container behind the failed reply"
+    assert marked_removed(tmp_path) == ids
+    assert any(c.startswith("docker ps") and "label=io.helix.image-smoke=" in c for c in calls)
+
+
+@pytest.mark.parametrize(
+    "var", ["SMOKE_TIMEOUT", "CALL_TIMEOUT", "KILL_GRACE", "WEB_READY_TIMEOUT"]
+)
+@pytest.mark.parametrize("value", ["0", "00", "0s", "-1", "1.5", "abc"])
+def test_zero_or_malformed_deadlines_are_rejected_before_any_docker_call(tmp_path, var, value):
+    proc, calls = run_smoke(tmp_path, **{var: value})
+    assert proc.returncode != 0
+    assert var in proc.stderr and "positive integer" in proc.stderr
+    assert calls == []

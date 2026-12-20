@@ -25,50 +25,70 @@
 
 ## Container images
 
-### Untracked files could reach an image build (context guard not wired in)
+### Untracked files could reach an image build (context guard not wired in; then working-tree reads)
 
-- **Date / session:** 2026-12-20, Devin (T3 Code), found in review of S1.7
-- **Symptom:** (design trap) the first version passed the live checkout to BuildKit. The directory allow-lists in
-  `Dockerfile.*.dockerignore` admit untracked files under allowed paths (a scratch file or `.env` copy in `web/`),
-  and the only guard was `make image-check`, which a build did not require.
-- **Root cause:** a `.dockerignore` filters a directory; it cannot know what git tracks. The legacy builder also
-  ignores `<Dockerfile>.dockerignore` entirely.
-- **Fix:** `make image-*` call `scripts/image_build.sh`, which builds from a temporary snapshot of the tracked files
-  under the roots each image needs (plus its tracked Dockerfile and ignore file) with `DOCKER_BUILDKIT=1`. It fails
-  before calling docker on an empty root, a tracked file missing from disk, an untracked ignore file or a submodule.
-- **Guard:** `infra/docker/test_build.py` runs the real wrapper against a fake `docker` in throwaway repos (and on this
-  checkout) and asserts what the build would see: no untracked or ignored files, nothing outside the roots, a
-  removed snapshot, fail-closed cases that never reach docker. `test_dockerfiles.py` asserts the Makefile never calls
-  `docker build` directly.
-- **Watch for:** a direct `docker build` on the checkout, or a Makefile target that bypasses the wrapper.
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first version passed the live checkout to BuildKit, and the directory allow-lists in
+  `Dockerfile.*.dockerignore` admit untracked files under allowed paths. The second version took pathnames from the
+  git index but read bytes from the working tree, so a tracked file replaced by a directory (or reached through a
+  symlinked parent) pulled untracked files into the snapshot.
+- **Root cause:** a `.dockerignore` filters a directory; it cannot know what git tracks, and index paths do not
+  describe working-tree bytes. The legacy builder also ignores `<Dockerfile>.dockerignore` entirely.
+  `core.autocrlf=true` (the Windows default) also makes `git archive` emit CRLF, which no longer matches the blobs.
+- **Fix:** `make image-*` call `scripts/image_build.sh`, which resolves HEAD once and builds from
+  `git archive <commit> -- <paths>` (roots plus the Dockerfile and its ignore file) with `DOCKER_BUILDKIT=1`
+  and `core.autocrlf=false`. Before docker runs it requires every tree entry to be a regular blob (symlinks and
+  submodules refused), every archive member to be a regular file or directory with a safe name, and the extracted
+  files to match the commit's blob IDs. Uncommitted edits are not built; the script says so.
+- **Guard:** `infra/docker/test_build.py` runs the real wrapper against a fake `docker` in throwaway repos and on
+  this checkout: no untracked or ignored files, a tracked path replaced by a directory, a symlinked parent,
+  staged-only and working-tree edits, `core.autocrlf=true`, symlink and submodule entries in the commit, and forged
+  archives (extra member, symlink, hardlink, traversal names, altered bytes) injected through a `GIT` shim, all
+  refused before docker is called. `test_dockerfiles.py` asserts the Makefile never calls `docker build` directly.
+- **Watch for:** a direct `docker build` on the checkout, a Makefile target that bypasses the wrapper, or a
+  wrapper edit that reads the working tree again.
 
 ### Smoke containers could outlive the run
 
-- **Date / session:** 2026-12-20, Devin (T3 Code), found in review of S1.7
-- **Symptom:** (design trap) the first `scripts/image_smoke.sh` ran Go containers unbounded when `timeout` was missing,
-  sent only TERM when it was present, and its EXIT trap removed the web container by name, even if this run never
-  created it.
-- **Root cause:** killing the `docker run` client does not stop the container, and a name is not an identity.
-- **Fix:** GNU `timeout -k` is required (the script refuses to run without it) and bounds every docker call.
-  Containers are created first (`docker create --pull never`), their 64-hex IDs are verified and recorded, and the
-  trap removes exactly those IDs.
-- **Guard:** `infra/docker/test_smoke.py` (fake docker): a hung Go container hits the deadline and is removed, no
-  `rm` happens when nothing was created, removed IDs equal created IDs, a non-GNU `timeout` stops the run, and no
-  `build`, `pull`, `push`, `login` or name-based `rm` is ever issued.
-- **Watch for:** a `docker run` or `--name` creeping back into the script.
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first `scripts/image_smoke.sh` ran Go containers unbounded without `timeout`, sent only
+  TERM when it existed, and removed the web container by name. The second version bounded calls and removed
+  recorded IDs, but a failed or timed-out `rm` dropped the ID so the exit trap could not retry; a `create` that timed
+  out after the daemon made the container left an ID the client never saw; `SMOKE_TIMEOUT=0` or `KILL_GRACE=0`
+  silently disabled GNU timeout's deadline or kill.
+- **Root cause:** killing the `docker run` client does not stop the container, a name is not an identity, and
+  forgetting an ID is not the same as removing the container.
+- **Fix:** GNU `timeout -k` is required and bounds every docker call; the four timing overrides must be positive
+  integers. Each run labels its containers `io.helix.image-smoke=<random id>`; a removal first checks the label
+  (a mismatch is refused, never removed), a failed removal keeps the ID for 3 bounded rounds at exit, a lost
+  `create` reply is recovered by listing the run label, and any survivor is printed as `UNRECOVERED` with a
+  non-zero exit even when every check passed.
+- **Guard:** `infra/docker/test_smoke.py` (fake docker): hung container deadline, failed-then-succeeding removal,
+  permanently failing removal (reported, bounded, non-zero), label mismatch (no `rm`), ambiguous create recovered,
+  zero and malformed deadlines rejected before any docker call, ownership check precedes every removal, a
+  non-GNU `timeout` stops the run, and no `build`, `pull`, `push`, `login`, `run` or name-based `rm` is issued.
+- **Watch for:** a `docker run`, a `--name`, or a bare `rm -f` in the script.
 
-### Test fixtures inherited `DOCKER` and `CURL` from the caller
+### Test fixtures inherited `DOCKER` and `CURL` from the caller; bare `bash` is the WSL shim on Windows
 
-- **Date / session:** 2026-12-20, Devin (T3 Code), found in review of S1.7
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in reviews of S1.7
 - **Symptom:** (design trap) the smoke test put fakes first on `PATH` but the script honours `DOCKER` and `CURL`, so a
-  caller with either set would run the real tools from the "offline" test. Likewise a proxy variable or `~/.curlrc`
-  could redirect the real loopback check.
-- **Root cause:** overrides were not pinned in the fixture, and curl was invoked with its ambient configuration.
-- **Fix:** the fixture sets both variables to the fakes; the script calls `curl -q -s --noproxy '*'` against
-  `127.0.0.1` only and creates containers with `--pull never`.
-- **Guard:** `test_ambient_docker_and_curl_variables_cannot_replace_the_fakes`, and a test that every curl call starts
-  with `-q`, carries `--noproxy *`, targets loopback and sends only a `Host` header.
-- **Watch for:** new fixtures that rely on `PATH` alone.
+  caller with either set would run the real tools from the "offline" test; a proxy variable or `~/.curlrc` could
+  redirect the real loopback check. Separately, on Windows `bash` resolved to `C:\Windows\System32\bash.exe` (the
+  WSL launcher), which cannot run the scripts or the tests that spawn them. A `git` shim on `PATH` is also not
+  found first from Git Bash, which prepends its own directories, so a fake `timeout` on `PATH` was never
+  selected (one test failed on the captain's Git Bash run) until the script gained `TIMEOUT_CMD`.
+- **Root cause:** overrides were not pinned in the fixture, curl ran with its ambient configuration, and the harness
+  trusted a bare executable name.
+- **Fix:** the fixture sets `DOCKER`, `CURL`, `TIMEOUT_CMD` and (for the build wrapper) `GIT` to the fakes explicitly; the script
+  calls `curl -q -s --noproxy '*'` against `127.0.0.1` only and creates containers with `--pull never`.
+  `infra/docker/gitbash.py` selects Git Bash for the harness (`HELIX_GIT_BASH`, the `bash` next to `git`, standard
+  install paths; each probed with `uname -s`) and never the WSL launcher; the Makefile uses `$(IMAGE_BASH)`
+  (default `bash`; pass `IMAGE_BASH="C:/Program Files/Git/bin/bash.exe"`). No global setting changes.
+- **Guard:** `test_ambient_docker_and_curl_variables_cannot_replace_the_fakes`, a test that every curl call starts
+  with `-q`, carries `--noproxy *`, targets loopback and sends only a `Host` header, and `test_gitbash.py`.
+- **Watch for:** new fixtures that rely on `PATH` alone, or a skipped test suite on Windows (the skip reason names
+  `HELIX_GIT_BASH`).
 
 ### A published port cannot reach `next start -H 127.0.0.1`
 

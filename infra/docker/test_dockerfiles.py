@@ -202,7 +202,7 @@ def test_makefile_image_targets_build_only_through_the_snapshot_wrapper(
 ):
     recipe = make_target(target)
     assert "docker build" not in recipe, "a direct build would send the live checkout as context"
-    assert "scripts/image_build.sh" in recipe
+    assert "$(IMAGE_BASH) scripts/image_build.sh" in recipe
     assert f"infra/docker/{dockerfile} {stage_name} {image}:$(IMAGE_TAG)" in recipe
     assert recipe.strip().endswith("web" if dockerfile == "Dockerfile.web" else "$(GO_IMAGE_ROOTS)")
     makefile = (ROOT / "Makefile").read_text()
@@ -219,7 +219,8 @@ def test_build_wrapper_forces_buildkit_and_never_pushes_or_logs_in():
 def test_makefile_aggregate_and_check_targets():
     text = (ROOT / "Makefile").read_text()
     assert re.search(r"^images:\s*image-orchestrator image-collector image-web\s*$", text, re.M)
-    assert "scripts/image_smoke.sh" in make_target("image-smoke")
+    assert "$(IMAGE_BASH) scripts/image_smoke.sh" in make_target("image-smoke")
+    assert "\nIMAGE_BASH ?= bash\n" in text
     assert "infra/docker" in make_target("image-check")
     assert "IMAGE_TAG ?= local" in text
     phony = re.search(r"\.PHONY:(?:[^\n]*\\\n)*[^\n]*", text).group(0)

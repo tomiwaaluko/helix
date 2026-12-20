@@ -27,14 +27,18 @@ make image-check           # static and offline tests, no daemon (python3.12 -m 
 IMAGE_TAG=dev make images  # tags helix-<name>:dev instead of :local
 ```
 
-**Tracked-only contexts.** `scripts/image_build.sh` copies the tracked files under the roots an
-image needs (plus its Dockerfile and sibling `.dockerignore`, which must be tracked) into a
-temporary directory and builds with that directory as the context, with `DOCKER_BUILDKIT=1`. The
-copy uses the working-tree content of tracked files, so uncommitted edits to tracked files are
-built, but untracked and git-ignored files (a stray `.env`, scratch files, `data/`, `evals/`)
-cannot enter a build at all. It stops before calling docker if the roots are empty, a tracked file
-is missing from disk, the ignore file is untracked, or the checkout has submodules. The snapshot is
-removed afterwards.
+**Commit-object contexts.** `scripts/image_build.sh` resolves `HEAD` once to a full commit ID and
+fills a temporary directory from `git archive <commit> -- <paths>` for the roots an image needs, plus
+its Dockerfile and sibling `.dockerignore` (both must exist in that commit). The bytes therefore come
+from git objects, not the working tree: untracked and git-ignored files (a stray `.env`, scratch
+files, `data/`, `evals/`), a tracked path replaced by a directory or symlink on disk, and
+uncommitted or staged edits cannot reach a build. **Commit first if the image must contain your
+edits**; the script prints the commit it built and a note when the build roots have uncommitted or
+untracked paths. Before docker is called it checks that every tree entry is a regular blob
+(symlinks and submodules are refused), every archive member is a regular file or directory with a
+safe name, and the extracted files match the commit's blob IDs exactly (`core.autocrlf` is
+neutralised so line-ending conversion cannot change the bytes). Any mismatch, an empty root or a
+missing ignore file stops the build. The temporary directory is removed afterwards.
 
 - Go images: `go.mod go.sum cmd internal gen migrations`. Web image: `web`.
 - On top of that, each Dockerfile has a sibling `<Dockerfile>.dockerignore` (a BuildKit feature,
@@ -44,7 +48,14 @@ removed afterwards.
   under `web/`.
 
 `make image-check` is an extra, optional layer: it models both ignore files offline and drives
-`image_build.sh` and `image_smoke.sh` against fake `docker` and `curl` commands.
+`image_build.sh` and `image_smoke.sh` against fake `docker`, `git` and `curl` commands.
+
+**Windows.** Use Git Bash. A bare `bash` on Windows can resolve to the WSL launcher
+(`C:\Windows\System32\bash.exe`), which needs a distro and cannot run these scripts. Run `make`
+from a Git Bash prompt, or select it per command without changing anything global:
+`make images IMAGE_BASH="C:/Program Files/Git/bin/bash.exe"`. The offline tests pick Git Bash on their
+own (the `bash` next to `git`, else the standard install paths; each candidate is probed with
+`uname -s`) and never fall back to the WSL launcher; set `HELIX_GIT_BASH` to name a different one.
 
 ## What the images contain
 
@@ -119,11 +130,17 @@ never builds, pulls, tags, logs in or pushes; containers are created with `--pul
   message. These are the only requests sent, over `curl -q --noproxy '*'` straight to
   `127.0.0.1`, so a proxy variable or `~/.curlrc` cannot redirect them. The server must run as
   a non-root uid.
-- Bounds and cleanup: GNU `timeout -k` is required (Git Bash ships it) and the script refuses to
-  run without it. Every docker call has a hard deadline (`CALL_TIMEOUT`, 30s) and Go containers
-  get `SMOKE_TIMEOUT` (60s). Containers are created first, so the script knows their IDs; the
-  EXIT trap removes exactly those IDs (never by name or pattern), also after a failure or a
-  deadline.
+- Bounds and cleanup: GNU `timeout -k` is required (Git Bash ships it; `TIMEOUT_CMD` selects another
+  binary) and the script refuses to run without it. `SMOKE_TIMEOUT` (60s), `CALL_TIMEOUT` (30s), `KILL_GRACE` (5s) and
+  `WEB_READY_TIMEOUT` (90s) must be positive integers; `0` would disable GNU timeout's deadline,
+  so it is rejected before any docker call. Every docker call has a hard deadline, Go containers
+  get `SMOKE_TIMEOUT`. Each run draws a random id and labels every container it creates
+  (`io.helix.image-smoke=<id>`, printed at start). Before removing a container the script checks it
+  still carries that label; a mismatch is never removed. A failed or timed-out removal keeps the
+  container ID and is retried (3 bounded rounds at exit). If a `create` reply is lost the
+  container is found again by its label and removed. Anything that survives is printed as
+  `UNRECOVERED: container <id> ...` with the `docker rm -f` command, and the run exits non-zero
+  even if every check passed. Nothing is removed by name or pattern.
 
 `scripts/image_smoke.sh` is covered offline by `infra/docker/test_smoke.py`, which drives it
 against a fake `docker` and `curl`. On Windows run it from Git Bash; the script disables MSYS
