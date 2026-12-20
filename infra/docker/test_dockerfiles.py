@@ -197,16 +197,23 @@ def make_target(name: str) -> str:
         ("image-web", "Dockerfile.web", "web", "helix-web"),
     ],
 )
-def test_makefile_image_targets_build_one_stage_with_buildkit(
+def test_makefile_image_targets_build_only_through_the_snapshot_wrapper(
     target, dockerfile, stage_name, image
 ):
     recipe = make_target(target)
-    assert "DOCKER_BUILDKIT=1" in recipe, "per-Dockerfile ignore files need BuildKit"
-    assert f"-f infra/docker/{dockerfile}" in recipe
-    assert f"--target {stage_name}" in recipe
-    assert f"-t {image}:$(IMAGE_TAG)" in recipe
-    assert re.search(r"\s\.\s*$", recipe.strip()), "context must be the repo root"
+    assert "docker build" not in recipe, "a direct build would send the live checkout as context"
+    assert "scripts/image_build.sh" in recipe
+    assert f"infra/docker/{dockerfile} {stage_name} {image}:$(IMAGE_TAG)" in recipe
+    assert recipe.strip().endswith("web" if dockerfile == "Dockerfile.web" else "$(GO_IMAGE_ROOTS)")
+    makefile = (ROOT / "Makefile").read_text()
+    assert "GO_IMAGE_ROOTS = go.mod go.sum cmd internal gen migrations\n" in makefile
     assert not re.search(r"\b(push|login)\b", recipe)
+
+
+def test_build_wrapper_forces_buildkit_and_never_pushes_or_logs_in():
+    text = (ROOT / "scripts" / "image_build.sh").read_text()
+    assert "DOCKER_BUILDKIT=1" in text, "per-Dockerfile ignore files need BuildKit"
+    assert not re.search(r"\b(push|login)\b", text)
 
 
 def test_makefile_aggregate_and_check_targets():

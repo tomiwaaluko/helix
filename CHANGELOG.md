@@ -5,11 +5,13 @@
   binaries and a pruned `next start` runtime from digest-pinned official bases (`golang:1.25-alpine3.24`,
   `alpine:3.24`, `node:22-alpine3.24`). Each runs as numeric `10001:10001` with an exec-form entrypoint
   (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`); the orchestrator image carries
-  `/app/migrations` with `WORKDIR /app`. Per-Dockerfile allow-list ignore files keep `data/`, `evals/`, `worker/`,
-  credentials and untracked files out of the build contexts (BuildKit required). New `make images`,
-  `image-orchestrator|collector|web`, `image-check` (static, no daemon) and `image-smoke`
-  (`scripts/image_smoke.sh`: real entrypoints fail fast without services, loopback-only web publish, Host guard
-  403s). Local tags only: no registry login, push, Helm or app/API/dependency changes, and the worker image
+  `/app/migrations` with `WORKDIR /app`. Per-Dockerfile allow-list ignore files keep `data/`, `evals/`, `worker/` and
+  credentials out of the build contexts, and builds run through `scripts/image_build.sh`, which copies only the
+  tracked files an image needs into a temporary context (untracked files cannot reach a build; BuildKit
+  forced). New `make images`, `image-orchestrator|collector|web`, `image-check` (static and offline, no daemon)
+  and `image-smoke` (`scripts/image_smoke.sh`: the real entrypoints fail fast without services, loopback-only
+  web publish, ordinary Host checks; hard deadlines and cleanup by created container ID). Local tags only: no
+  registry login, push, Helm or app/API/dependency changes, and the worker image
   is not part of this change. See `infra/docker/README.md`.
 
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST

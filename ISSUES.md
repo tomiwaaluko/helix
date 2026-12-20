@@ -25,18 +25,50 @@
 
 ## Container images
 
-### The legacy Docker builder ignores per-Dockerfile ignore files
+### Untracked files could reach an image build (context guard not wired in)
 
-- **Date / session:** 2026-12-20, Devin (T3 Code)
-- **Symptom:** none yet (found while writing S1.7); `docker build` without BuildKit would send the whole repo,
-  including untracked `.env` files, `data/`, `evals/` and `.git`, as context, because the images'
-  allow-lists live in `infra/docker/Dockerfile.go.dockerignore` and `Dockerfile.web.dockerignore`
-  and there is deliberately no root `.dockerignore`.
-- **Root cause:** `<Dockerfile>.dockerignore` is a BuildKit feature.
-- **Fix:** the `image-*` Makefile targets set `DOCKER_BUILDKIT=1`; `infra/docker/README.md` says to do the same by hand.
-- **Guard:** `make image-check` asserts the flag in each recipe, that each ignore file starts from deny-all, that
-  credential-shaped paths stay out of both contexts, and that no untracked file would enter either one.
-- **Watch for:** a build that prints a context of hundreds of MB, or one that does not mention the Dockerfile's own ignore file.
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in review of S1.7
+- **Symptom:** (design trap) the first version passed the live checkout to BuildKit. The directory allow-lists in
+  `Dockerfile.*.dockerignore` admit untracked files under allowed paths (a scratch file or `.env` copy in `web/`),
+  and the only guard was `make image-check`, which a build did not require.
+- **Root cause:** a `.dockerignore` filters a directory; it cannot know what git tracks. The legacy builder also
+  ignores `<Dockerfile>.dockerignore` entirely.
+- **Fix:** `make image-*` call `scripts/image_build.sh`, which builds from a temporary snapshot of the tracked files
+  under the roots each image needs (plus its tracked Dockerfile and ignore file) with `DOCKER_BUILDKIT=1`. It fails
+  before calling docker on an empty root, a tracked file missing from disk, an untracked ignore file or a submodule.
+- **Guard:** `infra/docker/test_build.py` runs the real wrapper against a fake `docker` in throwaway repos (and on this
+  checkout) and asserts what the build would see: no untracked or ignored files, nothing outside the roots, a
+  removed snapshot, fail-closed cases that never reach docker. `test_dockerfiles.py` asserts the Makefile never calls
+  `docker build` directly.
+- **Watch for:** a direct `docker build` on the checkout, or a Makefile target that bypasses the wrapper.
+
+### Smoke containers could outlive the run
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in review of S1.7
+- **Symptom:** (design trap) the first `scripts/image_smoke.sh` ran Go containers unbounded when `timeout` was missing,
+  sent only TERM when it was present, and its EXIT trap removed the web container by name, even if this run never
+  created it.
+- **Root cause:** killing the `docker run` client does not stop the container, and a name is not an identity.
+- **Fix:** GNU `timeout -k` is required (the script refuses to run without it) and bounds every docker call.
+  Containers are created first (`docker create --pull never`), their 64-hex IDs are verified and recorded, and the
+  trap removes exactly those IDs.
+- **Guard:** `infra/docker/test_smoke.py` (fake docker): a hung Go container hits the deadline and is removed, no
+  `rm` happens when nothing was created, removed IDs equal created IDs, a non-GNU `timeout` stops the run, and no
+  `build`, `pull`, `push`, `login` or name-based `rm` is ever issued.
+- **Watch for:** a `docker run` or `--name` creeping back into the script.
+
+### Test fixtures inherited `DOCKER` and `CURL` from the caller
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in review of S1.7
+- **Symptom:** (design trap) the smoke test put fakes first on `PATH` but the script honours `DOCKER` and `CURL`, so a
+  caller with either set would run the real tools from the "offline" test. Likewise a proxy variable or `~/.curlrc`
+  could redirect the real loopback check.
+- **Root cause:** overrides were not pinned in the fixture, and curl was invoked with its ambient configuration.
+- **Fix:** the fixture sets both variables to the fakes; the script calls `curl -q -s --noproxy '*'` against
+  `127.0.0.1` only and creates containers with `--pull never`.
+- **Guard:** `test_ambient_docker_and_curl_variables_cannot_replace_the_fakes`, and a test that every curl call starts
+  with `-q`, carries `--noproxy *`, targets loopback and sends only a `Host` header.
+- **Watch for:** new fixtures that rely on `PATH` alone.
 
 ### A published port cannot reach `next start -H 127.0.0.1`
 
@@ -48,9 +80,8 @@
   limited on the host side with `-p 127.0.0.1:3000:3000`, with the Host-header guard in `web/middleware.ts` as
   the second line. The Go services keep their `127.0.0.1` default and need `BIND_ADDR=0.0.0.0` in a container
   (as Helm already sets).
-- **Guard:** `scripts/image_smoke.sh` (run by the captain, needs a daemon) checks `docker port` is loopback only,
-  that evil and LAN `Host` values get 403, and that `x-middleware-subrequest` does not skip the guard;
-  `infra/docker/test_dockerfiles.py` pins the entrypoint flags.
+- **Guard:** `infra/docker/test_dockerfiles.py` pins the entrypoint flags; `scripts/image_smoke.sh` (run by the
+  captain, needs a daemon) checks `docker port` is loopback only and that untrusted `Host` values get 403.
 - **Watch for:** `-p 3000:3000` (all interfaces) in docs or compose files, or `--network host`.
 
 ---

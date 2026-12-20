@@ -17,31 +17,34 @@ environment when the container starts.
 
 ## Build
 
-Needs a Docker daemon with BuildKit. The per-Dockerfile ignore files are ignored by the legacy
-builder, which would send the whole repo (including `.env` files) as context, so the Makefile
-sets `DOCKER_BUILDKIT=1`; do the same if you run `docker build` by hand.
+Needs a Docker daemon. Build only through the Makefile targets (they call
+`scripts/image_build.sh`); do not run `docker build` on the checkout yourself.
 
 ```bash
 make images                # or: image-orchestrator image-collector image-web
-make image-check           # static tests, no daemon (python3.12 -m pytest infra/docker)
 make image-smoke           # runs the built images, see below
+make image-check           # static and offline tests, no daemon (python3.12 -m pytest infra/docker)
 IMAGE_TAG=dev make images  # tags helix-<name>:dev instead of :local
 ```
 
-The build context is always the repo root. Each Dockerfile has a sibling
-`<Dockerfile>.dockerignore` that denies everything and allows only what the image needs:
+**Tracked-only contexts.** `scripts/image_build.sh` copies the tracked files under the roots an
+image needs (plus its Dockerfile and sibling `.dockerignore`, which must be tracked) into a
+temporary directory and builds with that directory as the context, with `DOCKER_BUILDKIT=1`. The
+copy uses the working-tree content of tracked files, so uncommitted edits to tracked files are
+built, but untracked and git-ignored files (a stray `.env`, scratch files, `data/`, `evals/`)
+cannot enter a build at all. It stops before calling docker if the roots are empty, a tracked file
+is missing from disk, the ignore file is untracked, or the checkout has submodules. The snapshot is
+removed afterwards.
 
-- `Dockerfile.go.dockerignore`: `go.mod`, `go.sum`, `cmd/`, `internal/`, `gen/`, `migrations/`
-  (no `*_test.go`).
-- `Dockerfile.web.dockerignore`: `web/` without `node_modules`, `.next`, `next-env.d.ts` and
-  `*.tsbuildinfo`.
-- Both deny `.env*`, `.npmrc`, `.netrc`, `.git`, `.aws`, `.ssh`, `*.pem`, `*.key`, `*.crt`,
-  `*credentials*` and `*secret*` anywhere in the allowed trees. `data/`, `evals/`, `worker/`,
-  `docs/` and `infra/` never enter a context.
+- Go images: `go.mod go.sum cmd internal gen migrations`. Web image: `web`.
+- On top of that, each Dockerfile has a sibling `<Dockerfile>.dockerignore` (a BuildKit feature,
+  hence the forced `DOCKER_BUILDKIT=1`) that denies everything, allows only what the image needs
+  and denies `.env*`, `.npmrc`, `.netrc`, `.git`, `.aws`, `.ssh`, `*.pem`, `*.key`, `*.crt`,
+  `*credentials*` and `*secret*` again, plus tests (`*_test.go`) and dependency or build output
+  under `web/`.
 
-`make image-check` models these rules offline and also fails when an untracked file (ignored
-by git or not) would still enter a context, so a stray scratch file or a local `.env` copy is
-caught before a build rather than baked in.
+`make image-check` is an extra, optional layer: it models both ignore files offline and drives
+`image_build.sh` and `image_smoke.sh` against fake `docker` and `curl` commands.
 
 ## What the images contain
 
@@ -70,19 +73,29 @@ interface, so the web image listens on `0.0.0.0` inside the container and the Go
 `BIND_ADDR=0.0.0.0` (their default is `127.0.0.1`, which is only reachable from inside the
 container). Exposure is then decided on the host side: **always publish on `127.0.0.1`.**
 
-```bash
-docker run --rm -p 127.0.0.1:3000:3000 \
-  -e ORCHESTRATOR_URL=http://host.docker.internal:8080 -e HELIX_API_TOKEN=<token> \
-  helix-web:local
+Put the services on one user-defined network so the dashboard reaches the orchestrator by name,
+and keep every published port on loopback. Set the variables first without echoing the token
+(use real values for your own Postgres and NATS, which must also be reachable on the network,
+for example with `docker network connect helix-local <container>`):
 
-docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:50051:50051 -e BIND_ADDR=0.0.0.0 \
-  -e HELIX_API_TOKEN=<token> -e DATABASE_URL=<postgres url> -e NATS_URL=<nats url> \
-  helix-orchestrator:local
+```bash
+read -rs HELIX_API_TOKEN && export HELIX_API_TOKEN
+export DATABASE_URL='postgres://USER:PASSWORD@postgres-host:5432/helix?sslmode=disable'
+export NATS_URL='nats://nats-host:4222'
+
+docker network create helix-local
+
+docker run -d --name helix-orchestrator --network helix-local   -p 127.0.0.1:8080:8080 -p 127.0.0.1:50051:50051 -e BIND_ADDR=0.0.0.0   -e HELIX_API_TOKEN="$HELIX_API_TOKEN" -e DATABASE_URL="$DATABASE_URL" -e NATS_URL="$NATS_URL"   helix-orchestrator:local
+
+docker run -d --name helix-web --network helix-local -p 127.0.0.1:3000:3000   -e ORCHESTRATOR_URL=http://helix-orchestrator:8080 -e HELIX_API_TOKEN="$HELIX_API_TOKEN"   helix-web:local
+
+# open http://localhost:3000, then stop and remove your own containers by name:
+docker rm -f helix-web helix-orchestrator && docker network rm helix-local
 ```
 
-Do not use `-p 3000:3000` (that publishes on every interface) or `--network host`. Inside the
-container `localhost` is the container itself, so service URLs must name a reachable host
-(`host.docker.internal`, or a compose or user-defined network name).
+Do not use `-p 3000:3000` (that publishes on every interface) or `--network host`. Inside a
+container `localhost` is the container itself, so service URLs must name a reachable host: a
+container name on the shared network, or `host.docker.internal`.
 
 The dashboard also validates the `Host` header on every request (`web/middleware.ts`): loopback
 names (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`, any port) and names in
@@ -93,7 +106,7 @@ has no user-facing auth, so non-local exposure stays unsupported.
 ## Smoke test
 
 `make image-smoke` (`scripts/image_smoke.sh`) runs the built images and needs no services. It
-never builds, pulls, tags, logs in or pushes.
+never builds, pulls, tags, logs in or pushes; containers are created with `--pull never`.
 
 - All images: numeric non-root `USER`, expected `ENTRYPOINT`, runtime uid non-zero.
 - Go containers run with `--network none --read-only --cap-drop ALL` and the image's own user.
@@ -101,10 +114,16 @@ never builds, pulls, tags, logs in or pushes.
   `config error` without `HELIX_API_TOKEN`, and with `migrations failed` without Postgres; the
   collector's `/app/collector` must exit non-zero with `clickhouse connect failed`. A container
   that stays up or exits 0 fails the check. `/app/migrations` must hold the initial schema.
-- Web: started with `-p 127.0.0.1::3000` (the script checks `docker port` is loopback only), a
-  loopback `Host` is served, `evil.example` and `192.168.1.20` get 403 with the Host-guard
-  message, the `x-middleware-subrequest` header does not skip the guard (CVE-2025-29927), and
-  the server runs as a non-root uid. The container is removed on exit, pass or fail.
+- Web: created with `-p 127.0.0.1::3000` (the script checks `docker port` is loopback only), a
+  loopback `Host` is served, and `evil.example` and `192.168.1.20` get 403 with the Host-guard
+  message. These are the only requests sent, over `curl -q --noproxy '*'` straight to
+  `127.0.0.1`, so a proxy variable or `~/.curlrc` cannot redirect them. The server must run as
+  a non-root uid.
+- Bounds and cleanup: GNU `timeout -k` is required (Git Bash ships it) and the script refuses to
+  run without it. Every docker call has a hard deadline (`CALL_TIMEOUT`, 30s) and Go containers
+  get `SMOKE_TIMEOUT` (60s). Containers are created first, so the script knows their IDs; the
+  EXIT trap removes exactly those IDs (never by name or pattern), also after a failure or a
+  deadline.
 
 `scripts/image_smoke.sh` is covered offline by `infra/docker/test_smoke.py`, which drives it
 against a fake `docker` and `curl`. On Windows run it from Git Bash; the script disables MSYS

@@ -145,21 +145,24 @@ web-test: web-install
 web-gate: web-lint web-test web-build
 
 # ── Container images (infra/docker/; see infra/docker/README.md) ──────────────
-# Local tags only (helix-<name>:$(IMAGE_TAG)); nothing here logs in or pushes. The build
-# targets need a Docker daemon with BuildKit (per-Dockerfile ignore files are ignored by
-# the legacy builder). image-check is static: Python and pytest only, no daemon.
+# Local tags only (helix-<name>:$(IMAGE_TAG)); nothing here logs in or pushes. Builds go
+# through scripts/image_build.sh, which copies only the tracked files each image needs into a
+# temporary context (untracked files cannot reach a build) and forces BuildKit; do not run
+# `docker build` on the checkout directly. They need a Docker daemon. image-check is static:
+# Python and pytest only, no daemon.
 IMAGE_TAG ?= local
+GO_IMAGE_ROOTS = go.mod go.sum cmd internal gen migrations
 
 images: image-orchestrator image-collector image-web
 
 image-orchestrator:
-	DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.go --target orchestrator -t helix-orchestrator:$(IMAGE_TAG) .
+	bash scripts/image_build.sh infra/docker/Dockerfile.go orchestrator helix-orchestrator:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
 
 image-collector:
-	DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.go --target collector -t helix-collector:$(IMAGE_TAG) .
+	bash scripts/image_build.sh infra/docker/Dockerfile.go collector helix-collector:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
 
 image-web:
-	DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.web --target web -t helix-web:$(IMAGE_TAG) .
+	bash scripts/image_build.sh infra/docker/Dockerfile.web web helix-web:$(IMAGE_TAG) web
 
 image-check:
 	python3.12 -m pytest infra/docker -q
