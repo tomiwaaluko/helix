@@ -5,6 +5,45 @@
 
 ---
 
+## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 live-run fixes: foreign Host 421, tls_ca cleanup)
+
+**Timestamp:** 2026-12-19 20:38 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5e17b6d Fix SBX-02 live-run findings: 421 for foreign Host, cleanup of profile-only volumes
+```
+```
+On branch t3/implement-sbx02-sandbox
+nothing to commit, working tree clean
+```
+
+**Current task:** fixes from private rehearsal `45601335db93` (96 main checks passed, 5 foreign Host
+cases 404, `tls_ca` left behind). No Docker start in this session, no push.
+
+**What shipped:** the HTTPS `default_server` now returns 421 as well as `ssl_reject_handshake on`
+(nginx routes by Host after the handshake, so foreign names landed in a block with no content);
+`audit_template` parses the server blocks and requires this. `run-cleanup` runs
+`compose --profile '*' down -v --remove-orphans`, then removes any volume or network that carries
+both this run's label and its project label, by id; one-label resources are never removed and the
+pre-`down` foreign guard is unchanged.
+
+**Evidence:** `make sandbox-check` 416 passed plus 29 static checks; `ruff` clean; `mypy --strict`
+clean on win32 and linux; six mutants (drop `--profile '*'`, drop the removal loop, `|` instead
+of `&`, run-label only, drop the default-block 421 in the template and in the audit) all caught.
+
+**What's next:** rerun `bash infra/sandbox/rehearse.sh`; expect main 101/101, error-path green and
+no leftover volume. The earlier manual `tls_ca` removal and lock recovery need no redo.
+
+**Open questions / gotchas:**
+- The 421 fix is verified by structure and audit only; nginx behaviour is confirmed by your rerun.
+- If a future profile-gated service adds a volume, `--profile '*'` covers it and a render test
+  pins the current profile-only set (`tls_ca`, `qdrant_storage`, `minio_data`).
+- `infra/sandbox/.local/` in this worktree holds your rehearsal log and `runs/`; I left both alone
+  and only deleted an idle, unlocked `cleanup.lock` (recreated on demand).
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-02 final review: URL parentheses, winpid, owner tokens)
 
 **Timestamp:** 2026-12-19 20:21 EST
