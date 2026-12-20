@@ -40,6 +40,27 @@
 
 ## Fine-tune loop
 
+### An S3 resolver test dialed a real MinIO when the shell exported `S3_ENDPOINT`
+
+- **Date / session:** 2026-12-19, Devin
+- **Symptom:** `test_an_s3_checkpoint_without_an_artifact_store_is_refused` failed with
+  `botocore ClientError 404 HeadObject` (real MinIO) or `EndpointConnectionError` (dummy
+  endpoint) instead of `ManifestError: ... S3_ENDPOINT is unset`, but only in a shell that
+  exports `S3_ENDPOINT` (found during the 7296bf7 live S2.4 verification).
+- **Root cause:** the test relied on the ambient environment. The resolver falls back to
+  `BlobStore.from_env()`, so an inherited endpoint builds a real boto3 client. Test-only; no
+  product defect, the resolver correctly refuses when the endpoint is truly unset.
+- **Fix:** the test now pins the env with `monkeypatch` (always `delenv("S3_ENDPOINT")`) and is
+  parametrized over an absent and an inherited dummy endpoint (`http://127.0.0.1:1`, no network).
+- **Guard:** the parametrized test. Red/green proven: old test + dummy endpoint failed; new test
+  passes with the endpoint exported and absent.
+- **Watch for:** any test that reaches `BlobStore.from_env()` / `os.environ` without a
+  `monkeypatch`.
+- **Rollout note (S2.4 local dense run 99250e7c at 7296bf7):** real Nomic, Qdrant and MinIO,
+  409 checks and 40 exact ordered results, with zero mismatches. The verdicts are in
+  summary.json, N1-N5 and P1-P5 are in s24.json, and optional P6 is in p6.json.
+  The wrong-model control scored recall@10 0.025 against 1.0 served.
+
 ### Before deploying S2.4 (serving uses the promoted embedder): rollout checklist
 
 - **Date / session:** 2026-12-16, Devin (S3.1)
@@ -51,11 +72,10 @@
 - **S3 required to promote:** a worker without an artifact store (`S3_ENDPOINT` unset) archives
   every candidate that passes the gate, with `reason: no_artifact_store`. Only the CLI promotes
   from a local checkpoint dir.
-- **Not yet run for real:** S2.4 (serving uses the promoted embedder) and S3.1 (the paired
-  gate) are merged but tested only with fake encoders, stubbed retrieval and an embedded Qdrant.
-  Neither has run against the real embedding model, a live Qdrant server or MinIO, so the first
-  real promotion is also their first end-to-end check. The S3.2 regression budget and the S3.3
-  canary reuse count are in the same state.
+- **Live verification scope:** S2.4 and S3.1 passed local dense synthetic verification with real
+  Nomic, live Qdrant, and MinIO in run 99250e7c. Full hybrid retrieval, worker-to-Postgres
+  promotion persistence, and training lift remain unverified. Live regression-budget enforcement
+  (S3.2) and worker canary-reuse handling (S3.3) remain separate checks.
 - **Canary reuse count (S3.3), deploy in either order:** an older worker ignores the new
   `canary_uses` task-input key; a newer worker under an older orchestrator gets none and records
   `canary_uses: null`, `canary_reuse_exceeded: null` (unknown, not "within"). The orchestrator
