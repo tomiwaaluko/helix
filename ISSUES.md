@@ -25,6 +25,24 @@
 
 ## Local sandbox
 
+### A guard that audits nothing passes: failed or empty render, and an unbound marker path
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 guard fixes)
+- **Symptom:** `effective_local_images_errors` ignored the compose exit code and the audit looped
+  over `cfg.get("services", {})`, so a failed render with parseable stdout, or a successful render
+  of `{}`, produced no violations and authorised `up`/`run`. Separately the seed marker was
+  created beside whatever env file was supplied, with only an adjacent `owner.json` checked, so
+  a copy of the run's files elsewhere got its own seed.
+- **Root cause:** both guards failed open on missing evidence: no service map counted as no
+  violations, and an unbound path counted as the run.
+- **Fix:** require exit 0, a non-empty `services` mapping and the complete expected set
+  (`audit.ALL_SERVICES`, `IMAGE_CHECK_SERVICES` for `image-check`); `runstate.bind_run_dir` ties
+  the env path, `SANDBOX_RUN_ID`, the lock and the active ownership record to one canonical run
+  directory before `claim_seed` creates anything.
+- **Guard:** `test_compose_shapes.py` (exit codes, ten malformed renders, every missing service,
+  an intruder, copies and symlinks, lock and owner mismatches) plus 16 killed mutants.
+- **Watch for:** an audit loop whose empty input is indistinguishable from a clean pass.
+
 ### The mounted manifest decided whether the pack was verified at all
 
 - **Date / session:** 2026-12-19, Devin (SBX-03 review fixes)

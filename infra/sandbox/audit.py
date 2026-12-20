@@ -34,6 +34,9 @@ EXPECTED_SERVICES = frozenset(
     {"postgres", "clickhouse", "nats", "ns", "edge", "web", "orchestrator"}
 )
 SHARED_NS_SERVICES = frozenset({"edge", "web", "orchestrator", "verifier"})
+# Every service of the two compose files (all profiles), and the ones a rehearsal starts.
+ALL_SERVICES = frozenset(EXPECTED_SERVICES | {"tlsgen", "verifier", "qdrant", "redis", "minio"})
+IMAGE_CHECK_SERVICES = frozenset(EXPECTED_SERVICES | {"tlsgen", "verifier"})
 MIN_SECRET_LEN = 32
 LETTER_FIRST_SECRETS = frozenset({"HELIX_NATS_TOKEN"})
 PACK_ENV_KEYS = ("SANDBOX_PACK_DIR", "SANDBOX_PACK_DIGEST", "SANDBOX_PACK_COMMIT")
@@ -276,10 +279,28 @@ def audit_publications(cfg: Mapping[str, Any]) -> list[str]:
     return errors
 
 
-def audit_local_images(cfg: Mapping[str, Any]) -> list[str]:
-    """In a local-images run no service may pull (pull_policy never) or build."""
+def audit_local_images(cfg: Any, expected: Iterable[str] | None = None) -> list[str]:
+    """In a local-images run no service may pull (pull_policy never) or build.
+
+    A render with no service map proves nothing, so a missing, empty or non-mapping `services`
+    is itself an error, and when the complete set of services is known (`expected`) any missing
+    or unexpected service is too.
+    """
+    services = cfg.get("services") if isinstance(cfg, Mapping) else None
+    if not isinstance(services, Mapping) or not services:
+        return ["the rendered config has no service map"]
     errors: list[str] = []
-    for name, svc in cfg.get("services", {}).items():
+    if expected is not None:
+        missing = sorted(set(expected) - set(services))
+        extra = sorted(set(services) - set(expected))
+        if missing:
+            errors.append(f"missing services: {', '.join(missing)}")
+        if extra:
+            errors.append(f"unexpected services: {', '.join(extra)}")
+    for name, svc in services.items():
+        if not isinstance(svc, Mapping):
+            errors.append(f"{name}: is not a service mapping")
+            continue
         if svc.get("pull_policy") != "never":
             errors.append(f"{name}: pull_policy must be never, got {svc.get('pull_policy')!r}")
         if svc.get("build"):

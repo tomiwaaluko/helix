@@ -283,6 +283,47 @@ def _owner(env_file: Path) -> dict[str, Any] | None:
     return data
 
 
+def bind_run_dir(local: Path, env_file: Path) -> Path:
+    """The canonical directory of the run that holds the sandbox, proven before a seed claim.
+
+    The supplied env file must be exactly `<local>/runs/<its SANDBOX_RUN_ID>/sandbox.env`
+    (resolved, no link on the way), the active lock must name that run, and the ownership
+    record beside it must name the same run, be active and carry the lock's owner identity.
+    Anything else (a copy elsewhere, another run's id, no lock) is refused.
+    """
+    runs = local / "runs"
+    for path in (env_file, env_file.parent, runs):
+        if path.is_symlink():
+            raise SandboxError(f"{path}: is a link; refusing to treat it as the acquired run")
+    try:
+        env = audit.parse_env(env_file.read_text())
+    except OSError:
+        raise SandboxError(f"{env_file}: cannot be read as the acquired run's env file") from None
+    run_id = env.get("SANDBOX_RUN_ID", "")
+    if not RUN_ID_RE.match(run_id):
+        raise SandboxError(f"{env_file}: SANDBOX_RUN_ID is missing or malformed")
+    expected = runs / run_id / "sandbox.env"
+    try:
+        same = env_file.resolve(strict=True) == expected.resolve(strict=True)
+    except OSError:
+        same = False
+    if not same:
+        raise SandboxError(f"{env_file} is not the acquired run's own {expected.name} for {run_id}")
+    lock = read_lock(local)
+    if lock is None or lock.get("run_id") != run_id:
+        raise SandboxError(f"run {run_id} does not hold the sandbox lock")
+    owner = _owner(expected)
+    if (
+        owner is None
+        or owner.get("run_id") != run_id
+        or owner.get("state") != "active"
+        or owner.get("owner_pid") != lock.get("owner_pid")
+        or owner.get("owner_start") != lock.get("owner_start")
+    ):
+        raise SandboxError(f"run {run_id} has no active ownership record matching the lock")
+    return expected.resolve(strict=True).parent
+
+
 def pinned_endpoint(env_file: Path) -> str | None:
     owner = _owner(env_file)
     return str(owner["endpoint"]) if owner else None

@@ -37,7 +37,7 @@ import sys
 import tempfile
 import time
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -257,10 +257,9 @@ def is_seed_call(args: Sequence[str]) -> bool:
 
 def claim_seed(env_file: Path) -> None:
     """Claim this run's single seed, before it starts and for good, even if it then fails."""
+    run_dir = runstate.bind_run_dir(local_dir(), env_file)
     try:
-        fd = os.open(
-            env_file.parent / "seed-attempted", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-        )
+        fd = os.open(run_dir / "seed-attempted", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         raise SandboxError(
             "a seed was already attempted for this run; there is no retry, start a fresh run"
@@ -286,11 +285,14 @@ def effective_local_images_errors(env_file: Path, project: str) -> list[str]:
         text=True,
         check=False,
     )
+    failed = f"compose could not render the effective configuration (exit {proc.returncode})"
+    if proc.returncode != 0:
+        return [failed]
     try:
         cfg = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return ["compose could not render the effective configuration"]
-    return audit.audit_local_images(cfg)
+        return [failed]
+    return audit.audit_local_images(cfg, audit.ALL_SERVICES)
 
 
 def run_compose(
@@ -575,11 +577,15 @@ def service_images(cfg: dict[str, Any]) -> dict[str, str]:
 
 
 def image_check_errors(
-    cfg: dict[str, Any], runner: runstate.Runner
+    cfg: dict[str, Any],
+    runner: runstate.Runner,
+    expected: Iterable[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Every image the run will start must already be present locally; nothing may build or pull."""
-    errors = audit.audit_local_images(cfg)
+    errors = audit.audit_local_images(cfg, expected)
     ids: dict[str, str] = {}
+    if not isinstance(cfg.get("services"), dict):
+        return errors, ids
     for image in sorted(set(service_images(cfg).values())):
         proc = runner(["docker", "image", "inspect", "--format", "{{.Id}}", image])
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -608,7 +614,9 @@ def cmd_image_check(env_file: Path) -> int:
             proc.stderr.strip()[:200],
         )
         return rec.finish("image-check")
-    errors, ids = image_check_errors(json.loads(proc.stdout), pinned_runner(endpoint))
+    errors, ids = image_check_errors(
+        json.loads(proc.stdout), pinned_runner(endpoint), audit.IMAGE_CHECK_SERVICES
+    )
     rec.check(
         "image-check",
         "every image is local; no build and no pull is possible",
@@ -720,7 +728,7 @@ def cmd_static(env_file: Path | None) -> int:
         local_path = Path(tmp) / "local.env"
         local_path.write_text(audit.render_env({**env, "SANDBOX_LOCAL_IMAGES": "1"}))
         local_cfg, err3 = render(local_path, "--profile", "*")
-        errs = audit.audit_local_images(local_cfg) if local_cfg else [err3]
+        errs = audit.audit_local_images(local_cfg, audit.ALL_SERVICES) if local_cfg else [err3]
         rec.check(
             phase,
             "local-images overlay: every service pull_policy never, no build",

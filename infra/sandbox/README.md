@@ -247,8 +247,11 @@ verifier runs) and accepts only the supported command shapes: `up -d --no-build 
 ...`, `exec`, `stop`, `logs`, `ps`, `config` and `version`, with `--profile` as the only global
 option. Everything else (`build`, `pull`, `create`, `start`, `-f`, `--pull=always`, a repeated
 `--pull`, an entrypoint override...) is refused before any process starts, and before an `up` or
-`run` the wrapper renders the effective config and requires `pull_policy: never` and no `build`
-on every service.
+`run` the wrapper renders the effective config and requires that the render exits 0, parses, and
+holds the complete service map (all twelve services of the two compose files, no more, no fewer),
+each with `pull_policy: never` and no `build`. A failed render with parseable output, an empty
+`{}` or a partial map never authorises a start; `image-check` demands the nine services a
+rehearsal starts.
 `image-check` inspects every image through the pinned local endpoint before any compose action
 and prints the image ids as evidence. A missing image stops the run; nothing is pulled.
 
@@ -270,7 +273,12 @@ and prints the image ids as evidence. A missing image stops the run; nothing is 
   stack fails the gate, and `verify.py compose` claims a `seed-attempted` marker in the run
   directory (exclusive create, before the seed starts, kept even if it fails) at the point where
   seeding is authorised, so a second `run ... verifier seed` for the run is refused before it
-  reaches Docker. There is no append and no repair.
+  reaches Docker. The claim first binds the supplied env path to the acquired run
+  (`runstate.bind_run_dir`): it must be exactly `.local/runs/<its SANDBOX_RUN_ID>/sandbox.env`
+  with no link on the way, the active lock must name that run, and the ownership record beside it
+  must name the same run, be `active` and carry the lock's owner identity. A copy of the env and
+  owner files elsewhere, another run's id, a missing or foreign lock all refuse without creating
+  any marker. There is no append and no repair.
 - Success prints `RESTORE pg_rows=<n> ch_rows=<m> anchor_ok` and the `restore_expect.json`
   SHA-256, which must be identical across runs of the same pack.
 

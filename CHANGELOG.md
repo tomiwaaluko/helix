@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Sandbox authorization guards (SBX-03).** The effective no-pull check now needs a render that
+  exits 0 and holds the complete service map (all 12 services; an empty or partial map is an
+  error, not an empty set of violations), and the one-seed-per-run claim first binds the supplied
+  env path to the acquired run: canonical `.local/runs/<id>/sandbox.env`, the active lock and an
+  active matching ownership record. The pack bytes and the smoke default are unchanged.
+
 - **Sandbox pack review fixes (SBX-03).** A pack run now selects its path from its own env
   (`SANDBOX_PACK_MODE` and the digest), never from the mounted manifest, so a missing, malformed
   or other-format manifest fails closed instead of falling back to the smoke seed or reporting

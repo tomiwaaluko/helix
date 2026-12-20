@@ -104,7 +104,8 @@ def run_with(monkeypatch, env_file, args):
         seen.append(list(cmd))
         out = ""
         if "config" in cmd:
-            out = json.dumps({"services": {"a": {"image": "x:1", "pull_policy": "never"}}})
+            services = {n: {"image": "x:1", "pull_policy": "never"} for n in audit.ALL_SERVICES}
+            out = json.dumps({"services": services})
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     monkeypatch.setattr(verify.subprocess, "run", fake)
