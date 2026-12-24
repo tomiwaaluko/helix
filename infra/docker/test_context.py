@@ -9,7 +9,7 @@ import pytest
 
 HERE = Path(__file__).parent
 ROOT = HERE.parent.parent
-GO_IGNORE = HERE / "Dockerfile.go.dockerignore"
+GO_IGNORE = HERE / "Dockerfile.golang.dockerignore"
 WEB_IGNORE = HERE / "Dockerfile.web.dockerignore"
 GO_RULES = dockerignore.parse_rules(GO_IGNORE.read_text())
 WEB_RULES = dockerignore.parse_rules(WEB_IGNORE.read_text())

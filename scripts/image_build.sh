@@ -2,7 +2,7 @@
 # Builds one image from the git objects of one resolved commit, never from the working tree.
 #
 #   scripts/image_build.sh DOCKERFILE TARGET IMAGE ROOT...
-#   scripts/image_build.sh infra/docker/Dockerfile.go orchestrator helix-orchestrator:local \
+#   scripts/image_build.sh infra/docker/Dockerfile.golang orchestrator helix-orchestrator:local \
 #       go.mod go.sum cmd internal gen migrations
 #
 # HEAD is resolved once to a full commit ID. The build context is a temporary directory filled from

@@ -1,7 +1,13 @@
 ## Unreleased
 
+- Omit ClickHouse connection URLs from startup logs and mask credentials in tested database and NATS startup errors.
+  Redaction also covers each entry of a comma-separated `NATS_URL`, percent-decoded passwords, credential-like query
+  values and `S3_ENDPOINT` in MinIO client errors.
+- Rename `infra/docker/Dockerfile.go` to `Dockerfile.golang` so `go build ./...`, `go vet ./...` and golangci-lint stop
+  parsing it as Go source.
+
 - **Add: local container images for the orchestrator, collector and dashboard (S1.7, Go and web part).**
-  `infra/docker/Dockerfile.go` (targets `orchestrator`, `collector`) and `Dockerfile.web` build static Go
+  `infra/docker/Dockerfile.golang` (targets `orchestrator`, `collector`) and `Dockerfile.web` build static Go
   binaries and a pruned `next start` runtime from digest-pinned official bases (`golang:1.25-alpine3.24`,
   `alpine:3.24`, `node:22-alpine3.24`). Each runs as numeric `10001:10001` with an exec-form entrypoint
   (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`); the orchestrator image carries

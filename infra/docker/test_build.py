@@ -57,10 +57,10 @@ GO_FILES = [
     "internal/api/handler.go",
     "gen/go/types.pb.go",
     "migrations/001_init.up.sql",
-    "infra/docker/Dockerfile.go",
-    "infra/docker/Dockerfile.go.dockerignore",
+    "infra/docker/Dockerfile.golang",
+    "infra/docker/Dockerfile.golang.dockerignore",
 ]
-GO_ARGS = ["infra/docker/Dockerfile.go", "orchestrator", "helix-orchestrator:test", *GO_ROOTS]
+GO_ARGS = ["infra/docker/Dockerfile.golang", "orchestrator", "helix-orchestrator:test", *GO_ROOTS]
 
 
 def git(cwd: Path, *argv: str) -> str:
@@ -96,8 +96,8 @@ def make_repo(tmp_path: Path, skip: tuple[str, ...] = ()) -> Path:
         "web/package.json": "{}\n",
         "evals/datasets/synthetic_split.jsonl": "{}\n",
         "data/tracked_but_unrelated.bin": "x",
-        "infra/docker/Dockerfile.go": "FROM scratch\n",
-        "infra/docker/Dockerfile.go.dockerignore": "*\n",
+        "infra/docker/Dockerfile.golang": "FROM scratch\n",
+        "infra/docker/Dockerfile.golang.dockerignore": "*\n",
         "infra/docker/Dockerfile.web": "FROM scratch\n",
         ".gitignore": "local.cfg\n",
     }
@@ -207,7 +207,7 @@ def test_build_command_uses_buildkit_relative_paths_and_the_snapshot_as_context(
     fields = parse_log(log)
     assert fields["buildkit"] == "1"
     assert fields["args"] == (
-        "build -f infra/docker/Dockerfile.go --target orchestrator -t helix-orchestrator:test ."
+        "build -f infra/docker/Dockerfile.golang --target orchestrator -t helix-orchestrator:test ."
     )
     assert len([c for c in calls if c.startswith("docker")]) == 1
 
@@ -291,14 +291,14 @@ def test_a_path_that_is_only_staged_fails_closed(tmp_path):
 
 
 def test_missing_ignore_file_in_the_commit_fails_closed(tmp_path):
-    repo = make_repo(tmp_path, skip=("infra/docker/Dockerfile.go.dockerignore",))
+    repo = make_repo(tmp_path, skip=("infra/docker/Dockerfile.golang.dockerignore",))
     proc, _, calls = run_build(tmp_path, repo, GO_ARGS)
     assert_refused(proc, calls, "dockerignore")
 
 
 def test_an_untracked_ignore_file_does_not_count(tmp_path):
-    repo = make_repo(tmp_path, skip=("infra/docker/Dockerfile.go.dockerignore",))
-    (repo / "infra/docker/Dockerfile.go.dockerignore").write_text("*\n")
+    repo = make_repo(tmp_path, skip=("infra/docker/Dockerfile.golang.dockerignore",))
+    (repo / "infra/docker/Dockerfile.golang.dockerignore").write_text("*\n")
     proc, _, calls = run_build(tmp_path, repo, GO_ARGS)
     assert_refused(proc, calls)
 
@@ -338,7 +338,7 @@ def test_a_submodule_entry_in_the_commit_is_refused(tmp_path):
 
 @pytest.mark.parametrize(
     "dockerfile",
-    ["../outside/Dockerfile.go", "/etc/Dockerfile.go", "infra/docker/other", "Dockerfile"],
+    ["../outside/Dockerfile.golang", "/etc/Dockerfile.golang", "infra/docker/other", "Dockerfile"],
 )
 def test_rejects_dockerfile_paths_outside_infra_docker(tmp_path, dockerfile):
     repo = make_repo(tmp_path)
@@ -346,7 +346,7 @@ def test_rejects_dockerfile_paths_outside_infra_docker(tmp_path, dockerfile):
     assert proc.returncode != 0 and calls == []
 
 
-@pytest.mark.parametrize("argv", [[], ["infra/docker/Dockerfile.go"], GO_ARGS[:2]])
+@pytest.mark.parametrize("argv", [[], ["infra/docker/Dockerfile.golang"], GO_ARGS[:2]])
 def test_rejects_missing_arguments(tmp_path, argv):
     repo = make_repo(tmp_path)
     proc, _, calls = run_build(tmp_path, repo, argv)
@@ -486,7 +486,7 @@ def test_real_checkout_snapshot_is_exactly_the_head_tree_under_the_roots(tmp_pat
     """Runs the real script on this checkout with a fake docker, for both Dockerfiles."""
     head = git(ROOT, "rev-parse", "HEAD")
     cases = {
-        "go": ("infra/docker/Dockerfile.go", "orchestrator", GO_ROOTS),
+        "go": ("infra/docker/Dockerfile.golang", "orchestrator", GO_ROOTS),
         "web": ("infra/docker/Dockerfile.web", "web", ["web"]),
     }
     for name, (dockerfile, target, roots) in cases.items():

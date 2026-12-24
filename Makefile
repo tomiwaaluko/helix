@@ -160,10 +160,10 @@ GO_IMAGE_ROOTS = go.mod go.sum cmd internal gen migrations
 images: image-orchestrator image-collector image-web
 
 image-orchestrator:
-	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.go orchestrator helix-orchestrator:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.golang orchestrator helix-orchestrator:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
 
 image-collector:
-	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.go collector helix-collector:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.golang collector helix-collector:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
 
 image-web:
 	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.web web helix-web:$(IMAGE_TAG) web

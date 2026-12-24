@@ -25,6 +25,24 @@
 
 ## Container images
 
+### `infra/docker/Dockerfile.go` was parsed as Go source
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** Root `go build ./...`, `go vet ./...`, `go test ./...` and golangci-lint failed on `infra/docker/Dockerfile.go`; CI's go job runs the first two and the linter.
+- **Root cause:** Go tooling treats any `*.go` file in the module as source, whatever its content.
+- **Fix:** Renamed to `infra/docker/Dockerfile.golang` (and its `.dockerignore`); updated Makefile, scripts, README and tests.
+- **Guard:** `test_no_go_suffixed_files_in_infra_docker` in `infra/docker/test_dockerfiles.py`; CI `go build ./...`.
+- **Watch for:** any new helper file under the module tree ending in `.go`.
+
+### Redaction missed credentials in NATS server lists
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `NATS_URL=nats://u:PW@h1:1,nats://u:PW@h2:notaport` produced `parse "nats://u:PW@h2:notaport": invalid port` with the password intact.
+- **Root cause:** `redact.URLError` masked the whole value and one userinfo found by the last `@`, but nats.go quotes the single list entry that failed to parse.
+- **Fix:** `internal/redact` now masks each comma-separated entry, the userinfo within the authority only, raw and percent-decoded passwords, and credential-like query values. `minio.FromEnv` also redacts `S3_ENDPOINT` from client-init errors.
+- **Guard:** `internal/redact/redact_test.go`, `internal/dispatch/redaction_test.go`, `internal/minio/redaction_test.go`.
+- **Watch for:** new error paths that wrap a connection string without `redact.URLError`.
+
 ### Go services log ClickHouse URL credentials at startup
 
 - **Date / session:** 2026-12-20, Devin and Codex (T3 Code)

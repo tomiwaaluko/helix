@@ -7,8 +7,8 @@ untouched.
 
 | Image | Dockerfile target | Entrypoint | Listens on |
 |---|---|---|---|
-| `helix-orchestrator:local` | `Dockerfile.go` / `orchestrator` | `/app/orchestrator` | 8080 (REST), 50051 (gRPC) |
-| `helix-collector:local` | `Dockerfile.go` / `collector` | `/app/collector` | 4317 (OTLP/gRPC) |
+| `helix-orchestrator:local` | `Dockerfile.golang` / `orchestrator` | `/app/orchestrator` | 8080 (REST), 50051 (gRPC) |
+| `helix-collector:local` | `Dockerfile.golang` / `collector` | `/app/collector` | 4317 (OTLP/gRPC) |
 | `helix-web:local` | `Dockerfile.web` / `web` | `node node_modules/next/dist/bin/next start -H 0.0.0.0 -p 3000` | 3000 |
 
 All three run as the numeric non-root user `10001:10001`, use exec-form entrypoints (the

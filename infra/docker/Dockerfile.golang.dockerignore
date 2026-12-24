@@ -1,4 +1,4 @@
-# Build context for the orchestrator and collector images (Dockerfile.go, repo root).
+# Build context for the orchestrator and collector images (Dockerfile.golang, repo root).
 # Deny everything, allow only what `go build` and the migrations copy need, then deny
 # anything credential-shaped again. Needs BuildKit (a per-Dockerfile ignore file is
 # ignored by the legacy builder). `make image-check` also fails when an untracked file

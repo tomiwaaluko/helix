@@ -1,8 +1,8 @@
 # Orchestrator and collector images. Build from the repo root with BuildKit, one target each:
-#   DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.go --target orchestrator .
-#   DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.go --target collector .
+#   DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.golang --target orchestrator .
+#   DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.golang --target collector .
 # (`make image-orchestrator image-collector`). The context is filtered by
-# Dockerfile.go.dockerignore, an allow-list that also denies credential-shaped files.
+# Dockerfile.golang.dockerignore, an allow-list that also denies credential-shaped files.
 #
 # Base images are pinned by tag and digest (digests are the multi-arch index digests from
 # the official Docker Hub library repositories, read 2026-12-20). Refresh both together.

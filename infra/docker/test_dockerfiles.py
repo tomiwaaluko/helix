@@ -35,7 +35,8 @@ def parse(path: Path) -> dict[str, dict]:
     return stages
 
 
-GO = parse(HERE / "Dockerfile.go")
+# Not "Dockerfile.go": a .go suffix makes `go build ./...` and golangci-lint parse it as Go.
+GO = parse(HERE / "Dockerfile.golang")
 WEB = parse(HERE / "Dockerfile.web")
 ALL = {"go": GO, "web": WEB}
 FINAL = [("go", "orchestrator"), ("go", "collector"), ("web", "web")]
@@ -166,14 +167,14 @@ def test_no_secrets_baked_in_through_env_or_arg(kind):
                 assert not SECRETISH.search(a), f"{op} {a}"
 
 
-@pytest.mark.parametrize("kind", ["go", "web"])
-def test_dockerfile_never_pipes_downloads_to_a_shell(kind):
-    text = (HERE / f"Dockerfile.{kind}").read_text()
+@pytest.mark.parametrize("name", ["Dockerfile.golang", "Dockerfile.web"])
+def test_dockerfile_never_pipes_downloads_to_a_shell(name):
+    text = (HERE / name).read_text()
     assert not re.search(r"(curl|wget)[^\n]*\|\s*(ba|z)?sh", text)
 
 
 def test_ignore_files_start_from_deny_everything():
-    for name in ("Dockerfile.go.dockerignore", "Dockerfile.web.dockerignore"):
+    for name in ("Dockerfile.golang.dockerignore", "Dockerfile.web.dockerignore"):
         rules = [
             r.strip()
             for r in (HERE / name).read_text().splitlines()
@@ -192,8 +193,8 @@ def make_target(name: str) -> str:
 @pytest.mark.parametrize(
     "target,dockerfile,stage_name,image",
     [
-        ("image-orchestrator", "Dockerfile.go", "orchestrator", "helix-orchestrator"),
-        ("image-collector", "Dockerfile.go", "collector", "helix-collector"),
+        ("image-orchestrator", "Dockerfile.golang", "orchestrator", "helix-orchestrator"),
+        ("image-collector", "Dockerfile.golang", "collector", "helix-collector"),
         ("image-web", "Dockerfile.web", "web", "helix-web"),
     ],
 )
@@ -235,3 +236,8 @@ def test_makefile_aggregate_and_check_targets():
         assert re.search(rf"\b{t}\b", phony), f"{t} missing from .PHONY"
     for recipe in (make_target(t) for t in ("image-smoke", "image-check")):
         assert not re.search(r"\b(docker (push|login)|git push)\b", recipe)
+
+
+def test_no_go_suffixed_files_in_infra_docker():
+    # `go build ./...`, `go vet ./...` and golangci-lint would parse them as Go source.
+    assert not sorted(p.name for p in HERE.glob("*.go"))
