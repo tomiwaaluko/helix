@@ -5,6 +5,35 @@
 
 ---
 
+## 2026-12-24 — Devin (T3 Code) → next session (S1.7 phase A: published as PR #27)
+
+**Timestamp:** 2026-12-24 18:38 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+211dbbf Inspect the image marker by metadata before opening it
+```
+```
+On branch t3/worker-model-policy
+Your branch is up to date with 'origin/t3/worker-model-policy'.
+```
+
+**Current task:** publish the reviewed phase A branch. Pushed and opened as
+https://github.com/tomiwaaluko/helix/pull/27 (not merged). The image work is stacked on it (#31).
+
+**What shipped:** the review note (consider a metadata-only presence check before opening the marker
+under untrusted ancestors): `read_image_marker` now does a no-follow `stat` of the marker relative to its
+open parent, vets every directory above it and the file's metadata, and only then opens it; the opened
+inode must match. A FIFO, symlink or marker under a writable ancestor is refused without being opened.
+
+**Evidence:** CI `python` job on Linux, all checks green on #27. Windows: `test_model_policy.py` 43 passed,
+99 POSIX-only skipped; ruff and `mypy --strict` clean on the module.
+
+**What's next:** review and merge #27, then #31.
+
+**Open questions / gotchas:** no local Linux distro is installed now (WSL has only `docker-desktop`), so
+POSIX-only tests run in CI only.
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A: absent marker under a writable ancestor stays host)
 
 **Timestamp:** 2026-12-20 03:05 EST
