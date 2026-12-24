@@ -71,7 +71,14 @@ def describe_schema(schema: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for rel, spec in sorted(schema.files.items()):
         entry: dict[str, Any] = {"kind": spec.kind}
-        if spec.kind == "json":
+        if spec.kind == "json" and spec.equals_json is not None:
+            doc = json.loads(spec.equals_json)
+            if isinstance(doc, dict):
+                entry["keys"] = {k: _TYPE_NAMES[type(v)] for k, v in sorted(doc.items())}
+            else:
+                entry["top"] = _TYPE_NAMES[type(doc)]
+                entry["items"] = doc
+        elif spec.kind == "json":
             keys = {**(spec.optional_keys or {}), **spec.keys}
             entry["keys"] = {k: _TYPE_NAMES[t] for k, t in sorted(keys.items())}
         out[rel] = entry

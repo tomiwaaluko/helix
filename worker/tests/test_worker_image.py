@@ -209,3 +209,15 @@ def test_the_startup_check_requires_the_strict_policy(monkeypatch: pytest.Monkey
     monkeypatch.setattr(mp, "image_marker_present", lambda: False)
     with pytest.raises(RuntimeError, match="not active"):
         startup_check.run(verify_bytes=False)
+
+
+def test_golden_code_files_are_pinned_to_the_reviewed_baked_code() -> None:
+    lock = json.loads(LOCK.read_text(encoding="utf-8"))["baked"]["nomic-embed-text-v1.5"]
+    schema = mp.GOLDEN_CHECKPOINT_SCHEMA
+    assert schema is not None
+    for path, spec in schema.files.items():
+        if spec.kind == "text":
+            assert spec.sha256 == lock[path]["sha256"]
+    weights = lock[mp.EMBEDDER_WEIGHTS]
+    base = json.loads(LOCK.read_text(encoding="utf-8"))["sources"]["nomic-embed-text-v1.5"]
+    assert base["files"][weights["file"]]["size"] <= schema.files[mp.EMBEDDER_WEIGHTS].max_bytes

@@ -27,18 +27,21 @@ headers) and nothing is executed. The loader then constructs the model from the 
 only and hands the already-read bytes to ``apply_checkpoint``; it never reopens the checkpoint
 directory.
 
-The golden schema (what a real trainer checkpoint contains) does not exist yet, so
-``GOLDEN_CHECKPOINT_SCHEMA`` is ``None`` and every checkpoint load is refused. Do not invent one
-here; derive it from a real trainer output in a later phase. Likewise there is no default
-``apply_checkpoint``: without one a checkpoint is refused before the constructor is touched.
+``GOLDEN_CHECKPOINT_SCHEMA`` is exactly what the trainer writes, captured from a real trainer run
+in the worker image; CI re-runs the trainer and fails on any drift. ``apply_embedder_checkpoint``
+(what ``Embedder`` passes) parses the validated tensor bytes and loads them with ``strict=True``.
+A caller that passes no ``apply_checkpoint`` still has every checkpoint refused before the
+constructor is touched.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import posixpath
+import re
 import stat
 import struct
 from collections.abc import Callable, Mapping, Sequence
@@ -132,7 +135,8 @@ class FileSpec:
     """One allowed checkpoint file and how its bytes are validated.
 
     ``json`` files must be an object with exactly ``keys`` (plus any ``optional_keys``) with the
-    given value types. ``safetensors`` files must have a well-formed, allow-listed header whose
+    given value types, or, with ``equals_json``, exactly that document (canonical form). ``sha256``
+    pins the bytes. ``safetensors`` files must have a well-formed, allow-listed header whose
     offsets cover the data exactly. ``text`` files must be UTF-8 without NUL bytes.
     """
 
@@ -141,14 +145,21 @@ class FileSpec:
     required: bool = True
     keys: Mapping[str, _JsonType] | None = None
     optional_keys: Mapping[str, _JsonType] | None = None
+    sha256: str | None = None
+    equals_json: str | None = None
 
     def __post_init__(self) -> None:
         if self.max_bytes <= 0:
             raise ValueError("FileSpec.max_bytes must be positive")
         if self.kind not in ("json", "safetensors", "text"):
             raise ValueError(f"unsupported file kind {self.kind!r}")
-        if (self.kind == "json") != (self.keys is not None):
+        shaped = self.keys is not None or self.equals_json is not None
+        if (self.kind == "json") != shaped:
             raise ValueError("json files need a fixed `keys` shape; other kinds must not set it")
+        if self.keys is not None and self.equals_json is not None:
+            raise ValueError("a json file is pinned by `keys` or by `equals_json`, not both")
+        if self.sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
+            raise ValueError("FileSpec.sha256 must be 64 lowercase hex digits")
         if self.kind != "json" and self.optional_keys is not None:
             raise ValueError("`optional_keys` only applies to json files")
         if self.keys is not None and set(self.keys) & set(self.optional_keys or ()):
@@ -177,9 +188,173 @@ class CheckpointSchema:
         object.__setattr__(self, "files", MappingProxyType(dict(self.files)))
 
 
-# The real golden schema must be derived from an actual trainer checkpoint; until then every
-# checkpoint load fails closed. Do not populate this by guessing.
-GOLDEN_CHECKPOINT_SCHEMA: CheckpointSchema | None = None
+_KB = 1 << 10
+_MB = 1 << 20
+_NULL = type(None)
+
+# Derived from a real trainer checkpoint: ``train_embedding`` on the baked Nomic base inside the
+# worker image (infra/worker/ci/checkpoint_roundtrip.py). The worker-image workflow re-runs the
+# trainer and fails if its output no longer matches this schema exactly. Edit only from a new
+# capture, never by guessing.
+GOLDEN_CHECKPOINT_SCHEMA: CheckpointSchema | None = CheckpointSchema(
+    files={
+        "1_Pooling/config.json": FileSpec(
+            max_bytes=64 * _KB,
+            kind="json",
+            keys={
+                "embedding_dimension": int,
+                "include_prompt": bool,
+                "pooling_mode": str,
+            },
+        ),
+        "config.json": FileSpec(
+            max_bytes=64 * _KB,
+            kind="json",
+            keys={
+                "activation_function": str,
+                "add_cross_attention": bool,
+                "architectures": list,
+                "attention_probs_dropout_prob": float,
+                "attn_pdrop": float,
+                "auto_map": dict,
+                "bos_token_id": _NULL,
+                "causal": bool,
+                "classifier_dropout": _NULL,
+                "dense_seq_output": bool,
+                "dtype": str,
+                "embd_pdrop": float,
+                "eos_token_id": _NULL,
+                "fused_bias_fc": bool,
+                "fused_dropout_add_ln": bool,
+                "head_dim": int,
+                "hidden_act": str,
+                "hidden_dropout_prob": float,
+                "initializer_range": float,
+                "intermediate_size": int,
+                "layer_norm_eps": float,
+                "layer_norm_epsilon": float,
+                "max_trained_positions": int,
+                "mlp_fc1_bias": bool,
+                "mlp_fc2_bias": bool,
+                "model_type": str,
+                "n_embd": int,
+                "n_head": int,
+                "n_inner": int,
+                "n_layer": int,
+                "n_positions": int,
+                "pad_token_id": int,
+                "pad_vocab_size_multiple": int,
+                "parallel_block": bool,
+                "parallel_block_tied_norm": bool,
+                "prenorm": bool,
+                "qkv_proj_bias": bool,
+                "reorder_and_upcast_attn": bool,
+                "resid_pdrop": float,
+                "rope_parameters": dict,
+                "rotary_emb_base": int,
+                "rotary_emb_fraction": float,
+                "rotary_emb_interleaved": bool,
+                "rotary_emb_scale_base": _NULL,
+                "rotary_scaling_factor": _NULL,
+                "scale_attn_by_inverse_layer_idx": bool,
+                "scale_attn_weights": bool,
+                "summary_activation": _NULL,
+                "summary_first_dropout": float,
+                "summary_proj_to_labels": bool,
+                "summary_type": str,
+                "summary_use_proj": bool,
+                "tie_word_embeddings": bool,
+                "transformers_version": str,
+                "type_vocab_size": int,
+                "use_cache": bool,
+                "use_flash_attn": bool,
+                "use_rms_norm": bool,
+                "use_xentropy": bool,
+                "vocab_size": int,
+            },
+        ),
+        "config_sentence_transformers.json": FileSpec(
+            max_bytes=64 * _KB,
+            kind="json",
+            keys={
+                "__version__": dict,
+                "default_prompt_name": _NULL,
+                "model_type": str,
+                "prompts": dict,
+                "similarity_fn_name": str,
+            },
+        ),
+        # Copied by save_pretrained from the baked code; pinned to the reviewed bytes, never run.
+        "configuration_hf_nomic_bert.py": FileSpec(
+            max_bytes=64 * _KB,
+            kind="text",
+            sha256="f7871694b8de3d3df4ac6640313d5799ce323261a0fb90c5cc567ecc34a0039e",
+        ),
+        "model.safetensors": FileSpec(max_bytes=600 * _MB, kind="safetensors"),
+        # Copied by save_pretrained from the baked code; pinned to the reviewed bytes, never run.
+        "modeling_hf_nomic_bert.py": FileSpec(
+            max_bytes=256 * _KB,
+            kind="text",
+            sha256="3b24a366c4cc31b869466ccfb7bbb8879e138c97f8de06c83d4fa1e31a21f149",
+        ),
+        "modules.json": FileSpec(
+            max_bytes=64 * _KB,
+            kind="json",
+            # Canonical form (sorted keys, no spaces) of the exact two-module pipeline.
+            equals_json=(
+                '[{"idx":0,"name":"0","path":"",'
+                '"type":"sentence_transformers.base.modules.transformer.Transformer"},'
+                '{"idx":1,"name":"1","path":"1_Pooling",'
+                '"type":"sentence_transformers.sentence_transformer.modules.pooling.Pooling"}]'
+            ),
+        ),
+        "sentence_bert_config.json": FileSpec(
+            max_bytes=64 * _KB,
+            kind="json",
+            keys={
+                "modality_config": dict,
+                "module_output_name": str,
+                "transformer_task": str,
+            },
+        ),
+        "tokenizer.json": FileSpec(
+            max_bytes=4 * _MB,
+            kind="json",
+            keys={
+                "added_tokens": list,
+                "decoder": dict,
+                "model": dict,
+                "normalizer": dict,
+                "padding": dict,
+                "post_processor": dict,
+                "pre_tokenizer": dict,
+                "truncation": dict,
+                "version": str,
+            },
+        ),
+        "tokenizer_config.json": FileSpec(
+            max_bytes=64 * _KB,
+            kind="json",
+            keys={
+                "backend": str,
+                "clean_up_tokenization_spaces": bool,
+                "cls_token": str,
+                "do_lower_case": bool,
+                "is_local": bool,
+                "local_files_only": bool,
+                "mask_token": str,
+                "model_max_length": int,
+                "pad_token": str,
+                "sep_token": str,
+                "strip_accents": _NULL,
+                "tokenize_chinese_chars": bool,
+                "tokenizer_class": str,
+                "unk_token": str,
+            },
+        ),
+    },
+    max_total_bytes=620 * _MB,
+)
 
 
 @dataclass(frozen=True)
@@ -239,9 +414,17 @@ def _type_ok(value: object, expected: _JsonType) -> bool:
     return isinstance(value, expected)
 
 
+def _canonical_json(doc: Any) -> str:
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 def _validate_json(data: bytes, spec: FileSpec) -> None:
-    assert spec.keys is not None
     doc = _loads_strict(data)
+    if spec.equals_json is not None:
+        if _canonical_json(doc) != spec.equals_json:
+            raise ValueError("document differs from the pinned document")
+        return
+    assert spec.keys is not None
     if not isinstance(doc, dict):
         raise ValueError("top level is not an object")
     allowed = {**(spec.optional_keys or {}), **spec.keys}
@@ -313,6 +496,8 @@ def _validate_safetensors(data: bytes) -> None:
 
 
 def _validate_content(data: bytes, spec: FileSpec) -> None:
+    if spec.sha256 is not None and hashlib.sha256(data).hexdigest() != spec.sha256:
+        raise ValueError("bytes differ from the pinned SHA-256")
     if spec.kind == "json":
         _validate_json(data, spec)
     elif spec.kind == "text":

@@ -8,6 +8,7 @@ on POSIX only (the image is Linux); fail-closed behavior elsewhere is tested eve
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -55,7 +56,8 @@ def test_the_marker_builds_the_strict_policy(monkeypatch: pytest.MonkeyPatch) ->
     policy = mp.current_policy(_env("/srv/models"))
     assert policy is not None
     assert policy.checkpoint_root == "/srv/models"
-    assert policy.checkpoint_schema is mp.GOLDEN_CHECKPOINT_SCHEMA is None
+    assert policy.checkpoint_schema is mp.GOLDEN_CHECKPOINT_SCHEMA
+    assert mp.GOLDEN_CHECKPOINT_SCHEMA is not None
 
 
 def test_strict_policy_requires_explicit_offline_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1172,3 +1174,81 @@ def test_checkpoint_path_outside_the_trusted_root_is_rejected_lexically() -> Non
                 apply_checkpoint=lambda model, checkpoint: None,
             )
     assert spy.calls == []
+
+
+# --- byte and document pins -----------------------------------------------------------------
+
+
+def test_file_spec_pins_are_well_formed() -> None:
+    with pytest.raises(ValueError):
+        mp.FileSpec(max_bytes=10, kind="json", keys={"a": int}, equals_json="[]")
+    with pytest.raises(ValueError):
+        mp.FileSpec(max_bytes=10, kind="text", equals_json="[]")
+    with pytest.raises(ValueError):
+        mp.FileSpec(max_bytes=10, kind="text", sha256="ABC")
+    mp.FileSpec(max_bytes=10, kind="json", equals_json="[]")
+
+
+def _pinned_schema(text: bytes) -> mp.CheckpointSchema:
+    return mp.CheckpointSchema(
+        files={
+            "code.py": mp.FileSpec(
+                max_bytes=100, kind="text", sha256=hashlib.sha256(text).hexdigest()
+            ),
+            "modules.json": mp.FileSpec(
+                max_bytes=200, kind="json", equals_json=mp._canonical_json([{"a": 1, "b": "x"}])
+            ),
+        },
+        max_total_bytes=300,
+    )
+
+
+@needs_posix
+@pytest.mark.parametrize(
+    ("code", "modules", "ok"),
+    [
+        (b"reviewed = 1\n", b'[{"b": "x", "a": 1}]', True),
+        (b"reviewed = 2\n", b'[{"b": "x", "a": 1}]', False),
+        (b"reviewed = 1\n", b'[{"a": 1, "b": "y"}]', False),
+        (b"reviewed = 1\n", b'[{"a": 1, "b": "x"}, {}]', False),
+        (b"reviewed = 1\n", b'[{"a": true, "b": "x"}]', False),
+    ],
+)
+def test_pinned_bytes_and_documents_must_match_exactly(
+    root: Path, code: bytes, modules: bytes, ok: bool
+) -> None:
+    job = root / "pinned"
+    job.mkdir()
+    (job / "code.py").write_bytes(code)
+    (job / "modules.json").write_bytes(modules)
+    schema = _pinned_schema(b"reviewed = 1\n")
+    if ok:
+        assert _read(root, "pinned", schema=schema).files["code.py"] == code
+    else:
+        with pytest.raises(mp.CheckpointRefused, match="failed validation"):
+            _read(root, "pinned", schema=schema)
+
+
+def test_the_golden_schema_is_fully_pinned() -> None:
+    schema = mp.GOLDEN_CHECKPOINT_SCHEMA
+    assert schema is not None
+    assert set(schema.files) == {
+        "1_Pooling/config.json",
+        "config.json",
+        "config_sentence_transformers.json",
+        "configuration_hf_nomic_bert.py",
+        "model.safetensors",
+        "modeling_hf_nomic_bert.py",
+        "modules.json",
+        "sentence_bert_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+    }
+    for path, spec in schema.files.items():
+        assert spec.required
+        assert spec.optional_keys is None
+        if spec.kind == "text":
+            assert path.endswith(".py") and spec.sha256 is not None
+        if spec.kind == "json":
+            assert (spec.keys is None) != (spec.equals_json is None)
+    assert [p for p, s in schema.files.items() if s.kind == "safetensors"] == [mp.EMBEDDER_WEIGHTS]
