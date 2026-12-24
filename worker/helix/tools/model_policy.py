@@ -13,7 +13,9 @@ cannot modify; no environment variable selects or relaxes the mode:
 The marker is opened descriptor-relative with ``O_NOFOLLOW`` from ``/``. Every directory on the
 path and the file must be owned by root and closed to group/other writers, the file must be a
 regular single-link file with exactly the expected bytes, and the worker must not run as the
-owner. A missing path component means host mode. A marker that exists but fails any check is an
+owner. The marker's metadata is checked (no-follow ``stat`` relative to its parent) and every
+directory above it is vetted before the marker itself is opened, and the opened file must be the
+same inode. A missing path component means host mode. A marker that exists but fails any check is an
 error, never a silent fall back to host behavior.
 
 A fine-tuned checkpoint is untrusted data in image mode. It is validated against a fixed schema
@@ -63,6 +65,8 @@ PLATFORM_SUPPORTED = (
     and hasattr(os, "O_DIRECTORY")
     and os.open in os.supports_dir_fd
     and os.listdir in os.supports_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
 )
 
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -497,6 +501,19 @@ def _check_marker_dir(fd: int, owner_uid: int, label: str) -> None:
         raise _marker_error(f"{label!r} is writable by group or others")
 
 
+def _check_marker_file(info: os.stat_result, owner_uid: int, worker_uid: int) -> None:
+    if not stat.S_ISREG(info.st_mode):
+        raise _marker_error("is not a regular file")
+    if info.st_nlink != 1:
+        raise _marker_error(f"has {info.st_nlink} hard links, want exactly 1")
+    if info.st_uid != owner_uid:
+        raise _marker_error(f"is not owned by uid {owner_uid}")
+    if info.st_mode & 0o022:
+        raise _marker_error("is writable by group or others")
+    if worker_uid == owner_uid:
+        raise _marker_error("the worker runs as the marker's owner and could modify it")
+
+
 def _open_marker_entry(name: str, flags: int, dir_fd: int | None) -> int | None:
     """Open one component; ``None`` if it does not exist, an error for anything else."""
     try:
@@ -535,28 +552,29 @@ def read_image_marker(root: str, *, owner_uid: int, worker_uid: int) -> bool:
                 return False
             held.append(fd)
             labels.append(part)
+        # Metadata only first: nothing under a directory we have not yet vetted is opened.
+        try:
+            meta = os.stat(_MARKER_PARTS[-1], dir_fd=held[-1], follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise _marker_error(f"cannot inspect the marker: {exc.strerror}") from exc
+        # The marker exists: now every directory above it must be trustworthy. Confirmed absence
+        # (a missing component above) returned host before this point, whatever the directories'
+        # ownership or mode; anything we could not inspect raised in _open_marker_entry.
+        for dir_fd, label in zip(held, labels, strict=True):
+            _check_marker_dir(dir_fd, owner_uid, label)
+        _check_marker_file(meta, owner_uid, worker_uid)
         marker = _open_marker_entry(
             _MARKER_PARTS[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, held[-1]
         )
         if marker is None:
-            return False
+            raise _marker_error("disappeared while being inspected")
         held.append(marker)
-        # The marker exists: now every directory above it must be trustworthy. Confirmed absence
-        # (a missing component above) returned host before this point, whatever the directories'
-        # ownership or mode; anything we could not inspect raised in _open_marker_entry.
-        for dir_fd, label in zip(held, labels, strict=False):
-            _check_marker_dir(dir_fd, owner_uid, label)
         info = os.fstat(marker)
-        if not stat.S_ISREG(info.st_mode):
-            raise _marker_error("is not a regular file")
-        if info.st_nlink != 1:
-            raise _marker_error(f"has {info.st_nlink} hard links, want exactly 1")
-        if info.st_uid != owner_uid:
-            raise _marker_error(f"is not owned by uid {owner_uid}")
-        if info.st_mode & 0o022:
-            raise _marker_error("is writable by group or others")
-        if worker_uid == owner_uid:
-            raise _marker_error("the worker runs as the marker's owner and could modify it")
+        if (info.st_dev, info.st_ino) != (meta.st_dev, meta.st_ino):
+            raise _marker_error("changed while being inspected")
+        _check_marker_file(info, owner_uid, worker_uid)
         data = b""
         while len(data) <= len(IMAGE_MARKER_CONTENT):
             chunk = os.read(marker, len(IMAGE_MARKER_CONTENT) + 1 - len(data))

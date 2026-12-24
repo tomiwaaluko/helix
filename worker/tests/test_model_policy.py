@@ -395,6 +395,85 @@ def test_hardlinked_directory_and_fifo_markers_are_rejected(
         _probe(marker_root)
 
 
+def _record_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    opened: list[str] = []
+    real_open = os.open
+
+    def spy(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        opened.append(os.fsdecode(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(mp.os, "open", spy)
+    return opened
+
+
+@needs_posix
+@pytest.mark.parametrize("depth", [0, 1, 2, 3])
+def test_a_marker_under_an_untrusted_ancestor_is_never_opened(
+    marker_root: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    _write_marker(marker_root)
+    _chain(marker_root)[depth].chmod(0o775)
+    opened = _record_opens(monkeypatch)
+    with pytest.raises(mp.ModelPolicyError, match="writable"):
+        _probe(marker_root)
+    assert "strict" not in opened
+
+
+@needs_posix
+def test_a_fifo_or_symlink_marker_is_refused_without_being_opened(
+    marker_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    marker = marker_root / "opt" / "helix" / "policy" / "strict"
+    os.mkfifo(marker)
+    opened = _record_opens(monkeypatch)
+    with pytest.raises(mp.ModelPolicyError, match="regular"):
+        _probe(marker_root)
+    marker.unlink()
+    real = tmp_path / "real_strict"
+    real.write_bytes(mp.IMAGE_MARKER_CONTENT)
+    real.chmod(0o644)
+    os.symlink(real, marker)
+    with pytest.raises(mp.ModelPolicyError, match="regular"):
+        _probe(marker_root)
+    assert "strict" not in opened
+
+
+@needs_posix
+def test_a_marker_swapped_between_inspection_and_open_is_rejected(
+    marker_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_marker(marker_root)
+    real_fstat = os.fstat
+
+    def fstat(fd: int) -> Any:
+        real = real_fstat(fd)
+        if stat.S_ISREG(real.st_mode):
+            return _FakeStat(real, st_ino=real.st_ino + 1)
+        return real
+
+    monkeypatch.setattr(mp.os, "fstat", fstat)
+    with pytest.raises(mp.ModelPolicyError, match="changed"):
+        _probe(marker_root)
+
+
+@needs_posix
+def test_a_marker_removed_between_inspection_and_open_is_rejected(
+    marker_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = _write_marker(marker_root)
+    real_open = os.open
+
+    def racing_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if os.fsdecode(path) == "strict":
+            marker.unlink()
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(mp.os, "open", racing_open)
+    with pytest.raises(mp.ModelPolicyError, match="disappeared"):
+        _probe(marker_root)
+
+
 def test_baked_locations_are_fixed_absolute_and_reviewed() -> None:
     assert set(mp.BAKED_MODELS) == {"embedder", "reranker"}
     for model in mp.BAKED_MODELS.values():
