@@ -52,6 +52,7 @@ func FromEnv() (*Presigner, error) {
 		endpoint, endpointVar = public, "S3_PUBLIC_ENDPOINT"
 	}
 
+	raw := endpoint
 	useSSL := strings.HasPrefix(endpoint, "https://")
 	// minio-go expects "host:port", not "scheme://host:port".
 	endpoint = strings.TrimPrefix(endpoint, "https://")
@@ -66,7 +67,7 @@ func FromEnv() (*Presigner, error) {
 		Region: region,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("minio client init from %s: %w", endpointVar, redact.URLError(err, endpoint))
+		return nil, fmt.Errorf("minio client init from %s: %w", endpointVar, redact.URLError(err, raw+","+endpoint))
 	}
 	return &Presigner{client: client, bucket: cmp.Or(os.Getenv("S3_BUCKET_BLOBS"), "helix-blobs")}, nil
 }
