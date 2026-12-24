@@ -1,0 +1,260 @@
+# S5 plan: durable dispatch, cancel propagation, retention
+
+> Status: **proposal, needs maintainer sign-off** (AGENTS.md "How the maintainer works with
+> agents": schema, proto, event-bus and public API changes are plan-first). Nothing here is
+> implemented. All `file:line` refer to `origin/master` 304d906 unless marked **PR26** (head
+> bc59bab, open: "Finalize finetune tasks from stored linkage in one transaction (S1.5)").
+
+## 0. What is true today
+
+| Fact | Where |
+|---|---|
+| Run/job rows commit, *then* the task is published; a publish failure returns 500 with the rows kept, a lost response invites a duplicate POST | `internal/api/handler.go:292-323`, `:883-908`; `docs/api.md:127-132` |
+| Tasks are inserted `ready` and jump straight to terminal; nothing ever writes `running`, so Postgres cannot tell queued from executing | `internal/store/pg.go:101`, `:478` |
+| No lease, owner or attempt counter on `tasks`; `attempt_number` is always 1 | `migrations/202606150001_initial_schema.up.sql:43-52`; `handler.go:309`, `:898` |
+| `RegisterWorker` returns a 30 s lease nobody uses; heartbeats only touch `workers.last_heartbeat` and report `in_flight=0` | `pg.go:404-408`, `:412-421`; `worker/helix/runtime/remote_engine.py:186-193` |
+| Worker acks before running (S5.1 changes this) | `remote_engine.py:172-173` |
+| Redis sentinel TTL is 300 s, far shorter than a finetune fit | `worker/helix/runtime/idempotency.py:36` |
+| A failed `CompleteTask` RPC is logged and dropped | `remote_engine.py:305-311` |
+| `dead_letter_queue` exists and is never written | `initial_schema.up.sql:82-89` |
+| Job projections are finalized after `CompleteTask` commits; a failure leaves both jobs in flight, "durable reconciliation is S5.2" | **PR26** `internal/grpc/server.go:162-173`, `internal/store/finalize.go:239-240` |
+| `FinalizeFinetuneJob` is idempotent: it writes only an in-flight finetune job, follows the run lock order, and needs only the task id, status and output | **PR26** `finalize.go:13-16`, `:241-281` |
+| Cancel marks rows only; a running worker keeps going, and the finetune worker can still swap `corpus.active` after its job was cancelled | `docs/api.md:133-134`; `worker/helix/rag/promotion/promote.py:532` |
+| Proto has no cancel or lease fields | `proto/helix/v1/orchestrator.proto:1-45`, `types.proto:1-27` |
+| `HELIX_TASKS` is created with name and subjects only (limits retention, no MaxAge/MaxBytes, acked messages kept forever); an existing stream is never updated | `internal/dispatch/nats.go:54-61` |
+| `SubscribeCompletions` has no caller; its subject is in no stream, so calling it would fail | `nats.go:26-27`, `:81-115` (only definition in repo) |
+| Only `spans` has a TTL (90 d); `llm_calls`, `retrievals`, `eval_events` have none; DDL is `CREATE IF NOT EXISTS` only, so a TTL added there never reaches an existing table | `internal/clickhouse/schema.go:36`, `:39-87`; `migrations/clickhouse/202606150001_initial_schema.sql:29` |
+| Postgres has no retention; `RegisterWorker` inserts a new `workers` row per process start | `pg.go:394-399` |
+| Orchestrator runs 2-6 replicas in prod, so any background loop must be multi-replica safe | `infra/helm/helix/values-prod.yaml:5`, `:13-16` |
+
+## 1. Assumptions about S5.1 (implemented elsewhere, no schema/proto change)
+
+1. The worker acks the JetStream message only after `CompleteTask` returns (any disposition), or
+   after a permanent failure (unknown workflow). A crash leaves it unacked.
+2. In-flight work is bounded by a semaphore sized from `max_concurrency` (`remote_engine.py:135`).
+3. Long tasks keep the message alive (`msg.in_progress()` on a timer) so the default 30 s ack wait
+   does not redeliver a multi-hour fit. If S5.1 does not do this, a second worker re-runs the fit
+   once the 300 s sentinel expires; S5.2's claim closes that hole either way.
+4. Consumer name `worker-<pool>` (`remote_engine.py:165`), `TaskEnvelope` and the sentinel are unchanged.
+   A redelivery whose sentinel is `done` is acked without re-reporting, so a lost `CompleteTask`
+   leaves the task non-terminal until S5.2's lease expiry recovers it.
+
+If any of these is wrong, S5.2b's rollout gate (below) changes, not its design.
+
+## 2. S5.2 — outbox, task leases, projection recovery
+
+Three sub-slices, shippable in this order.
+
+### S5.2a — reconcile job projections (no schema, no proto)
+
+An orchestrator loop (every 30 s) re-runs PR26's finalizer from what `CompleteTask` already
+committed in the same transaction as the task status (`pg.go:477-480` stores status and output):
+
+```sql
+SELECT t.id, t.status, t.output
+FROM   finetune_jobs fj
+JOIN   tasks t ON t.run_id = fj.run_id AND t.node_id = 'root'
+WHERE  fj.status IN ('pending','mining','training','promoting')
+  AND  t.status IN ('succeeded','failed','dead')
+  AND  fj.updated_at < now() - interval '1 minute'
+ORDER  BY fj.created_at
+LIMIT  50;
+```
+
+For each row it calls `FinalizeFinetuneJob(id, output, status)` with `dead` mapped to `failed`.
+Replicas need no coordination: the finalizer writes only an in-flight job and takes locks in the
+standard order. Cancelled runs never match (their tasks are `cancelled`). The existing
+`finetune_jobs_status_idx` (`202606160001_finetune_jobs.up.sql:21`) serves the scan.
+
+Tests (store integration, real Postgres): inline finalize fails (inject an error after
+`CompleteTask`), the loop finalizes both jobs; reconciled result equals the inline result for the
+same output, including duplicate keys and large counts (JSONB keeps the last duplicate, as Go does,
+PR26 `finalize.go:113-116`); two concurrent loops write once; a cancelled job is untouched.
+
+### S5.2b — transactional outbox (migration, API behaviour change)
+
+Migration `202612240001_task_outbox.up.sql`:
+
+```sql
+CREATE TABLE task_outbox (
+  id               BIGSERIAL PRIMARY KEY,
+  task_id          UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  attempt_number   INT  NOT NULL,
+  pool             TEXT NOT NULL,
+  envelope         BYTEA NOT NULL,          -- marshalled helix.v1.TaskEnvelope
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  published_at     TIMESTAMPTZ,
+  publish_attempts INT NOT NULL DEFAULT 0,
+  last_error       TEXT,
+  UNIQUE (task_id, attempt_number)
+);
+CREATE INDEX task_outbox_unpublished_idx ON task_outbox (id) WHERE published_at IS NULL;
+
+ALTER TABLE runs ADD COLUMN idempotency_key TEXT;
+CREATE UNIQUE INDEX runs_idempotency_key_idx ON runs (submitted_by, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+```
+
+- `CreateRun` and `SubmitFinetuneJob` insert the outbox row inside their existing transaction
+  (`insertRun`, `pg.go:71-119`). The handler then publishes inline as a fast path and marks the row
+  published; if that fails it still returns **201**, because the relay will deliver.
+- Relay loop per replica, every 1 s: `SELECT … WHERE published_at IS NULL ORDER BY id LIMIT 100
+  FOR UPDATE SKIP LOCKED`, publish with header `Nats-Msg-Id: <task_id>:<attempt>`, set
+  `published_at`. JetStream's duplicate window (2 min default, set explicitly in S5.4b) drops the
+  inline-plus-relay double publish.
+- Optional `Idempotency-Key` header on `POST /api/v1/runs` and `POST /api/v1/finetune-jobs`: a
+  repeat with the same key returns the original run/job (200) and creates nothing, so a retried
+  finetune POST no longer costs a canary use. No key, no change.
+- `PublishTaskEnvelope` gains a msg-id parameter (`nats.go:68-79`); the `Publisher` interface
+  changes, internal only.
+
+Tests: publish fails then relay delivers exactly one message (msg-id dedupe, testcontainers NATS);
+crash between commit and inline publish; two relays, one publish per row; same key twice returns
+the same job and one canary count; different `submitted_by`, same key, two jobs.
+
+### S5.2c — task leases and sweeper (migration + proto)
+
+Migration `202612240002_task_leases.up.sql`:
+
+```sql
+ALTER TABLE tasks
+  ADD COLUMN attempt          INT NOT NULL DEFAULT 1,
+  ADD COLUMN claimed_by       UUID,
+  ADD COLUMN lease_expires_at TIMESTAMPTZ;
+CREATE INDEX tasks_lease_idx ON tasks (lease_expires_at) WHERE status = 'running';
+```
+
+Proto (additive; regenerate `gen/go/helix/v1` and `worker/helix/v1`):
+
+```proto
+// types.proto
+message TaskRef { string task_id = 1; int32 attempt_number = 2; }
+
+// orchestrator.proto
+rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
+message ClaimTaskRequest  { string task_id = 1; int32 attempt_number = 2; string worker_id = 3; }
+message ClaimTaskResponse { string disposition = 1; /* granted|held|superseded */ int32 lease_seconds = 2; }
+message HeartbeatRequest  { /* 1-3 unchanged */ repeated TaskRef in_flight_tasks = 4; }
+```
+
+- **Claim** (worker, before running the handler): under `lockRunAndTask` (`pg.go:276-303`). Not
+  live, or a stale attempt → `superseded` (worker acks and drops). Another worker's unexpired lease
+  → `held` (worker naks with delay). Else `status='running'`, `claimed_by`, `lease_expires_at =
+  now() + 30 s`, insert the `task_attempts` row with `started_at` (`initial_schema.up.sql:58-69`).
+  Re-claim by the same owner and attempt renews.
+- **Renew**: each heartbeat (10 s) runs one `UPDATE tasks SET lease_expires_at = now()+30s WHERE
+  claimed_by = $worker AND (id, attempt) IN (…) AND status = 'running'`.
+- **CompleteTask** accepts only `result.attempt_number = tasks.attempt`; older attempts are
+  `superseded`. Upserts the claim row's `task_attempts` instead of `ON CONFLICT DO NOTHING`
+  (`pg.go:466-475`).
+- **Sweeper** (every 10 s, `FOR UPDATE SKIP LOCKED`): an expired `running` task gets `attempt+1`,
+  back to `ready`, a new outbox row. Past `max_attempts` (D4) it becomes `dead` with a
+  `dead_letter_queue` row and the run fails; S5.2a then fails the job projections. A `ready` task
+  whose latest outbox row was published more than `HELIX_REDISPATCH_AFTER` ago (default 15 min)
+  and never claimed is republished; after 3 republishes it goes `dead` (`never_claimed`). Duplicate
+  messages are harmless because only one claim per attempt is granted.
+
+**Rollout with mixed versions** (gated by `HELIX_TASK_LEASES=off|claim|enforce`):
+
+1. Apply both migrations (additive; old code ignores the columns and table). The orchestrator
+   runs migrations at start (`cmd/orchestrator/main.go:58-61`).
+2. Roll orchestrators in `claim` mode: outbox, relay, `ClaimTask`, renewals live; the sweeper does
+   not reclaim and `CompleteTask` does not check attempts. Old replicas still publish inline and
+   ignore the outbox. That is safe, only less durable.
+3. Roll workers: claim before running, report in-flight refs. A new worker against an old
+   orchestrator gets `UNIMPLEMENTED` from `ClaimTask` and runs as today; the old server drops the
+   unknown heartbeat field 4.
+4. Flip to `enforce` only when every worker claims. If enforce came earlier, old workers never
+   claim, their tasks stay `ready`, and the sweeper would re-dispatch work they are running.
+5. Rollback: set `off` first, and let the relay drain the unpublished outbox rows before
+   downgrading, or tasks created by the new code with a failed inline publish are never sent.
+
+Tests: worker killed mid-task → lease expires → attempt 2 dispatched and completed, attempt 1's
+late result superseded; `max_attempts` → `dead` + DLQ + run failed + jobs failed; claim on a
+cancelled task → `superseded`; two sweepers, one reclaim; mixed mode (`claim`) never reclaims;
+Python: claim `held`/`superseded`/`UNIMPLEMENTED` paths, heartbeat carries the in-flight set.
+
+## 3. S5.3 — cancellation reaches running workers (proto, needs S5.2c)
+
+```proto
+message HeartbeatResponse { bool drain = 1; repeated TaskRef cancel_tasks = 2; }
+```
+
+- On each heartbeat the server returns the refs from `in_flight_tasks` whose task or run is no
+  longer live, so the worker hears about it within one heartbeat (~10 s). Queued tasks are covered by
+  `ClaimTask` → `superseded`; nothing runs.
+- Worker keeps `task_id → asyncio.Task`; a cancel calls `.cancel()`, reports
+  `status="cancelled"` (the store returns `superseded`, `pg.go:453-455`), acks, and cleans the
+  output dir. `deep_research` is I/O-bound and stops at its next await.
+- Training runs in a thread (`worker/helix/worker/__main__.py:327-331`) and cannot be cancelled from
+  asyncio; it holds `_TRAINING_SLOTS` until the fit ends. Add a stop flag checked by a
+  training callback around `model.fit` (`worker/helix/rag/trainer/train.py:157`). The exact hook
+  depends on the pinned sentence-transformers version and still needs checking.
+- Before `set_alias` (`promote.py:532`) the worker re-claims; `superseded` aborts the swap. A cancel
+  in the milliseconds between that check and the swap still promotes (residual race, D6).
+- Mixed versions: an old worker ignores field 2 and behaves as today; an old orchestrator never
+  sends it. No ordering beyond "S5.2c's heartbeat field 4 first".
+
+Tests: cancel during a slow fake handler stops it within two heartbeats and no `CompleteTask`
+is accepted; cancel during "training" sets the stop flag and frees the training slot; cancel
+before claim never starts the handler; cancel at "evaluating" before the gate leaves the
+alias unchanged.
+
+## 4. S5.4 — retention, stream limits, dead code
+
+### S5.4a — data retention (ClickHouse schema + deletion policy)
+
+- ClickHouse: new `migrations/clickhouse/202612240001_retention.sql`, mirrored in `schema.go` as
+  idempotent `ALTER TABLE … MODIFY TTL toStartOfDay(start_time) + INTERVAL 90 DAY` for `llm_calls`
+  and `retrievals`, run with `materialize_ttl_after_modify = 0` so no rewrite mutation runs. 90 days
+  is well past the miner's default 14-day window (`__main__.py:526`). `eval_events` keeps no TTL (D7):
+  eval results back the thesis.
+- Postgres janitor (daily, one replica via `pg_try_advisory_lock`, batched `DELETE … LIMIT 1000`):
+  `checkpoints` of terminal tasks older than 7 d; published `task_outbox` rows older than 7 d;
+  `workers` with no heartbeat for 7 d and no claimed task. `runs`/`tasks` kept (D7).
+- MinIO: span payloads expire at 90 d through a tag-filtered lifecycle rule (worker tags
+  `put` objects, `worker/helix/tools/blob.py:95-111`); `artifacts/` never expires by rule. Deleting
+  archived or failed artifacts after N days is optional (D7).
+- Rollout: order-free; a TTL can be lengthened later with another `MODIFY TTL`. Tests:
+  `schema.go` DDL test asserts the ALTERs; janitor integration test on seeded rows.
+
+### S5.4b — `HELIX_TASKS` limits (event-bus config, not message shape)
+
+Replace the create-or-ignore at `nats.go:54-61` with create-then-`UpdateStream`:
+`Retention=Limits`, `MaxAge=7d`, `MaxBytes=$HELIX_TASKS_MAX_BYTES` (default 1 GiB),
+`Discard=Old`, `Duplicates=2m`, `Storage=File`, `Replicas=1` (Helm NATS is one replica,
+`infra/helm/helix/templates/nats-statefulset.yaml:10`). Ship **after S5.2c**: a message dropped by
+the limits is then re-dispatched by the sweeper instead of lost. Old orchestrators do not undo it
+(their `AddStream` is a no-op on an existing stream). Tests: stream config after start equals the
+spec; restart with changed env updates it.
+
+### S5.4c — remove `SubscribeCompletions` (no sign-off needed)
+
+Delete `nats.go:81-115` and the constants at `:26-27`; fix `docs/data-model.md:462-477` and
+`docs/PROJECT.md:224`, `:402` to say completions go through gRPC `CompleteTask`. Nothing publishes
+or calls it. Can ship any time.
+
+## 5. Smaller deferred items: mostly already on disk
+
+| Item | State on master | Remaining work | Sign-off? |
+|---|---|---|---|
+| Intermediate `mining/training/evaluating` | Shipped: `__main__.py:291`, `:326`, `:346` → `remote_engine.py:62-82` → `server.go:233-247` → `embedding.go:249-282` | (i) The phase string is not validated, so a checkpoint `{"phase":"promoted"}` would set a terminal status (`embedding.go:267-274`): whitelist the three phases, forward-only. (ii) `finetune_jobs.status` stays `pending` until finalized, although the column lists phases (`202606160001_finetune_jobs.up.sql:7`): mirror `mining`/`training`/`promoting` in the same transaction. | (i) no; (ii) yes, light: new values appear in REST `finetune_jobs.status` |
+| Presigned `artifact_uri` | Shipped: `handler.go:994`, `:1003-1019`, `:1040`; scope `internal/minio/presigner.go:24`, `:69` | None. Artifact cleanup is S5.4a | no |
+| Real `TrainConfig` in `embedding_jobs.config` | Shipped on the trained path: `__main__.py:389` → **PR26** `finalize.go:106-108`, `:329` | Jobs that end before training, fail or are cancelled keep `'{}'` (`finetune.go:414`), and PR26 overwrites config with `'{}'` when the output has none. Send `config` in the `training` checkpoint and write it in `UpdateEmbeddingJobPhase`; finalize overwrites only when the output carries one. | no (checkpoint state is opaque JSON; no schema/proto) |
+
+## 6. Decisions for the maintainer
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | Lease granularity: per task (renewed by heartbeat) or per worker (`docs/api.md:37`) | Per task: it also catches a live worker that lost a task |
+| D2 | Recover projections by re-deriving from `tasks` (S5.2a) or by an outbox row written in `CompleteTask` | Re-derive: no hot-path write, no schema |
+| D3 | `POST` returns 201 when only the inline publish fails, plus an optional `Idempotency-Key` | Yes to both (public API change, documented in `docs/api.md`) |
+| D4 | `max_attempts` per workflow | `deep_research` 3; `finetune_job` 1: a retry repeats a multi-hour fit and a second canary run on the same split |
+| D5 | Unclaimed `ready` policy | Republish after 15 min, `dead` after 3 republishes |
+| D6 | Cancel vs alias swap | Accept the ms window after the pre-swap re-claim; moving the swap into the orchestrator is a larger change |
+| D7 | Retention | 90 d for `llm_calls`/`retrievals`/span blobs; keep `eval_events`, `runs`, `tasks`, promoted artifacts; 7 d for checkpoints, outbox, dead workers |
+| D8 | Stream retention: Limits + MaxAge/MaxBytes, or WorkQueue | Limits: in-place update. WorkQueue would need a drain and stream recreate (server rule, verify on nats 2.10) |
+| D9 | Ship order | S5.4c, S5.2a → S5.2b → S5.2c → S5.3 → S5.4b; S5.4a and §5 any time |
+
+Docs to update per slice: `docs/api.md`, `docs/data-model.md`, `docs/architecture.md:93`, `:209`
+(they describe redelivery and checkpoint resume that do not exist yet), `CHANGELOG.md`, `ISSUES.md`.
