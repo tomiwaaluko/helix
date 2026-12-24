@@ -145,7 +145,7 @@ is `incomplete result: <code>`):
 - `malformed_output`: valid JSON that is not an object, or a field of the wrong type, or a count
   the database cannot hold: `failures` and `triplets` must be integers from 0 to 2147483647 (a
   Postgres `INTEGER`). Omitted or null counts default to zero. Counts such as `2147483648`, `-1`, `1.5` and `1e3` are malformed; `before_recall` and
-  `after_recall` must be numbers. Worker numbers are then not trusted and are left null; a
+  `after_recall` must be numbers when present, and an explicit `null` is malformed. Worker numbers are then not trusted and are left null; a
   readable `outcome` is still kept.
 - `missing_outcome`: an object whose `outcome` is absent, null or empty.
 - `unsupported_outcome`: any outcome other than the four above, including `done` and `failed`.
@@ -163,10 +163,13 @@ written, and the jobs stay in flight; it can retry with valid output. Only a mis
 bytes, which stores a null output) and values representable as Postgres `jsonb` are accepted and then
 finalized as above. The finalizer also handles invalid bytes if called directly with them.
 
-When the object is well-typed, its metrics, counts, config and artifact are still recorded, and a
-`reason` the worker sent moves to `metrics.worker_reason`. A task reported `failed` fails both jobs
+For an incomplete result whose object is still well-typed (`missing_outcome`,
+`unsupported_outcome`), its metrics, counts, config and artifact are still recorded, and a `reason`
+the worker sent moves to `metrics.worker_reason`. A valid result keeps the worker's reason in
+`metrics.reason`. A task reported `failed` fails both jobs
 without reading the output. Every `failed` embedding job from these paths records
 `metrics.reached_evaluating`, true when its stored status before the write was `evaluating`. A
+A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`. A
 status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
 completion, a cancelled job and a job already finalized are left unchanged. That write follows the
 completion's commit, so if it fails the task is complete and the jobs stay in flight (logged);

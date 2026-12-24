@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -132,6 +133,13 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 	}
 }
 
+// finalizeTimeout bounds the job finalization that follows an accepted completion.
+const finalizeTimeout = 10 * time.Second
+
+// checkpointPhases are the embedding_jobs statuses a checkpoint may set. Terminal statuses are
+// written only by completion and cancellation.
+var checkpointPhases = map[string]bool{"mining": true, "training": true, "evaluating": true}
+
 // CompleteTask records the outcome of a task attempt.
 func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequest) (*helixv1.CompleteTaskResponse, error) {
 	r := req.GetResult()
@@ -164,7 +172,11 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 	// it. If it fails the task stays complete and the jobs stay in flight: logged, not retried
 	// here; durable reconciliation is S5.2.
 	if s.finetuneJobs != nil && disposition == "accepted" {
-		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(ctx, storeResult.TaskID, storeResult.OutputJSON, storeResult.Status); fjErr != nil {
+		// The completion is committed and a retry would be superseded, so a worker that
+		// disconnects or times out now must not cancel the finalization.
+		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
+		defer cancel()
+		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(finalizeCtx, storeResult.TaskID, storeResult.OutputJSON, storeResult.Status); fjErr != nil {
 			s.logger.WarnContext(ctx, "FinalizeFinetuneJob failed (non-fatal)",
 				"task_id", storeResult.TaskID,
 				"error", fjErr,
@@ -201,7 +213,7 @@ func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest)
 		var phasePayload struct {
 			Phase string `json:"phase"`
 		}
-		if jsonErr := json.Unmarshal(req.GetState(), &phasePayload); jsonErr == nil && phasePayload.Phase != "" {
+		if jsonErr := json.Unmarshal(req.GetState(), &phasePayload); jsonErr == nil && checkpointPhases[phasePayload.Phase] {
 			if phErr := s.embeddingJobs.UpdateEmbeddingJobPhase(ctx, req.GetTaskId(), phasePayload.Phase); phErr != nil {
 				s.logger.WarnContext(ctx, "UpdateEmbeddingJobPhase failed (non-fatal)",
 					"task_id", req.GetTaskId(),

@@ -361,3 +361,59 @@ func TestCompleteTask_WithoutFinetuneJobs_JustAccepts(t *testing.T) {
 		t.Fatalf("CompleteTask = %v, %v; want accepted", resp, err)
 	}
 }
+
+// cancelAwareJobs records whether the finalizer's context was still usable.
+type cancelAwareJobs struct {
+	ran      bool
+	ctxErr   error
+	deadline bool
+}
+
+func (c *cancelAwareJobs) FinalizeFinetuneJob(ctx context.Context, _ string, _ []byte, _ string) error {
+	c.ran, c.ctxErr = true, ctx.Err()
+	_, c.deadline = ctx.Deadline()
+	return nil
+}
+
+// The completion is already committed, so a caller that has gone away must not cancel the
+// finalization: a retry would be superseded and the jobs would stay in flight.
+func TestCompleteTask_FinalizationSurvivesARequestCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ms := &testutil.MockStore{
+		CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) {
+			cancel()
+			return "accepted", nil
+		},
+	}
+	jobs := &cancelAwareJobs{}
+	srv := grpcserver.NewServer(ms, nil, quietLogger()).WithFinetuneJobs(jobs)
+	if _, err := srv.CompleteTask(ctx, completeRequest("task-1", "succeeded", `{"outcome":"archived"}`)); err != nil {
+		t.Fatalf("CompleteTask: %v", err)
+	}
+	if !jobs.ran || jobs.ctxErr != nil || !jobs.deadline {
+		t.Errorf("finalizer ran=%v ctx.Err=%v hasDeadline=%v; want a live, bounded context", jobs.ran, jobs.ctxErr, jobs.deadline)
+	}
+}
+
+// Only the worker's in-progress phases reach embedding_jobs; a terminal status sent as a phase
+// would block the outcome written at completion.
+func TestCheckpoint_ForwardsOnlyInProgressPhases(t *testing.T) {
+	phases := &phaseOnlyJobs{}
+	ms := &testutil.MockStore{
+		UpsertCheckpointFn: func(context.Context, string, int, []byte) error { return nil },
+	}
+	srv := grpcserver.NewServer(ms, nil, quietLogger()).WithEmbeddingJobs(phases)
+	for _, phase := range []string{"mining", "promoted", "training", "archived", "failed", "queued", "bogus", "", "evaluating"} {
+		_, err := srv.Checkpoint(context.Background(), &helixv1.CheckpointRequest{
+			TaskId: "task-1",
+			State:  []byte(fmt.Sprintf(`{"phase":%q}`, phase)),
+		})
+		if err != nil {
+			t.Fatalf("Checkpoint(%q): %v", phase, err)
+		}
+	}
+	want := []string{"task-1:mining", "task-1:training", "task-1:evaluating"}
+	if !reflect.DeepEqual(phases.phases, want) {
+		t.Errorf("forwarded phases = %v, want %v", phases.phases, want)
+	}
+}

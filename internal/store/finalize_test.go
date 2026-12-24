@@ -84,6 +84,8 @@ func TestPlanFinalization_IncompleteResultsFailBothJobsWithAStoreOwnedReason(t *
 		{"number", `7`, reasonMalformedOutput, nil, false},
 		{"field of the wrong type", `{"outcome":"promoted","triplets":"many"}`, reasonMalformedOutput, str("promoted"), false},
 		{"outcome of the wrong type", `{"outcome":5}`, reasonMalformedOutput, nil, false},
+		{"null before_recall", `{"outcome":"promoted","before_recall":null,"after_recall":0.5}`, reasonMalformedOutput, str("promoted"), false},
+		{"null after_recall", `{"outcome":"archived","after_recall": null }`, reasonMalformedOutput, str("archived"), false},
 		{"empty object", `{}`, reasonMissingOutcome, nil, true},
 		{"outcome null", `{"outcome":null,"triplets":2}`, reasonMissingOutcome, nil, true},
 		{"empty outcome", `{"outcome":"","triplets":2}`, reasonMissingOutcome, str(""), true},

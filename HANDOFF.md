@@ -5,6 +5,28 @@
 
 ---
 
+## 2026-12-24 — Claude Code → next session (PR #26 review fixes)
+
+**Position:** S1.5 is open as PR #26. CodeRabbit's findings on `bc59bab` are addressed on the same
+branch; the PR still needs green CI and a review on the new head before a squash merge.
+
+**Git snapshot before this entry's commit:**
+
+    bc59bab docs: record S1.5 verification and publication gate
+    On branch t3/finalize-embedding-outcomes, fix commit pending
+
+**What shipped:** finalization runs on a detached 10-second context; explicit `null` recalls are
+`malformed_output`; checkpoints set only `mining`/`training`/`evaluating`; the orchestrator exits if
+the finetune job store cannot open; the live training test now rejects `no_failures`/`no_triplets`
+behind `archived`; CHANGELOG and `docs/api.md` wording corrected.
+
+**Checks:** `go test ./internal/grpc/... ./internal/store/... ./cmd/orchestrator/...` and `go vet`
+passed locally on Windows (no live Postgres; integration tests and `make lint` left to CI).
+
+**Open:** durable reconciliation of job rows is still S5.2 (plan: draft PR #30).
+
+---
+
 ## 2026-12-20 00:14 -05:00 — Codex CLI → next session
 
 S1.5 passed independent review and focused Linux/Postgres integration at 40bd6d2. The final docs correction explains JSONB representability and missing/null count defaults. No runtime code changed after the verified commit.

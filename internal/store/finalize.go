@@ -153,6 +153,13 @@ func (p *finalization) parseOutput(outputJSON []byte) string {
 		p.rawOutcome = &outcome
 	}
 
+	// Go decodes a null number as 0, which would record a recall the worker never measured.
+	for _, key := range []string{"before_recall", "after_recall"} {
+		if raw, present := fields[key]; present && isJSONNull(raw) {
+			return reasonMalformedOutput
+		}
+	}
+
 	exact := make(map[string]json.RawMessage, len(knownOutputKeys))
 	for _, key := range knownOutputKeys {
 		if raw, present := fields[key]; present {

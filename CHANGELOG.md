@@ -15,11 +15,14 @@
   including the former default `done`) no longer leaves either job pending: both become `failed`
   (no new status), the embedding job's `metrics.reason` is a store-owned code
   (`missing_output`, `malformed_output`, `missing_outcome`, `unsupported_outcome`), the finetune
-  job's `error` is `incomplete result: <code>`, the raw outcome and any readable worker metrics are
-  kept, and a `reason` the worker sent moves to `metrics.worker_reason`. The outcome is read once,
+  job's `error` is `incomplete result: <code>`, and a readable raw outcome is kept. Worker metrics
+  are kept only when the whole output is well-typed, and then a `reason` the worker sent moves to
+  `metrics.worker_reason`. An explicit `null` `before_recall` or `after_recall` is malformed, not
+  zero. The outcome is read once,
   from the exact `outcome` key (case-variant keys such as `Outcome` are ignored), and sets the
   status, raw outcome, metrics and promotion together. `config`, `gate`, `paired` and `deltas` stay
-  opaque: any valid JSON is stored as sent. Invalid JSON is rejected by the JSONB `tasks.output`
+  opaque: any valid JSON is stored as sent, except that a `null` or absent `config` is stored as
+  `{}`. Invalid JSON is rejected by the JSONB `tasks.output`
   column before the completion is accepted (the worker gets an error and may retry), so it never
   reaches the finalizer. Behaviour change: an empty
   outcome used to finish as `done`, and an unrecognised one was stored as the finetune status.
@@ -30,7 +33,11 @@
   before. A repeat or late finalization changes nothing, a cancelled job is still refused, and a
   result with no linked finetune job is a no-op. The write is still after the completion commits,
   so if it fails the task stays complete and the jobs stay in flight (logged); durable
-  reconciliation is S5.2. No migration, proto, REST or worker change.
+  reconciliation is S5.2. It runs on its own 10-second context, so a worker that disconnects
+  after the commit cannot cancel it. A checkpoint sets an embedding job's status only to `mining`,
+  `training` or `evaluating`. The orchestrator now exits at startup if it cannot open the finetune
+  job store, instead of running without finalization. No migration, proto, REST or worker
+  change.
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

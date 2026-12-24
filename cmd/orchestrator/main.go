@@ -104,12 +104,13 @@ func main() {
 	// Finetune job store (reuses the same DATABASE_URL; shares the connection pool).
 	fjs, fjsErr := store.NewPostgresFinetuneJobStore(ctx, cfg.DatabaseURL)
 	if fjsErr != nil {
-		log.Warn("finetune job store init failed — finetune endpoints disabled", "err", fjsErr)
-	} else {
-		defer fjs.Close()
-		h = h.WithFinetuneJobs(fjs)
-		log.Info("finetune-jobs endpoints enabled")
+		// Without this store an accepted completion would leave its jobs in flight for good.
+		log.Error("finetune job store init failed", "err", fjsErr)
+		os.Exit(1)
 	}
+	defer fjs.Close()
+	h = h.WithFinetuneJobs(fjs)
+	log.Info("finetune-jobs endpoints enabled")
 
 	// Embedding job store (reuses the same DATABASE_URL; shares the connection pool).
 	ejs, ejsErr := store.NewPostgresEmbeddingJobStore(ctx, cfg.DatabaseURL)
@@ -131,9 +132,7 @@ func main() {
 
 	grpcSrv := grpc.NewServer()
 	grpcHandler := grpcserver.NewServer(pg, nc, log)
-	if fjs != nil {
-		grpcHandler = grpcHandler.WithFinetuneJobs(fjs)
-	}
+	grpcHandler = grpcHandler.WithFinetuneJobs(fjs)
 	if ejs != nil {
 		grpcHandler = grpcHandler.WithEmbeddingJobs(ejs)
 	}
