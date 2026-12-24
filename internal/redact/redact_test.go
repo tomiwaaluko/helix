@@ -21,6 +21,11 @@ func TestURLError(t *testing.T) {
 		{"quoted whole url", "clickhouse://u:" + marker + "@h:1/db", fmt.Errorf("parse \"clickhouse://u:%s@h:1/db\": %w", marker, sentinel)},
 		{"password only", "clickhouse://u:" + marker + "@h:1/db", fmt.Errorf("auth failed for %s: %w", marker, sentinel)},
 		{"token userinfo", "nats://" + marker + "@h:1", fmt.Errorf("connect to %q: %w", "nats://"+marker+"@h:1", sentinel)},
+		{"server list entry", "nats://u:" + marker + "@h1:1,nats://u:" + marker + "@h2:x", fmt.Errorf("parse %q: %w", "nats://u:"+marker+"@h2:x", sentinel)},
+		{"server list with spaces", "nats://h1:1, nats://" + marker + "@h2:x", fmt.Errorf("parse %q: %w", "nats://"+marker+"@h2:x", sentinel)},
+		{"percent-decoded password", "postgres://u:" + marker + "%40x@h/db", fmt.Errorf("auth %s@x: %w", marker, sentinel)},
+		{"query password", "postgres://h/db?sslmode=disable&password=" + marker, fmt.Errorf("bad password %s: %w", marker, sentinel)},
+		{"at sign in path", "clickhouse://u:" + marker + "@h:1/db?x=a@b", fmt.Errorf("auth %s: %w", marker, sentinel)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,7 +1,11 @@
 // Package redact strips connection-string credentials from errors before they are logged.
 package redact
 
-import "strings"
+import (
+	"net/url"
+	"sort"
+	"strings"
+)
 
 const (
 	urlMask    = "<redacted-url>"
@@ -16,22 +20,87 @@ type redacted struct {
 func (e *redacted) Error() string { return e.msg }
 func (e *redacted) Unwrap() error { return e.err }
 
-// URLError returns err with every copy of rawURL, and of the user:password part inside it, masked.
-// Standard-library and driver parse errors quote the whole input, credentials included.
+// URLError returns err with every copy of rawURL masked, along with the user:password part,
+// the password (raw and percent-decoded) and any credential-like query value inside it.
+// rawURL may be a comma-separated server list (NATS_URL); each entry is masked on its own,
+// because drivers quote the single entry that failed to parse.
 // The returned error keeps err in its chain, so errors.Is and errors.As still work.
 func URLError(err error, rawURL string) error {
 	if err == nil || rawURL == "" {
 		return err
 	}
-	msg := strings.ReplaceAll(err.Error(), rawURL, urlMask)
-	if _, rest, ok := strings.Cut(rawURL, "://"); ok {
-		if at := strings.LastIndex(rest, "@"); at > 0 {
-			userinfo := rest[:at]
-			if _, pw, hasPw := strings.Cut(userinfo, ":"); hasPw && pw != "" {
-				msg = strings.ReplaceAll(msg, pw, secretMask)
-			}
-			msg = strings.ReplaceAll(msg, userinfo, secretMask)
+	type mask struct{ secret, with string }
+	var masks []mask
+	for _, part := range append([]string{rawURL}, strings.Split(rawURL, ",")...) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		masks = append(masks, mask{part, urlMask})
+		for _, s := range secrets(part) {
+			masks = append(masks, mask{s, secretMask})
+		}
+	}
+	// Longest first, so a URL is masked whole before its password is masked inside it.
+	sort.SliceStable(masks, func(i, j int) bool { return len(masks[i].secret) > len(masks[j].secret) })
+	msg := err.Error()
+	for _, m := range masks {
+		if m.secret != "" {
+			msg = strings.ReplaceAll(msg, m.secret, m.with)
 		}
 	}
 	return &redacted{msg: msg, err: err}
+}
+
+// secrets returns the credential substrings of one URL without requiring it to parse.
+func secrets(raw string) []string {
+	_, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return nil
+	}
+	authority, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	var out []string
+	if at := strings.LastIndex(authority, "@"); at > 0 {
+		userinfo := authority[:at]
+		out = append(out, userinfo)
+		if _, pw, hasPw := strings.Cut(userinfo, ":"); hasPw {
+			out = append(out, withDecoded(pw)...)
+		} else {
+			out = append(out, withDecoded(userinfo)...) // token-only userinfo
+		}
+	}
+	if _, query, ok := strings.Cut(tail, "?"); ok {
+		query, _, _ = strings.Cut(query, "#")
+		for _, kv := range strings.Split(query, "&") {
+			k, v, _ := strings.Cut(kv, "=")
+			if v != "" && sensitiveKey(k) {
+				out = append(out, withDecoded(v)...)
+			}
+		}
+	}
+	return out
+}
+
+func withDecoded(s string) []string {
+	out := []string{s}
+	if d, err := url.PathUnescape(s); err == nil && d != s {
+		out = append(out, d)
+	}
+	if d, err := url.QueryUnescape(s); err == nil && d != s {
+		out = append(out, d)
+	}
+	return out
+}
+
+func sensitiveKey(k string) bool {
+	k = strings.ToLower(k)
+	for _, s := range []string{"pass", "pwd", "secret", "token", "key", "auth", "cred"} {
+		if strings.Contains(k, s) {
+			return true
+		}
+	}
+	return false
 }

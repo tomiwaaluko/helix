@@ -15,6 +15,8 @@ import (
 
 	miniogo "github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+
+	"github.com/tomiwaaluko/helix/internal/redact"
 )
 
 // objectKeyRE matches the keys this deployment writes: dated span payloads
@@ -64,7 +66,7 @@ func FromEnv() (*Presigner, error) {
 		Region: region,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("minio client init from %s: %w", endpointVar, err)
+		return nil, fmt.Errorf("minio client init from %s: %w", endpointVar, redact.URLError(err, endpoint))
 	}
 	return &Presigner{client: client, bucket: cmp.Or(os.Getenv("S3_BUCKET_BLOBS"), "helix-blobs")}, nil
 }
