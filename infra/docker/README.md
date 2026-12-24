@@ -1,9 +1,8 @@
 # Container images (orchestrator, collector, web)
 
-Local-only images for the three non-Python services. The worker image is a separate piece of
-the four-image plan and is not built here. Nothing in this directory logs in to a registry,
-pushes, or provisions anything; Helm values and the `ghcr.io/tomiwaaluko/helix-*` names are
-untouched.
+Images for the three non-Python services. The worker image is a separate piece of the
+four-image plan and is not built here. Nothing in this directory or the Makefile logs in to a
+registry or pushes. Publishing happens only in CI, see [Publishing](#publishing).
 
 | Image | Dockerfile target | Entrypoint | Listens on |
 |---|---|---|---|
@@ -152,3 +151,29 @@ never builds, pulls, tags, logs in or pushes; containers are created with `--pul
 `scripts/image_smoke.sh` is covered offline by `infra/docker/test_smoke.py`, which drives it
 against a fake `docker` and `curl`. On Windows run it from Git Bash; the script disables MSYS
 path rewriting so `/app/...` arguments reach the container unchanged.
+
+## Publishing
+
+`.github/workflows/images.yml` builds all three images natively on `ubuntu-24.04` (amd64) and
+`ubuntu-24.04-arm` (arm64) with `make images`, then runs `make image-check`, `make image-smoke`
+and `scripts/image_connected_smoke.sh`. The connected smoke starts the images with host
+networking against Postgres 15, ClickHouse 24.3 and NATS 2.10 (JetStream, password auth),
+checks `/readyz`, `/healthz` and an authorized `GET /api/v1/runs`, sends one OTLP span through
+the collector (`internal/otlp/image_smoke_test.go`, build tag `imagesmoke`) and finds its row in
+ClickHouse, checks that the dashboard proxies `GET /api/runs`, asserts that none of the dummy
+credentials reaches a container log, and writes image sizes and idle memory to the job summary.
+
+Only pushes to `master` and `v*` tags publish, from a separate job that alone has
+`packages: write`. It pushes the images that passed the checks (saved as artifacts), not a
+rebuild, as multi-arch manifests:
+
+| Ref | Tags on `ghcr.io/tomiwaaluko/helix-{orchestrator,collector,web}` |
+|---|---|
+| `master` | `master`, `sha-<12 hex>` (plus per-arch `sha-<12 hex>-amd64` / `-arm64`) |
+| `vX.Y.Z` | `X.Y.Z`, `X.Y`, `latest` (plus the per-arch `sha-…` tags) |
+| `vX.Y.Z-rc.N` | `X.Y.Z-rc.N` only |
+
+`infra/helm/helix` references `helix-orchestrator` and `helix-collector` at the chart's
+`appVersion` tag, so those tags exist only after the matching `v` tag is pushed. New GHCR
+packages start private; the repository owner sets each package's visibility once.
+
