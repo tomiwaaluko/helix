@@ -80,8 +80,12 @@ def sample(out: Path, stop: Path, interval: float) -> int:
                 "host_used": mi["MemTotal"] - mi["MemAvailable"],
                 "host_total": mi["MemTotal"],
                 "disk_used": disk.used,
-                "containers": container_mem(),
             }
+            # A container that vanishes mid-call, or a slow daemon, must not end the sampling.
+            try:
+                row["containers"] = container_mem()
+            except Exception as e:  # noqa: BLE001
+                row["containers"], row["error"] = {}, f"{type(e).__name__}: {e}"[:200]
             f.write(json.dumps(row) + "\n")
             f.flush()
             time.sleep(interval)
@@ -113,6 +117,7 @@ def summary(samples: Path, images: Path, out: Path) -> int:
     image_rows = json.loads(images.read_text())
     report = {
         "samples": len(rows),
+        "sample_errors": sum(1 for r in rows if "error" in r),
         "seconds": round(rows[-1]["t"] - base["t"]),
         "host_total_mib": base["host_total"] // mib,
         "host_used_before_mib": base["host_used"] // mib,

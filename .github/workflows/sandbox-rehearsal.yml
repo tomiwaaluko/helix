@@ -134,7 +134,7 @@ jobs:
       - name: Smoke rehearsal and two clean pack restores (local images only)
         run: |
           rm -f out/stop.flag
-          $PYTHON scripts/sandbox_footprint.py sample --out out/samples.jsonl --stop out/stop.flag &
+          $PYTHON scripts/sandbox_footprint.py sample --out out/samples.jsonl --stop out/stop.flag 2> out/sampler.err &
           sampler=$!
           set +e
           bash infra/sandbox/rehearse.sh --local-images 2>&1 | tee out/smoke.log
