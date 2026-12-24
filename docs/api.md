@@ -122,6 +122,59 @@ returns `superseded`). A checkpoint it sends afterwards is acknowledged and igno
 RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
 nor the embedding job phase changes. Neither can change any of the state above.
 
+When a worker reports a finetune task result and `CompleteTask` accepts it, the orchestrator then
+writes the finetune job and its embedding job in one short transaction. Both are found through the
+stored linkage (the task's run, `finetune_jobs.run_id`, `embedding_jobs.finetune_job_id`), never
+through `job_id` in the output.
+
+| Worker result (task `succeeded`) | `finetune_jobs.status` / `outcome` | `embedding_jobs.status` |
+|---|---|---|
+| `outcome: "promoted"` | `promoted` / `promoted` | `promoted` (`promoted_at` set) |
+| `outcome: "archived"` | `archived` / `archived` | `archived` |
+| `outcome: "no_failures"` | `no_failures` / `no_failures` | `archived` |
+| `outcome: "no_triplets"` | `no_triplets` / `no_triplets` | `archived` |
+| any other result (below) | `failed` / the raw outcome if it could be read, else null | `failed` |
+
+For a valid outcome, `embedding_jobs.metrics` holds the worker's metrics (arm means, gate, paired,
+deltas, the worker's own `reason`) plus `outcome`, the raw outcome. An accepted `succeeded` result
+that is not a usable outcome is never left pending: both jobs become `failed`, no new status is
+used, and `embedding_jobs.metrics.reason` carries a store-owned code (the finetune job's `error`
+is `incomplete result: <code>`):
+
+- `missing_output`: no output (no bytes, or JSON `null`).
+- `malformed_output`: valid JSON that is not an object, or a field of the wrong type, or a count
+  the database cannot hold: `failures` and `triplets` must be integers from 0 to 2147483647 (a
+  Postgres `INTEGER`). Omitted or null counts default to zero. Counts such as `2147483648`, `-1`, `1.5` and `1e3` are malformed; `before_recall` and
+  `after_recall` must be numbers when present, and an explicit `null` is malformed. Worker numbers are then not trusted and are left null; a
+  readable `outcome` is still kept.
+- `missing_outcome`: an object whose `outcome` is absent, null or empty.
+- `unsupported_outcome`: any outcome other than the four above, including `done` and `failed`.
+
+The outcome is read once, from the exact lower-case `outcome` key, and that one value sets the
+status, the raw `outcome`, `metrics.outcome` and the promotion flag. Keys that differ only by case
+(`Outcome`, `Triplets`) are ignored, so `{"outcome":"archived","Outcome":"promoted"}` is
+`archived`. `config`, `gate`, `paired` and `deltas` are opaque on purpose: any value representable as Postgres `jsonb`
+(`"gate": false`, `"deltas": {}`) is stored as the worker sent it and its shape is not checked;
+only a `null` or absent `config` becomes `{}`.
+
+What can reach the finalizer: `tasks.output` is JSONB, so invalid JSON (and whitespace-only
+bytes) makes `CompleteTask` fail before it accepts anything. The worker gets an error, nothing is
+written, and the jobs stay in flight; it can retry with valid output. Only a missing output (no
+bytes, which stores a null output) and values representable as Postgres `jsonb` are accepted and then
+finalized as above. The finalizer also handles invalid bytes if called directly with them.
+
+For an incomplete result whose object is still well-typed (`missing_outcome`,
+`unsupported_outcome`), its metrics, counts, config and artifact are still recorded, and a `reason`
+the worker sent moves to `metrics.worker_reason`. A valid result keeps the worker's reason in
+`metrics.reason`. A task reported `failed` fails both jobs
+without reading the output. Every `failed` embedding job from these paths records
+`metrics.reached_evaluating`, true when its stored status before the write was `evaluating`.
+A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`.
+A status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
+completion, a cancelled job and a job already finalized are left unchanged. That write follows the
+completion's commit, so if it fails the task is complete and the jobs stay in flight (logged);
+recovery is S5.2.
+
 Failure and rollout notes:
 
 - **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST
