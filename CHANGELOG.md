@@ -8,6 +8,15 @@
   needs; `rehearse.sh --canary` runs it on smoke stacks only. Hourly systemd templates for the VM
   are in `infra/oci/systemd/` (not installed). No API, schema or proto change.
 
+- **Sandbox rehearsal on hosted runners, Arm64 fit and free-only OCI tooling (SBX-01/03/05).**
+  `.github/workflows/sandbox-rehearsal.yml` runs the smoke rehearsal and two clean `demo-v1`
+  restores, local images only, on `ubuntu-24.04` and `ubuntu-24.04-arm` and records image
+  availability, memory and disk (`scripts/sandbox_footprint.py`). Fix: the staged pack is now
+  0755/0444 so the capability-less verifier can read it on a Linux daemon (it failed with
+  `PermissionError` on both runners). Results and the provisioning runbook are in
+  `infra/oci/README.md`; `infra/oci/ocisbx.py` provisions one Always Free A1 VM and refuses
+  anything outside the free allowance. Nothing was provisioned.
+
 - **Sandbox authorization guards (SBX-03).** The effective no-pull check now needs a render that
   exits 0 and holds the complete service map (all 12 services; an empty or partial map is an
   error, not an empty set of violations), and the one-seed-per-run claim first binds the supplied

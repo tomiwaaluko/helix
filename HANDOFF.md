@@ -5,6 +5,55 @@
 
 ---
 
+## 2026-12-24 — Devin (T3 sub-agent) → captain (SBX-02/03 on hosted runners, SBX-01 Arm64 fit, SBX-05 tooling; PR #28)
+
+**Timestamp:** 2026-12-24 18:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+ee8faeb SBX-01/05: record the Arm64 fit and the Always Free provisioning runbook
+```
+```
+On branch t3/implement-sbx02-sandbox
+Your branch is ahead of 'origin/t3/implement-sbx02-sandbox' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** publish SBX-02/03 (PR #28), run the approved private smoke and two clean
+restores, measure SBX-01, prepare SBX-05/06. SBX-04 is the stacked PR #36.
+
+**What shipped:**
+- Merged `origin/master` (304d906); CHANGELOG/HANDOFF conflicts kept both sides.
+- Local Docker was not used: commit charge was 81,463 of 82,225 MB (about 760 MB headroom) and
+  365 MB of RAM available, so starting the stack could have failed other agents' allocations.
+  The rehearsals moved to `.github/workflows/sandbox-rehearsal.yml` (throwaway runners, local
+  images only, nothing published, per-run generated secrets).
+- Fixes found by the runners: the staged pack was 0700/0400 and unreadable to the
+  capability-less verifier on Linux (`PermissionError`; Docker Desktop hid it), now 0755/0444;
+  render tests accept compose 2.38's `bind: {}` for `create_host_path: false`; two tests no
+  longer use the holdout filename (the holdout guard rejected them; the guard is unchanged).
+- `infra/oci/ocisbx.py` + `cloud-init.yaml` + runbook: Always Free A1 only, home region only,
+  tenancy-wide usage checked, operator-only SSH, tag-scoped destroy, dry run unless `--apply`.
+
+**Evidence (run 51682975545 at 9f87eaa, both `ubuntu-24.04` and `ubuntu-24.04-arm`):** smoke
+160 PASS / 0 FAIL; each restore 172 PASS / 0 FAIL with `RESTORE pg_rows=73 ch_rows=353
+anchor_ok`; `restore_expect sha256=7288970aee350b7be3e6ee92a0549de5dbef65d52d9970d87c0a295dba3dc299`
+on all four restores; no labelled leftovers; arm64 peak container memory 403 MiB (ClickHouse 272),
+images 2,578 MiB, runtime disk growth 58 MiB. MinIO's image is gone from Docker Hub (404) and
+quay.io returns unauthorized, on both arches. Daemon-free: 1,067 passed, 2 skipped (Windows).
+
+**What's next:** owner OCI credentials (see `infra/oci/README.md`, SBX-05), then the VM smoke;
+SBX-06 needs launch approval; MinIO replacement for `make dev` is an owner decision.
+
+**Open questions / gotchas:**
+- The first runner pass also showed the footprint sampler can die on a failed `docker stats`; it
+  now records the error per sample.
+- Arm64 evidence is a GitHub-hosted Arm64 VM, not an Ampere A1 shape.
+
+---
+
 ## 2026-12-19 — Devin (T3 sub-agent) → captain (SBX-03 authorization guards: complete render, run-bound seed claim)
 
 **Timestamp:** 2026-12-19 23:24 EST
