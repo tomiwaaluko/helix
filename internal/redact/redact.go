@@ -63,6 +63,14 @@ func secrets(raw string) []string {
 		authority, tail = rest[:i], rest[i:]
 	}
 	var out []string
+	// A raw '/', '?' or '#' in a password ends the authority early, and parsers then quote only
+	// the piece before it (url.Parse drops a '#' fragment first), so mask that piece too.
+	if strings.Contains(tail, "@") && (!strings.Contains(authority, "@") || tail[0] == '#') {
+		out = append(out, authority)
+		if _, pw, hasPw := strings.Cut(authority, ":"); hasPw {
+			out = append(out, withDecoded(pw)...)
+		}
+	}
 	if at := strings.LastIndex(authority, "@"); at > 0 {
 		userinfo := authority[:at]
 		out = append(out, userinfo)

@@ -51,6 +51,20 @@ func TestURLErrorRealParseError(t *testing.T) {
 	}
 }
 
+// A raw '#', '?' or '/' in a password makes url.Parse quote only the part before it.
+func TestURLErrorPasswordWithDelimiter(t *testing.T) {
+	for _, sep := range []string{"#", "?", "/"} {
+		raw := "postgres://u:" + marker + sep + "rest@127.0.0.1/db"
+		_, err := url.Parse(raw)
+		if err == nil || !strings.Contains(err.Error(), marker) {
+			t.Fatalf("precondition for %q: url.Parse should quote the password, got %v", sep, err)
+		}
+		if got := redact.URLError(err, raw); strings.Contains(got.Error(), marker) {
+			t.Errorf("secret leaked with %q: %v", sep, got)
+		}
+	}
+}
+
 func TestURLErrorPassthrough(t *testing.T) {
 	if redact.URLError(nil, "x://u:p@h") != nil {
 		t.Fatal("nil must stay nil")
