@@ -1,5 +1,25 @@
 ## Unreleased
 
+- **Helm chart: datastore auth, pod hardening and real worker data mounts (S4.2, S4.3, S4.4,
+  S4.5b, S1.6 chart half).** NATS now refuses anonymous clients: the chart renders a
+  `nats.conf` with an `orchestrator` and a `worker` user, each limited to the subjects it uses
+  (only the orchestrator may publish dispatch subjects or create the `HELIX_TASKS` stream; workers
+  may only bind and ack their consumers). Redis runs with `requirepass`. Clients get a scoped MinIO
+  user (`helix-app`: object read/write and listing on the three Helix buckets, no bucket creation,
+  deletion or admin) made by a post-install/post-upgrade hook Job; root stays with the server.
+  Credentials reach clients through the existing `NATS_URL`, `REDIS_URL` and `S3_*` variables
+  (orchestrator and workers now read different Secret keys for `NATS_URL`). Empty passwords are
+  generated once and reused on upgrade. Every pod runs non-root with `RuntimeDefault` seccomp, no
+  privilege escalation and all capabilities dropped (read-only root filesystem except ClickHouse),
+  and NetworkPolicies deny ingress except from the components that use each service and limit
+  datastore egress to DNS (`networkPolicy.enabled`). Workers mount `worker.data.existingClaim` at
+  `/data` (`HELIX_DATA_DIR`); the finetune pool's models dir can be an existing claim or a
+  chart-made PVC, and the research pool gets a writable `/models`. Compose gets the same NATS users,
+  Redis password and scoped MinIO user (`minio-init`); `make orchestrator`/`worker`/
+  `test-integration` use them. `dispatch.NewClient` no longer prints the NATS password in its
+  connect error. New `helm-kind` and `compose-auth` CI jobs; upgrade notes in
+  `infra/helm/README.md` ("Upgrading to the hardened chart").
+
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

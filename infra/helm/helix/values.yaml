@@ -251,7 +251,10 @@ redis:
 # MinIO
 # ---------------------------------------------------------------------------
 minio:
-  image: "minio/minio:latest"
+  # MinIO no longer publishes images to Docker Hub (minio/minio and minio/mc are gone), so the
+  # chart uses Chainguard's free builds. Their free tier only serves moving tags: pin by digest
+  # (image@sha256:...) or mirror into your own registry for reproducible installs.
+  image: "cgr.dev/chainguard/minio:latest"
   pullPolicy: IfNotPresent
   apiPort: 9100
   consolePort: 9101
@@ -269,7 +272,8 @@ minio:
     - helix-blobs
     - helix-datasets
     - helix-evals
-  mcImage: "minio/mc:latest"
+  # mc client for the provisioning Job; the -dev variant ships the shell the Job script needs.
+  mcImage: "cgr.dev/chainguard/minio-client:latest-dev"
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 1000

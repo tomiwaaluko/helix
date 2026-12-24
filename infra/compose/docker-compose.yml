@@ -95,7 +95,8 @@ services:
       retries: 5
 
   minio:
-    image: minio/minio:RELEASE.2024-06-13T22-53-53Z
+    # MinIO stopped publishing to Docker Hub; Chainguard's free builds only have moving tags.
+    image: cgr.dev/chainguard/minio:latest
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: helix
@@ -105,18 +106,12 @@ services:
       - "127.0.0.1:9101:9001" # console
     volumes:
       - minio_data:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
 
   # Buckets, policy and the scoped app user for clients (S4.5b). Idempotent; exits when done.
   minio-init:
-    image: minio/mc:RELEASE.2024-06-12T14-34-03Z
+    image: cgr.dev/chainguard/minio-client:latest-dev
     depends_on:
-      minio:
-        condition: service_healthy
+      - minio
     environment:
       MC_HOST_helix: http://helix:helixhelix@minio:9000
     volumes:
@@ -124,6 +119,7 @@ services:
     entrypoint: ["sh", "-ec"]
     command:
       - |
+        i=0; until mc ready helix >/dev/null 2>&1; do i=$$((i+1)); [ $$i -lt 60 ] || exit 1; sleep 2; done
         for b in helix-blobs helix-datasets helix-evals; do mc mb --ignore-existing helix/$$b; done
         mc admin policy create helix helix-app /policy/minio-app-policy.json
         mc admin user add helix helix-app helix-app-dev
