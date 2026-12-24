@@ -11,6 +11,13 @@
 # this host. The datastore credentials below are dev defaults, so do not republish
 # these ports on a shared or public interface (S4.6b — see README "Access and
 # exposure").
+#
+# Client credentials (dev values, same roles as the Helm chart):
+#   NATS (S4.2)   nats://orchestrator:orchestrator-dev@localhost:4222 (orchestrator)
+#                 nats://worker:worker-dev@localhost:4222             (workers)
+#   Redis (S4.3)  redis://:helix@localhost:6379/0
+#   MinIO (S4.5b) S3_ACCESS_KEY=helix-app S3_SECRET_KEY=helix-app-dev, the scoped app user that
+#                 minio-init creates; root (helix / helixhelix) is for administration only.
 services:
   qdrant:
     image: qdrant/qdrant:v1.12.0
@@ -43,12 +50,13 @@ services:
 
   nats:
     image: nats:2.10-alpine
-    command: ["--jetstream", "--store_dir=/data", "--http_port=8222"]
+    command: ["--jetstream", "--store_dir=/data", "--http_port=8222", "--config=/etc/nats/nats.conf"]
     ports:
       - "127.0.0.1:4222:4222"
       - "127.0.0.1:8222:8222"
     volumes:
       - nats_data:/data
+      - ./nats.conf:/etc/nats/nats.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://localhost:8222/healthz || exit 1"]
       interval: 5s
@@ -75,6 +83,9 @@ services:
 
   redis:
     image: redis:7
+    command: ["redis-server", "--requirepass", "helix"]
+    environment:
+      REDISCLI_AUTH: helix # for the healthcheck's redis-cli
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -99,6 +110,24 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Buckets, policy and the scoped app user for clients (S4.5b). Idempotent; exits when done.
+  minio-init:
+    image: minio/mc:RELEASE.2024-06-12T14-34-03Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_HOST_helix: http://helix:helixhelix@minio:9000
+    volumes:
+      - ./minio-app-policy.json:/policy/minio-app-policy.json:ro
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        for b in helix-blobs helix-datasets helix-evals; do mc mb --ignore-existing helix/$$b; done
+        mc admin policy create helix helix-app /policy/minio-app-policy.json
+        mc admin user add helix helix-app helix-app-dev
+        mc admin user info helix helix-app | grep -q helix-app || mc admin policy attach helix helix-app --user helix-app
 
 volumes:
   qdrant_storage:

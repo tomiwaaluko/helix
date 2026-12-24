@@ -1,0 +1,158 @@
+"""Client-side checks for the helm-kind CI job (S4.2/S4.3/S4.5b).
+
+Runs on the CI runner against port-forwarded datastores of a kind install, using the
+worker's own client code where it has one (``get_redis``, ``BlobStore.from_env``) and the
+worker's NATS subscription shape (``RemoteEngine.run``: a JetStream push subscription with a
+``worker-<pool>`` durable). Every check that a credential is *refused* is paired with one that
+the right credential *works*, so a dead server cannot pass.
+
+Environment (set by kind-smoke.sh from the release Secret):
+  NATS_URL, KIND_NATS_ANON_URL    worker role URL; the same server without credentials
+  REDIS_URL, KIND_REDIS_ANON_URL, KIND_REDIS_WRONG_URL
+  S3_ENDPOINT, S3_ACCESS_KEY, S3_SECRET_KEY   the scoped app user, as the pods get them
+  KIND_MINIO_ROOT_USER            to check that clients were not handed root
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import urllib.error
+import urllib.request
+import uuid
+
+import nats
+import nats.errors
+from botocore.exceptions import ClientError
+from redis.exceptions import AuthenticationError, ResponseError
+
+from helix.tools.blob import BlobStore
+from helix.tools.redis_conn import get_redis
+
+failures: list[str] = []
+
+
+def check(ok: bool, what: str) -> None:
+    print(("PASS " if ok else "FAIL ") + what, flush=True)
+    if not ok:
+        failures.append(what)
+
+
+def http_get(url: str) -> tuple[int, bytes]:
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+
+
+async def nats_checks() -> None:
+    url = os.environ["NATS_URL"]
+    errors: list[Exception] = []
+
+    async def on_error(e: Exception) -> None:
+        errors.append(e)
+
+    nc = await nats.connect(url, error_cb=on_error, max_reconnect_attempts=0)
+    js = nc.jetstream()
+    # The orchestrator smoke test published one envelope to the research pool.
+    sub = await js.subscribe("helix.tasks.dispatch.research", durable="worker-research")
+    msg = await sub.next_msg(timeout=10)
+    check(b"kind-smoke" in msg.data, "worker receives the orchestrator's dispatch (research)")
+    await msg.ack()
+    await asyncio.sleep(1)
+    info = await js.consumer_info("HELIX_TASKS", "worker-research")
+    check(info.num_ack_pending == 0, "worker ack is accepted (no ack pending)")
+    await sub.unsubscribe()
+
+    ft = await js.subscribe("helix.tasks.dispatch.finetune_job", durable="worker-finetune_job")
+    check(True, "worker binds the finetune_job durable consumer")
+    await ft.unsubscribe()
+
+    errors.clear()
+    await nc.subscribe("helix.tasks.dispatch.research")
+    await nc.publish("helix.tasks.dispatch.research", b"forged")
+    await nc.flush()
+    await asyncio.sleep(1)
+    violations = [e for e in errors if "permissions violation" in str(e).lower()]
+    check(len(violations) >= 2, "worker core subscribe and publish on dispatch are refused")
+    await nc.close()
+
+    try:
+        anon = await nats.connect(
+            os.environ["KIND_NATS_ANON_URL"], max_reconnect_attempts=0, allow_reconnect=False
+        )
+    except Exception as e:  # nats-py raises the server's -ERR as a generic error
+        refused = "authorization" in str(e).lower() or isinstance(e, nats.errors.NoServersError)
+        check(refused, f"anonymous NATS connection refused ({type(e).__name__}: {e})")
+    else:
+        await anon.close()
+        check(False, "anonymous NATS connection refused")
+
+
+async def redis_checks() -> None:
+    good = get_redis(os.environ["REDIS_URL"])
+    assert good is not None
+    check(await good.ping() is True, "redis PING with the chart's REDIS_URL")
+    await good.set(b"helix:kind-smoke", b"1", ex=60)
+    check(await good.get(b"helix:kind-smoke") == b"1", "redis SET/GET with the chart's REDIS_URL")
+    await good.aclose()
+    for name in ("KIND_REDIS_ANON_URL", "KIND_REDIS_WRONG_URL"):
+        bad = get_redis(os.environ[name])
+        assert bad is not None
+        try:
+            await bad.ping()
+        except (AuthenticationError, ResponseError) as e:
+            check("auth" in str(e).lower(), f"redis refuses {name} ({type(e).__name__}: {e})")
+        else:
+            check(False, f"redis refuses {name}")
+        finally:
+            await bad.aclose()
+
+
+async def minio_checks() -> None:
+    check(
+        os.environ["S3_ACCESS_KEY"] != os.environ["KIND_MINIO_ROOT_USER"],
+        "clients get the scoped MinIO user, not root",
+    )
+    store = BlobStore.from_env()
+    assert store is not None
+    await store.ensure_buckets()  # the worker's startup call: list only, buckets pre-created
+    check(True, "scoped user passes the worker's ensure_buckets()")
+    uri = await store.put(b"kind-smoke", f"kind-{uuid.uuid4()}")
+    key = uri.removeprefix("s3://helix-blobs/")
+    url = store.presign_get(uri)
+    status, body = await asyncio.to_thread(http_get, url)
+    check(status == 200 and body == b"kind-smoke", "scoped user put + presigned GET round trip")
+
+    client = store._client  # noqa: SLF001 - the smoke test probes the same boto3 client
+    for op, call in (
+        ("create a bucket", lambda: client.create_bucket(Bucket=f"kind-{uuid.uuid4().hex[:8]}")),
+        ("delete an object", lambda: client.delete_object(Bucket="helix-blobs", Key=key)),
+    ):
+        try:
+            call()
+        except ClientError as e:
+            code = e.response["Error"]["Code"]
+            check(code == "AccessDenied", f"scoped user cannot {op} ({code})")
+        else:
+            check(False, f"scoped user cannot {op}")
+
+    anon_url = f"{os.environ['S3_ENDPOINT']}/helix-blobs/{key}"
+    status, _ = await asyncio.to_thread(http_get, anon_url)
+    check(status == 403, f"anonymous GET refused (HTTP {status})")
+
+
+async def main() -> int:
+    for name, fn in (("nats", nats_checks), ("redis", redis_checks), ("minio", minio_checks)):
+        try:
+            await fn()
+        except Exception as e:  # report and keep going so one run shows every red
+            check(False, f"{name} checks raised {type(e).__name__}: {e}")
+    print(f"{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 
 	"github.com/nats-io/nats.go"
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
@@ -39,10 +41,10 @@ type Client struct {
 
 // NewClient connects to NATS, obtains a JetStream context, and ensures the
 // HELIX_TASKS stream exists.
-func NewClient(url string) (*Client, error) {
-	conn, err := nats.Connect(url, connectOptions...)
+func NewClient(natsURL string) (*Client, error) {
+	conn, err := nats.Connect(natsURL, connectOptions...)
 	if err != nil {
-		return nil, fmt.Errorf("dispatch: connect to NATS at %q: %w", url, err)
+		return nil, fmt.Errorf("dispatch: connect to NATS at %q: %w", redactURL(natsURL), err)
 	}
 
 	js, err := conn.JetStream()
@@ -128,4 +130,18 @@ func (c *Client) IsClosed() bool {
 func (c *Client) Close() {
 	_ = c.conn.Drain()
 	c.conn.Close()
+}
+
+// redactURL masks the password of every server URL in a comma-separated NATS URL list, so a
+// connect error never logs the credentials the chart puts in NATS_URL.
+func redactURL(servers string) string {
+	parts := strings.Split(servers, ",")
+	for i, part := range parts {
+		if u, err := url.Parse(strings.TrimSpace(part)); err == nil {
+			parts[i] = u.Redacted()
+		} else {
+			parts[i] = "<unparseable NATS URL>"
+		}
+	}
+	return strings.Join(parts, ",")
 }

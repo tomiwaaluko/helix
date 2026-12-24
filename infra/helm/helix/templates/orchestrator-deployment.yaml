@@ -1,3 +1,4 @@
+{{- if .Values.orchestrator.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,11 +17,18 @@ spec:
       labels:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: orchestrator
+      annotations:
+        {{- include "helix.secretChecksum" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.orchestrator.podSecurityContext | nindent 8 }}
       containers:
         - name: orchestrator
           image: "{{ .Values.orchestrator.image.repository }}:{{ .Values.orchestrator.image.tag }}"
           imagePullPolicy: {{ .Values.orchestrator.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.orchestrator.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: {{ .Values.orchestrator.port }}
@@ -51,7 +59,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
-                  key: NATS_URL
+                  key: NATS_ORCHESTRATOR_URL
             - name: CLICKHOUSE_URL
               valueFrom:
                 secretKeyRef:
@@ -90,5 +98,12 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.orchestrator.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

@@ -18,10 +18,15 @@ spec:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: minio
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.minio.podSecurityContext | nindent 8 }}
       containers:
         - name: minio
           image: {{ .Values.minio.image | quote }}
           imagePullPolicy: {{ .Values.minio.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.minio.securityContext | nindent 12 }}
           args:
             - server
             - /data
@@ -29,6 +34,9 @@ spec:
             - ":{{ .Values.minio.apiPort }}"
             - "--console-address"
             - ":{{ .Values.minio.consolePort }}"
+            # The default certs dir is under $HOME, which the non-root user cannot write.
+            - "--certs-dir"
+            - "/tmp/certs"
           ports:
             - name: api
               containerPort: {{ .Values.minio.apiPort }}
@@ -66,6 +74,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: data

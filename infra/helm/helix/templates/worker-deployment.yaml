@@ -1,3 +1,4 @@
+{{- if .Values.worker.enabled }}
 ---
 # Research worker pool
 apiVersion: apps/v1
@@ -18,11 +19,18 @@ spec:
       labels:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: worker
+      annotations:
+        {{- include "helix.secretChecksum" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.worker.podSecurityContext | nindent 8 }}
       containers:
         - name: worker
           image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
           imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.worker.securityContext | nindent 12 }}
           args:
             - "--pool"
             - {{ .Values.worker.pool | quote }}
@@ -31,6 +39,12 @@ spec:
               value: {{ .Values.worker.pool | quote }}
             - name: HELIX_ENV
               value: "production"
+            - name: HOME
+              value: /tmp
+            {{- if .Values.worker.data.existingClaim }}
+            - name: HELIX_DATA_DIR
+              value: {{ .Values.worker.data.mountPath | quote }}
+            {{- end }}
             - name: HELIX_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -47,7 +61,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
-                  key: NATS_URL
+                  key: NATS_WORKER_URL
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
@@ -80,8 +94,39 @@ spec:
                   key: S3_SECRET_KEY
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "http://{{ include "helix.fullname" . }}-collector:{{ .Values.collector.port }}"
+            # Serving checkpoints are extracted here; a cache re-downloaded from MinIO.
+            - name: HELIX_MODELS_DIR
+              value: {{ .Values.worker.models.mountPath | quote }}
+          volumeMounts:
+            - name: models
+              mountPath: {{ .Values.worker.models.mountPath | quote }}
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.worker.data.existingClaim }}
+            - name: data
+              mountPath: {{ .Values.worker.data.mountPath | quote }}
+              {{- with .Values.worker.data.subPath }}
+              subPath: {{ . | quote }}
+              {{- end }}
+              readOnly: {{ .Values.worker.data.readOnly }}
+            {{- end }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
+      volumes:
+        - name: models
+          emptyDir:
+            {{- with .Values.worker.models.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.worker.data.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.worker.data.existingClaim | quote }}
+            readOnly: {{ .Values.worker.data.readOnly }}
+        {{- end }}
 
 ---
 # Finetune-job worker pool
@@ -103,11 +148,18 @@ spec:
       labels:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: worker-finetune
+      annotations:
+        {{- include "helix.secretChecksum" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.worker.podSecurityContext | nindent 8 }}
       containers:
         - name: worker-finetune
           image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
           imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.worker.securityContext | nindent 12 }}
           args:
             - "--pool"
             - {{ .Values.worker.finetune.pool | quote }}
@@ -116,6 +168,12 @@ spec:
               value: {{ .Values.worker.finetune.pool | quote }}
             - name: HELIX_ENV
               value: "production"
+            - name: HOME
+              value: /tmp
+            {{- if .Values.worker.data.existingClaim }}
+            - name: HELIX_DATA_DIR
+              value: {{ .Values.worker.data.mountPath | quote }}
+            {{- end }}
             - name: HELIX_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -132,7 +190,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
-                  key: NATS_URL
+                  key: NATS_WORKER_URL
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
@@ -170,14 +228,46 @@ spec:
                   key: S3_SECRET_KEY
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: "http://{{ include "helix.fullname" . }}-collector:{{ .Values.collector.port }}"
-            # Scratch space for checkpoints; each one is uploaded to MinIO before the job completes.
+            # Training output and serving checkpoints (S1.6); each checkpoint is uploaded to
+            # MinIO before the job completes.
             - name: HELIX_MODELS_DIR
-              value: /models
+              value: {{ .Values.worker.finetune.models.mountPath }}
           volumeMounts:
             - name: models
-              mountPath: /models
+              mountPath: {{ .Values.worker.finetune.models.mountPath }}
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.worker.data.existingClaim }}
+            - name: data
+              mountPath: {{ .Values.worker.data.mountPath | quote }}
+              {{- with .Values.worker.data.subPath }}
+              subPath: {{ . | quote }}
+              {{- end }}
+              readOnly: {{ .Values.worker.data.readOnly }}
+            {{- end }}
           resources:
             {{- toYaml .Values.worker.finetune.resources | nindent 12 }}
       volumes:
         - name: models
+          {{- if .Values.worker.finetune.models.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.worker.finetune.models.existingClaim | quote }}
+          {{- else if .Values.worker.finetune.models.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "helix.fullname" . }}-finetune-models
+          {{- else }}
+          emptyDir:
+            {{- with .Values.worker.finetune.models.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
+          {{- end }}
+        - name: tmp
           emptyDir: {}
+        {{- if .Values.worker.data.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.worker.data.existingClaim | quote }}
+            readOnly: {{ .Values.worker.data.readOnly }}
+        {{- end }}
+{{- end }}

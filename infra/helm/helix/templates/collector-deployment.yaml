@@ -1,3 +1,4 @@
+{{- if .Values.collector.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,11 +17,18 @@ spec:
       labels:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: collector
+      annotations:
+        {{- include "helix.secretChecksum" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.collector.podSecurityContext | nindent 8 }}
       containers:
         - name: collector
           image: "{{ .Values.collector.image.repository }}:{{ .Values.collector.image.tag }}"
           imagePullPolicy: {{ .Values.collector.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.collector.securityContext | nindent 12 }}
           ports:
             - name: otlp-grpc
               containerPort: {{ .Values.collector.port }}
@@ -51,5 +59,12 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.collector.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

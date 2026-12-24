@@ -18,10 +18,15 @@ spec:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: qdrant
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.qdrant.podSecurityContext | nindent 8 }}
       containers:
         - name: qdrant
           image: {{ .Values.qdrant.image | quote }}
           imagePullPolicy: {{ .Values.qdrant.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.qdrant.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: {{ .Values.qdrant.port }}
@@ -48,6 +53,16 @@ spec:
           volumeMounts:
             - name: storage
               mountPath: /qdrant/storage
+            # Snapshots were never on the PVC; keep them ephemeral but writable.
+            - name: snapshots
+              mountPath: /qdrant/snapshots
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: snapshots
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: storage
