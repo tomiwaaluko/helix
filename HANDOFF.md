@@ -5,6 +5,27 @@
 
 ---
 
+## 2026-12-24 — Devin (T3 Code) → next session (S5.6 Prometheus metrics, PR 35)
+
+**Timestamp:** 2026-12-24 18:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e112dac feat: Prometheus metrics for the orchestrator and collector (S5.6)
+```
+```
+On branch s5.6-prometheus-metrics
+Your branch is up to date with 'origin/s5.6-prometheus-metrics'.
+```
+
+**Current task:** S5.6 done, PR 35 open (not merged).
+
+**What shipped:** `internal/metrics` with loopback-default `/metrics` (`HELIX_METRICS_ADDR`, 9464 orchestrator / 9465 collector, `off` disables); dispatch publish counter/histogram, `helix_task_completions_total{status,disposition}` via store decorator, JetStream queue gauges, collector written/dropped/flush-error/depth per table. client_golang v1.24.1 (v1.25 needs go 1.26).
+
+**What's next / open:** Helm scrape wiring (port, ServiceMonitor, non-loopback addr); worker-side metrics; rows lost in a failed flush count only as one flush error.
+
+---
+
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
 
 **Timestamp:** 2026-12-19 20:05 EST
