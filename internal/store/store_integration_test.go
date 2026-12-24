@@ -14,7 +14,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -62,13 +61,11 @@ func databaseURL(t *testing.T) string {
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	schemaDSN := dsn + sep + "search_path=" + schema
+	// application_name lets a test find its own backends in pg_stat_activity.
+	schemaDSN := dsn + sep + "search_path=" + schema + "&application_name=" + schema
 
-	dir, err := filepath.Abs("../../migrations")
-	if err != nil {
-		t.Fatalf("migrations dir: %v", err)
-	}
-	m, err := migrate.New("file://"+dir, schemaDSN)
+	// Relative on purpose: an absolute Windows path ("C:\x") does not parse as a file:// URL.
+	m, err := migrate.New("file://../../migrations", schemaDSN)
 	if err != nil {
 		t.Fatalf("migrate init: %v", err)
 	}

@@ -216,7 +216,9 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 }
 
 // Checkpoint stores an in-progress task's state for crash recovery and, for
-// finetune_job tasks, updates the linked embedding_jobs phase (best-effort).
+// finetune_job tasks, updates the linked embedding_jobs phase (best-effort). A checkpoint for a
+// task or run that is already terminal (a late one after a cancel) is acknowledged with the same
+// empty response and ignored by the store, so the worker contract is unchanged.
 func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest) (*helixv1.CheckpointResponse, error) {
 	err := s.store.UpsertCheckpoint(ctx, req.GetTaskId(), int(req.GetAttemptNumber()), req.GetState())
 	if err != nil {

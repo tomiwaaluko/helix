@@ -336,6 +336,27 @@
 
 ## Fine-tune loop
 
+### An S3 resolver test dialed a real MinIO when the shell exported `S3_ENDPOINT`
+
+- **Date / session:** 2026-12-19, Devin
+- **Symptom:** `test_an_s3_checkpoint_without_an_artifact_store_is_refused` failed with
+  `botocore ClientError 404 HeadObject` (real MinIO) or `EndpointConnectionError` (dummy
+  endpoint) instead of `ManifestError: ... S3_ENDPOINT is unset`, but only in a shell that
+  exports `S3_ENDPOINT` (found during the 7296bf7 live S2.4 verification).
+- **Root cause:** the test relied on the ambient environment. The resolver falls back to
+  `BlobStore.from_env()`, so an inherited endpoint builds a real boto3 client. Test-only; no
+  product defect, the resolver correctly refuses when the endpoint is truly unset.
+- **Fix:** the test now pins the env with `monkeypatch` (always `delenv("S3_ENDPOINT")`) and is
+  parametrized over an absent and an inherited dummy endpoint (`http://127.0.0.1:1`, no network).
+- **Guard:** the parametrized test. Red/green proven: old test + dummy endpoint failed; new test
+  passes with the endpoint exported and absent.
+- **Watch for:** any test that reaches `BlobStore.from_env()` / `os.environ` without a
+  `monkeypatch`.
+- **Rollout note (S2.4 local dense run 99250e7c at 7296bf7):** real Nomic, Qdrant and MinIO,
+  409 checks and 40 exact ordered results, with zero mismatches. The verdicts are in
+  summary.json, N1-N5 and P1-P5 are in s24.json, and optional P6 is in p6.json.
+  The wrong-model control scored recall@10 0.025 against 1.0 served.
+
 ### Before deploying S2.4 (serving uses the promoted embedder): rollout checklist
 
 - **Date / session:** 2026-12-16, Devin (S3.1)
@@ -347,11 +368,10 @@
 - **S3 required to promote:** a worker without an artifact store (`S3_ENDPOINT` unset) archives
   every candidate that passes the gate, with `reason: no_artifact_store`. Only the CLI promotes
   from a local checkpoint dir.
-- **Not yet run for real:** S2.4 (serving uses the promoted embedder) and S3.1 (the paired
-  gate) are merged but tested only with fake encoders, stubbed retrieval and an embedded Qdrant.
-  Neither has run against the real embedding model, a live Qdrant server or MinIO, so the first
-  real promotion is also their first end-to-end check. The S3.2 regression budget and the S3.3
-  canary reuse count are in the same state.
+- **Live verification scope:** S2.4 and S3.1 passed local dense synthetic verification with real
+  Nomic, live Qdrant, and MinIO in run 99250e7c. Full hybrid retrieval, worker-to-Postgres
+  promotion persistence, and training lift remain unverified. Live regression-budget enforcement
+  (S3.2) and worker canary-reuse handling (S3.3) remain separate checks.
 - **Canary reuse count (S3.3), deploy in either order:** an older worker ignores the new
   `canary_uses` task-input key; a newer worker under an older orchestrator gets none and records
   `canary_uses: null`, `canary_reuse_exceeded: null` (unknown, not "within"). The orchestrator
@@ -363,10 +383,9 @@
 - **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
   phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
   (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
-  creation is best-effort). A redelivered task that judges twice counts once. Two jobs created at
-  the same instant can share a count: the count and the INSERT are separate statements with no
-  lock. An exact count would take `pg_advisory_xact_lock(hashtext(eval_split))` in one
-  transaction; not done, since the count only warns.
+  creation is best-effort). A redelivered task that judges twice counts once. (Earlier, two jobs
+  created at the same instant could share a count; S1.4 follow-up serialized creation per eval
+  split with `pg_advisory_xact_lock`, see "Before deploying S1.4".)
 
 ### The promotion gate promoted on any positive mean
 
@@ -562,6 +581,23 @@
 
 ## Environment & tooling
 
+### Windows host: `go test` binaries are intermittently blocked, and golang-migrate rejects `file://C:\...`
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** `fork/exec ...\x.test.exe: An Application Control policy has blocked this file.`
+  for some packages on some runs, including packages with no change; a retry often passes.
+  Separately, `store_integration_test.go` failed with `invalid port ":\\Users\\..." after host`.
+- **Root cause:** the block comes from the host's application-control policy on the freshly built
+  test executable (cause not diagnosed; changing `GOTMPDIR` did not change the outcome). It is an
+  environment property, not a repo bug. The migration source URL was built from an absolute
+  Windows path (`file://C:\...`), which is not a valid URL.
+- **Fix:** the store test helper uses the relative source `file://../../migrations` (the same
+  form `cmd/orchestrator/main.go` uses), which works on every OS. For the policy block: retry the
+  package until it runs. `go build` and `go vet` were not blocked in this session.
+- **Guard:** none; the relative URL is covered by every store integration test.
+- **Watch for:** a test run that fails with `Application Control` is not a test failure. Rerun it
+  before reading anything into it.
+
 ### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
 
 - **Date / session:** 2026-12-15, Devin
@@ -723,6 +759,117 @@
 ---
 
 ## Pipeline / design traps
+
+### Before deploying S1.4 (cancel correctness): rollout checklist
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Drain old writers.** Do not run old and new orchestrators against one database together. The
+  old `CompleteTask` locked task then run; the new code locks run then task, so a mixed fleet can
+  deadlock (Postgres aborts one transaction with `40P01`, and that request returns an error) and
+  the old writers ignore the terminal-state guards. Stop or drain the old HTTP and gRPC servers,
+  then start the new ones. Workers need no change.
+- **Rollback restores the old write behaviour.** After a rollback, a late result can revive a
+  cancelled run again and cancel is unconditional. Rows the new code wrote use existing statuses
+  (`finetune_jobs.status = 'cancelled'`, `embedding_jobs.status = 'failed'` with
+  `metrics.reason = 'cancelled'`), so no data change is needed in either direction. There is no
+  migration.
+- **Legacy cancelled runs are not reconciled.** Runs cancelled by the old code can still have a
+  live finetune job or an in-flight embedding job (and finished tasks marked `cancelled`). A repeat
+  cancel returns 200 and changes nothing, because the run is already cancelled. No retrospective
+  update ships in this slice. To list them (read-only):
+
+  ```sql
+  SELECT r.id AS run_id, fj.id AS finetune_job_id, fj.status AS finetune_status,
+         ej.id AS embedding_job_id, ej.status AS embedding_status
+  FROM runs r
+  JOIN finetune_jobs fj ON fj.run_id = r.id
+  LEFT JOIN embedding_jobs ej ON ej.finetune_job_id = fj.id
+  WHERE r.status = 'cancelled'
+    AND (fj.status NOT IN ('promoted','archived','no_failures','no_triplets','done','failed','cancelled')
+         OR ej.status IN ('queued','mining','training','evaluating'));
+  ```
+
+- **Cancel does not stop a worker (S5.3).** The task runs until it reports; the report is superseded.
+- **Commit, response and NATS publish are not atomic**, as at the base. `POST /finetune-jobs` commits
+  the job, then publishes. A publish failure or a lost response returns 500 with the job already
+  present; check for the original job before retrying, or a second job is created (and counts as a
+  canary use). Durable recovery (lease, sweeper, outbox) is S5.2.
+- **Canary counts are serialized per eval split** by a transaction-scoped advisory lock taken in
+  both `CreateFinetuneJob` and `SubmitFinetuneJob`; no schema change. Guard:
+  `TestCanaryUses_ConcurrentCreationsOnOneSplitGetDistinctCounts` (failed with `[1 1 1 1 1 1]`
+  before the lock).
+
+### Cancel did not hold: a late result revived a cancelled run, and cancel and complete deadlocked
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** `CompleteTask` on a task whose run was `cancelled`, `failed` or `succeeded` returned
+  `accepted` and flipped the run to `succeeded`; a `dead` task was completed too. `POST .../cancel`
+  returned 200 for an unknown run and for a finished one, and flipped a succeeded run to
+  `cancelled`. Run concurrently, cancel and complete deadlocked (`40P01`).
+- **Root cause:** `CancelRun` updated the run, then its tasks, unconditionally and without checking
+  rows. `CompleteTask` checked only the task's status, and locked the task before the run, the
+  reverse of `CancelRun`'s order. Nothing touched `finetune_jobs` or `embedding_jobs`, so a
+  cancelled job stayed `pending` and its embedding row kept advancing.
+- **Fix:** `internal/store/pg.go`. One lock order everywhere: run, then tasks, then
+  `finetune_jobs`, then `embedding_jobs` (`FOR NO KEY UPDATE`). `CancelRun` is idempotent and
+  returns `ErrNotFound` / `ErrAlreadyTerminal`; it cancels only pending/ready/running tasks, and
+  follows the stored `finetune_jobs.run_id` / `embedding_jobs.finetune_job_id` links.
+  `CompleteTask` rejects a terminal task or run before writing an attempt. The handler maps the
+  sentinels to 404 and 409.
+- **Guard:** `internal/store/cancel_integration_test.go` (real Postgres): both race outcomes queued
+  behind a held run lock, a 40-iteration concurrent stress, repeat-cancel snapshot equality,
+  terminal-sibling preservation, rollback when a linked update fails. Swapping `CompleteTask` back
+  to task-then-run makes the cancel-wins and stress tests fail with `deadlock detected`.
+- **Watch for:** a new code path that locks a `tasks` row before its `runs` row, or that writes
+  `runs`/`tasks`/`embedding_jobs` status without taking the run lock first. Worker-side
+  interruption is still missing (S5.3): a cancelled task keeps running until it reports.
+
+### A phase checkpoint queued behind a cancel overwrote it (READ COMMITTED re-check skips joined rows)
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** after a cancel committed, a checkpoint that had started just before it moved the
+  embedding job from `failed` (reason `cancelled`) back to `evaluating`. It also moved an
+  `archived` job back to `mining`.
+- **Root cause:** `UpdateEmbeddingJobPhase` was one `UPDATE embedding_jobs ... FROM tasks JOIN runs
+  ...` with the guard `t.status NOT IN (...)`. When that UPDATE waits on the embedding row lock held
+  by an in-flight cancel, Postgres re-evaluates only the updated row's own columns once the lock is
+  released; the joined `tasks` row keeps its pre-cancel snapshot value, so the guard still passes.
+- **Same trap, three more places:** the durable `checkpoints` upsert ran before any phase check, so a
+  late `Checkpoint` rewrote the stored state and `updated_at` after a cancel. And
+  `UpdateEmbeddingJobOutcome` refused only when the *finetune* row was `cancelled`, a subquery read
+  from the statement snapshot (stale under READ COMMITTED), and a finetune job that was already
+  terminal while its embedding job was cancelled never tripped it, so the finalizer overwrote the
+  cancelled embedding job.
+- **Fix:** `internal/store`. `lockRunAndTask` (run, then task, `FOR NO KEY UPDATE`) backs
+  `CompleteTask`, `UpsertCheckpoint` and `UpdateEmbeddingJobPhase`; each writes only while the run
+  and task are live, and a superseded write returns nil. The phase update advances only an embedding
+  job whose own status is in flight. `UpdateEmbeddingJobOutcome` tests the embedding row's own
+  marker (`status = 'failed'` and `metrics.reason = 'cancelled'`) inside the UPDATE, the one
+  condition re-checked after the lock wait, and still refuses a cancelled finetune job.
+- **Guard:** `TestLateCheckpoint_QueuedBehindACancelCannotOverwriteIt` and
+  `TestLateCheckpoint_DoesNotRewindATerminalEmbeddingJob` fail against the old single statement
+  (verified by restoring it). `TestUpsertCheckpoint_*`, `TestCheckpointRPC_QueuedBehindACancelChangesNothing`
+  (the real `Checkpoint` RPC queued behind an open cancel transaction) and `TestEmbeddingOutcome_*`
+  (queued behind a cancel, and terminal-finetune/active-embedding) failed before the fix.
+- **Watch for:** any "UPDATE ... FROM <other table> WHERE other.status ..." used as a state guard
+  under READ COMMITTED. The guard is not re-checked for the joined table; lock the row you guard on.
+
+### Every lookup failure was a 404; a malformed ID was a 500 once errors were told apart
+
+- **Date / session:** 2026-12-19, Devin (S1.4)
+- **Symptom:** `GET /runs/{id}`, `/runs/{id}/trace`, `/finetune-jobs/{id}` and `/embedding-jobs/{id}`
+  returned 404 for a dead database. After splitting not-found from failure, `GET /runs/not-a-uuid`
+  would have become a 500: Postgres rejects the ID with `22P02` (`invalid input syntax for type
+  uuid`) instead of returning no rows.
+- **Root cause:** the handlers treated any store error as "not found"; the store returned plain
+  strings, so nothing could tell the two apart.
+- **Fix:** `store.ErrNotFound`, wrapped by `GetRun`, `GetFinetuneJob`, `GetEmbeddingJob`, `CancelRun`
+  and `CompleteTask`. `isNoRow` treats `pgx.ErrNoRows` and SQLSTATE `22P02` as "no such row". Handlers
+  return 404 only for `ErrNotFound`.
+- **Guard:** `TestLookups_DistinguishNotFoundFromFailure` (store, real Postgres: unknown UUID,
+  non-UUID, empty string, closed pool) and the `*LookupErrors` handler table tests.
+- **Watch for:** a new by-ID lookup that returns `fmt.Errorf("... not found")` instead of wrapping
+  `ErrNotFound`: it would now be a 500.
 
 ### Trace view never offered presigned `*_uri` blobs; artifact link took any scheme
 
