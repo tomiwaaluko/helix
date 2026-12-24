@@ -5,6 +5,32 @@
 
 ---
 
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 review rework, PR 34)
+
+**Timestamp:** 2026-12-24 18:26 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+cb4de70 fix(worker): at-most-once finetune_job and report-only retries (S5.1 review)
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is ahead of 'origin/s5.1-nats-ack-after-report' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings on PR 34 addressed, PR open (not merged).
+
+**What shipped:** `finetune_job` is at-most-once (`register_workflow(..., at_most_once=True)`, acked with `ack_sync` before running); a failed report retries only the report, classified by gRPC code, and auth failures pause fetching; the legacy consumer `worker-{pool}` is deleted; a held claim is only nak'd; `release()` checks the owner.
+
+**What's next / open:** deleting `worker-{pool}-pull` on a live stream replays its history; no automatic retry of `finetune_job` until leases (S5.2 territory); permanent report errors and exhausted `max_deliver` leave tasks unfinished; a result unreported at shutdown is re-run; the `to_thread` training thread is not interrupted on shutdown.
+
+**Gotchas:** stop old workers before rollout; run local pytest with `PYTHONPATH=.` from `worker/`.
+
+---
+
 ## 2026-12-24 — Devin (T3 Code) → next session (S5.1 ack after report, PR 34)
 
 **Timestamp:** 2026-12-24 18:10 EST
