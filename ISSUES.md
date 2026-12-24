@@ -25,6 +25,22 @@
 
 ## Container images
 
+### Go services log ClickHouse URL credentials at startup
+
+- **Date / session:** 2026-12-20, Devin and Codex (T3 Code)
+- **Symptom:** A dummy ClickHouse password appeared once in each service's Docker logs.
+- **Root cause:** Collector and orchestrator pass the ClickHouse connection URL directly to startup logging.
+- **Fix:** Fixed locally in 2040496. Removed startup URL fields and verified zero dummy marker hits in the rebuilt images.
+- **Guard:** The connected startup rehearsal reproduced the issue using only dummy credentials.
+
+### Git Bash image smoke received 403 but could not read the response body
+
+- **Date / session:** 2026-12-20, Codex (T3 Code)
+- **Symptom:** The dashboard returned HTTP 403 for an untrusted Host, but the smoke script could not find the expected Host-guard message in its temporary output file.
+- **Root cause:** The split capture depended on passing a shell-created temporary path to curl. The status reached stdout while the Bash-side file lacked the required response. The exact path translation was not isolated.
+- **Fix:** Capture the response body and three-digit HTTP status through one stdout stream. The script still asserts both the rejection status and the response message.
+- **Guard:** Daemon-free curl fixture plus a loopback Docker smoke run under Git Bash.
+
 ### Untracked files could reach an image build (context guard not wired in; then working-tree reads)
 
 - **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7

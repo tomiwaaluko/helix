@@ -40,7 +40,6 @@ REFUSED=()
 GONE=()
 ADOPTED=0
 AMBIGUOUS=0
-body=""
 CID=""
 OUT=""
 RC=0
@@ -132,7 +131,6 @@ try_remove() { # id; keeps the ID in CIDS unless it is gone, moves it to REFUSED
 cleanup() {
   local rc=$? round id pending listed=0 left=() unconfirmed=""
   trap - EXIT
-  [[ -z $body ]] || rm -f -- "$body"
   for ((round = 1; round <= CLEANUP_ATTEMPTS; round++)); do
     if list_owned; then
       listed=1
@@ -270,26 +268,25 @@ port=${addrs%%$'\n'*}
 port=${port##*:}
 ok "$WEB: published on 127.0.0.1:$port only"
 
-body=$(mktemp)
-
 # Connects straight to the published loopback port: -q (must be first) skips any curlrc and
 # --noproxy keeps proxy variables from redirecting the request. Only the Host header varies.
-http_code() { # host-header
-  "$CURL" -q -s --noproxy '*' --connect-timeout 3 --max-time 5 -o "$body" -w '%{http_code}' \
+http_response() { # host-header
+  "$CURL" -q -s --noproxy '*' --connect-timeout 3 --max-time 5 -w '%{http_code}' \
     -H "Host: $1" "http://127.0.0.1:$port/" || true
 }
 
 deadline=$((SECONDS + WEB_READY_TIMEOUT))
-until [[ $(http_code "localhost:$port") =~ ^(200|307|308)$ ]]; do
+until response=$(http_response "localhost:$port") && [[ ${response: -3} =~ ^(200|307|308)$ ]]; do
   ((SECONDS < deadline)) || web_fail "$WEB: not ready after ${WEB_READY_TIMEOUT}s"
   sleep 1
 done
 ok "$WEB: serves a loopback Host (localhost:$port)"
 
 for host in "evil.example:$port" "192.168.1.20:$port"; do
-  code=$(http_code "$host")
+  response=$(http_response "$host")
+  code=${response: -3}
   [[ $code == 403 ]] || web_fail "$WEB: Host $host got $code, want 403 from the Host guard"
-  grep -q 'untrusted host' "$body" || web_fail "$WEB: Host $host 403 lacks the Host-guard message"
+  grep -q 'untrusted host' <<< "${response:0:-3}" || web_fail "$WEB: Host $host 403 lacks the Host-guard message"
   ok "$WEB: Host $host -> 403"
 done
 

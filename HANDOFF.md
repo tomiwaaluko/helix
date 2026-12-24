@@ -5,6 +5,49 @@
 
 ---
 
+## 2026-12-20 15:47 -05:00 — Codex (T3 Code) → next session
+
+2026-12-20 15:47 -05:00 | Measured | Local commit 2040496 removes ClickHouse URLs from success logs and masks connection credentials in tested ClickHouse, Postgres and NATS startup errors. Rebuilt Go images passed connected startup with Postgres 15, ClickHouse 24.3 and NATS. Dummy marker hits: 0 in both patched services and five failure cases; 1 per old-image control. Delegate confirmed isolated stack cleanup. Scoped Go tests and vet passed. Full lint unavailable; root go test ./... encounters the existing infra/docker/Dockerfile.go issue. No provisioning or publication.
+
+```
+2040496 Stop logging ClickHouse DSN and redact URL credentials from startup errors
+On branch t3/s1-7-image-smoke
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+	modified:   infra/docker/test_smoke.py
+	modified:   scripts/image_smoke.sh
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+## 2026-12-20 14:47 -05:00 — Codex (T3 Code) → next session
+
+**Current task:** S1.7 local image builds and startup checks.
+
+```
+3be5192 Hand off S1.7 recheck fixes
+```
+
+```
+On branch t3/s1-7-image-smoke
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   ISSUES.md
+	modified:   infra/docker/test_smoke.py
+	modified:   scripts/image_smoke.sh
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+**Verified:** Built three local images with tag s17-3be5192. The Git Bash smoke passed with run ID d7a444fd517903e7, and Docker returned no containers for its run label after cleanup. The WSL daemon-free smoke suite passed 66 tests. The local change captures the curl response body and HTTP status on stdout, resolving the failed body assertion from the first run.
+
+**Next:** Review the local harness diff before any publication. A connected Go startup and the worker image remain outside this verification. Publication and provisioning require Tomiwa's approval.
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: recheck of c110a8b, still local only)
 
 **Timestamp:** 2026-12-20, local session (US Eastern)

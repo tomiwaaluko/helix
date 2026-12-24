@@ -116,10 +116,9 @@ exit 0
 
 FAKE_CURL = r"""#!/usr/bin/env bash
 echo "curl $*" >> "$FAKE_LOG"
-out=""; host=""
+host=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    -o) out="$2"; shift ;;
     -H) case "$2" in [Hh]ost:*) host="${2#*: }" ;; esac; shift ;;
   esac
   shift
@@ -128,8 +127,7 @@ case "$host" in
   localhost*|127.0.0.1*) code="${FAKE_GOOD_CODE:-307}"; body="" ;;
   *) code="${FAKE_EVIL_CODE:-403}"; body='{"error":"forbidden: untrusted host"}' ;;
 esac
-[ -n "$out" ] && printf '%s' "$body" > "$out"
-printf '%s' "$code"
+printf '%s%s' "$body" "$code"
 """
 
 BAD_TIMEOUT = "#!/usr/bin/env bash\necho 'not GNU timeout' >&2\nexit 125\n"
