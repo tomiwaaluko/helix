@@ -105,6 +105,17 @@ async def test_acks_only_after_the_report_succeeds() -> None:
     assert h.redis.store[_KEY] == b"done"
 
 
+async def test_claim_error_runs_unguarded_and_acks() -> None:
+    h = Harness()
+
+    async def down(*_: Any, **__: Any) -> None:
+        raise ConnectionError("redis down")
+
+    h.redis.set = down  # type: ignore[method-assign]
+    await h.engine._process(h.msg())
+    assert h.events[:3] == ["handler", "reported", "ack"]
+
+
 async def test_handler_failure_is_reported_then_acked() -> None:
     async def boom() -> None:
         raise RuntimeError("boom")

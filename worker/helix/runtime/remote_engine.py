@@ -42,7 +42,7 @@ from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy
 from helix.logging import SpanLogger
 from helix.otel import OtelSpanExporter
 from helix.runtime.context import TaskMeta, current_task_meta
-from helix.runtime.idempotency import Idempotency
+from helix.runtime.idempotency import Claim, Idempotency
 
 if TYPE_CHECKING:
     from nats.aio.msg import Msg
@@ -318,7 +318,15 @@ class RemoteEngine:
         claimed = reported = False
         nak_delay: float | None = self._ack_wait_s
         try:
-            claim = await self._idempotency.claim(task_id, attempt, self._worker_id)
+            try:
+                claim = await self._idempotency.claim(task_id, attempt, self._worker_id)
+            except Exception:  # noqa: BLE001
+                # Redis down: run unguarded rather than nak until NATS drops the task;
+                # the orchestrator's CompleteTask still rejects a duplicate result.
+                logger.warning(
+                    "claim failed for task %s; running unguarded", task_id, exc_info=True
+                )
+                claim = Claim("acquired", 0)
             if claim.state == "done":
                 logger.info("task %s attempt %d already reported", task_id, attempt)
                 reported = True
