@@ -1,11 +1,17 @@
 ## Unreleased
 
-- **Fix: a worker crash no longer loses its task (S5.1).** Workers now ack a task only after
+- **Fix: a worker crash no longer loses its task (S5.1).** Workers ack a task only after
   `CompleteTask` returns, keep it alive with `in_progress`, and pull at most 4 at a time from a new
   durable `worker-{pool}-pull` (heartbeats report the real `in_flight`). Delivery is at-least-once,
-  up to `HELIX_NATS_MAX_DELIVER` (5) with `HELIX_NATS_ACK_WAIT_S` (30). On upgrade the new consumer
-  resumes after the old `worker-{pool}` ack floor; stop old workers first, as they still consume.
-  No proto, schema or orchestrator change.
+  up to `HELIX_NATS_MAX_DELIVER` (5) with `HELIX_NATS_ACK_WAIT_S` (30). `finetune_job` is instead
+  **at-most-once**: acked before it runs, so a crash or restart leaves it unfinished, with no
+  automatic retry until leases exist. A failed report is retried on its own and never re-runs the
+  handler: transient and auth codes back off (up to 30s) indefinitely, auth failures also pause
+  fetching, an oversized result is reported as `failed`, and other codes drop the message, leaving
+  the task unfinished. Upgrade: **stop old workers before starting new ones.** The new consumer
+  resumes after the old `worker-{pool}` ack floor, then deletes that consumer.
+  Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history,
+  `finetune_job` included. No proto, schema or orchestrator change.
 
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an

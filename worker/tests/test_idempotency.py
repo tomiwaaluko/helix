@@ -124,6 +124,15 @@ async def test_claim_without_redis_is_always_acquired() -> None:
     await idem.refresh("task-1", 1, "a")
 
 
+async def test_release_leaves_another_owners_claim() -> None:
+    idem = Idempotency(FakeRedis())
+    await idem.claim("task-1", 1, "a")
+    await idem.release("task-1", 1, "b")
+    assert (await idem.claim("task-1", 1, "c")).state == "held"
+    await idem.release("task-1", 1, "a")
+    assert (await idem.claim("task-1", 1, "c")).state == "acquired"
+
+
 # ── helix.exactly_once (public helper) ────────────────────────────────────────
 
 

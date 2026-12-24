@@ -34,10 +34,18 @@
   JetStream had nothing to redeliver.
 - **Fix:** pull consumer with ack after `CompleteTask`, `in_progress` while running, and a
   short refreshed Redis claim (`worker/helix/runtime/remote_engine.py`, `idempotency.py`).
+  `finetune_job` is at-most-once (acked before running), because a re-run overwrites the artifact
+  a promoted collection points at. Report failures retry the report only, by gRPC code.
+- **Open limit:** deleting `worker-{pool}-pull` on a live stream re-creates it with
+  `DeliverPolicy.ALL` and replays the pool's history, `finetune_job` included (the "done" claim
+  lasts 10 minutes). A fix needs orchestrator-side state or different stream retention
+  (WorkQueue cannot be applied to an existing stream).
 - **Guard:** `worker/tests/test_remote_engine_ack.py`; `tests/integration/test_redelivery.py`
   (CI job `worker-nats-integration`).
-- **Watch for:** a task stuck `running` after `max_deliver` deliveries (worker logs "NATS will
-  drop it", though a crash logs nothing), or repeat runs from a handler blocking the event loop.
+- **Watch for:** a task stuck `running`: `max_deliver` used up, an abandoned `finetune_job`
+  ("abandoned" in the log, nothing after a hard crash) or a permanent report error; or repeat
+  runs from a handler blocking the event loop. Restarting an old worker after the upgrade
+  recreates the legacy consumer, which the next new worker deletes again.
   On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
   `localhost` can exceed the client's 2s connect timeout.
 

@@ -20,6 +20,7 @@ from typing import Any
 import grpc
 import nats
 import pytest
+from nats.js.errors import NotFoundError
 
 from helix.runtime.remote_engine import RemoteEngine
 from helix.tools.redis_conn import get_redis
@@ -139,11 +140,11 @@ async def _engine(
             await asyncio.gather(run, return_exceptions=True)
 
 
-def _spawn(url: str, pool: str, mode: str, log: Path) -> subprocess.Popen[bytes]:
+def _spawn(url: str, pool: str, mode: str, log: Path, *extra: str) -> subprocess.Popen[bytes]:
     worker_dir = str(_WORKER.parents[2])
     with log.open("wb") as out:
         return subprocess.Popen(
-            [sys.executable, str(_WORKER), url, pool, mode],
+            [sys.executable, str(_WORKER), url, pool, mode, *extra],
             env={**os.environ, "PYTHONPATH": worker_dir},
             cwd=worker_dir,
             stdout=out,
@@ -182,10 +183,37 @@ async def test_task_of_a_killed_worker_is_redelivered(
                 sys.stdout.write(log.read_text(errors="replace"))
 
 
-async def test_failed_report_is_redelivered_and_acked(
+async def test_at_most_once_task_of_a_killed_worker_is_not_redelivered(
+    orchestrator: FakeOrchestrator, js: Any, pool: str, tmp_path: Path
+) -> None:
+    logs = [tmp_path / "a.log", tmp_path / "b.log"]
+    procs = [_spawn(orchestrator.url, pool, "slow", logs[0], "once")]
+    try:
+        await _publish(js, pool)
+        await _until(lambda: bool(orchestrator.checkpoints), limit_s=60)
+        procs[0].kill()
+        procs[0].wait()
+
+        procs.append(_spawn(orchestrator.url, pool, "fast", logs[1], "once"))
+        await _until(lambda: orchestrator.workers == 2, limit_s=60)
+        await asyncio.sleep(5)  # past ack_wait, when an unacked message would return
+        sentinel = await _publish(js, pool)
+        await _until(lambda: bool(orchestrator.results), limit_s=60)
+        await _assert_drained(js, pool)
+        assert [r.task_id for r in orchestrator.results] == [sentinel]
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+        for log in logs:
+            if log.exists():
+                sys.stdout.write(log.read_text(errors="replace"))
+
+
+async def test_failed_report_is_retried_without_rerunning(
     orchestrator: FakeOrchestrator, js: Any, pool: str
 ) -> None:
-    orchestrator.fail_reports = 1
+    orchestrator.fail_reports = 2
     runs: list[None] = []
 
     async def handler() -> dict[str, str]:
@@ -193,12 +221,12 @@ async def test_failed_report_is_redelivered_and_acked(
         return {}
 
     redis = get_redis(os.environ.get("REDIS_URL"))
-    async with _engine(orchestrator.url, pool, handler, redis=redis, report_retry_delays=()):
+    async with _engine(orchestrator.url, pool, handler, redis=redis, report_retry_delays=(0.2,)):
         task_id = await _publish(js, pool)
         await _until(lambda: bool(orchestrator.results))
         await _assert_drained(js, pool)
     assert [(r.task_id, r.status) for r in orchestrator.results] == [(task_id, "succeeded")]
-    assert len(runs) == 2
+    assert len(runs) == 1
 
 
 @pytest.mark.skipif(not os.environ.get("REDIS_URL"), reason="needs REDIS_URL")
@@ -239,3 +267,5 @@ async def test_upgrade_resumes_after_the_legacy_push_consumer(
         await _until(lambda: bool(orchestrator.results))
         await _assert_drained(js, pool)
     assert [r.task_id for r in orchestrator.results] == [unconsumed]
+    with pytest.raises(NotFoundError):
+        await js.consumer_info(STREAM, f"worker-{pool}")

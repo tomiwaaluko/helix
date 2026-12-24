@@ -540,7 +540,7 @@ async def _run(
         max_deliver=int(os.environ.get("HELIX_NATS_MAX_DELIVER", "5")),
     ) as engine:
         engine.register_workflow("deep_research", handle_deep_research)
-        engine.register_workflow("finetune_job", handle_finetune_job)
+        engine.register_workflow("finetune_job", handle_finetune_job, at_most_once=True)
         logger.info("worker ready — consuming from pool %s", pool)
         await engine.run()
 

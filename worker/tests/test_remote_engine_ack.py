@@ -28,6 +28,9 @@ class FakeMsg:
     async def ack(self) -> None:
         self.events.append("ack")
 
+    async def ack_sync(self, **_: Any) -> None:
+        self.events.append("ack_sync")
+
     async def nak(self, delay: float | None = None) -> None:
         self.events.append("nak")
         self.nak_delays.append(delay)
@@ -40,20 +43,21 @@ class FakeMsg:
 
 
 class FakeStub:
-    def __init__(self, events: list[str], *, failures: int = 0) -> None:
+    def __init__(self, events: list[str], *, errors: list[grpc.StatusCode] | None = None) -> None:
         self.events = events
-        self.failures = failures
+        self.errors = list(errors or [])
+        self.attempts: list[types_pb2.TaskResult] = []
         self.results: list[types_pb2.TaskResult] = []
 
     async def CompleteTask(
         self, request: orchestrator_pb2.CompleteTaskRequest, **_: Any
     ) -> orchestrator_pb2.CompleteTaskResponse:
-        if self.failures:
-            self.failures -= 1
+        attempt = types_pb2.TaskResult()
+        attempt.CopyFrom(request.result)
+        self.attempts.append(attempt)
+        if self.errors:
             self.events.append("report_error")
-            raise grpc.aio.AioRpcError(
-                grpc.StatusCode.UNAVAILABLE, grpc.aio.Metadata(), grpc.aio.Metadata()
-            )
+            raise grpc.aio.AioRpcError(self.errors.pop(0), grpc.aio.Metadata(), grpc.aio.Metadata())
         self.events.append("reported")
         self.results.append(request.result)
         return orchestrator_pb2.CompleteTaskResponse(disposition="accepted")
@@ -64,12 +68,19 @@ class FakeStub:
 
 
 class Harness:
-    def __init__(self, handler: Any = None, *, failures: int = 0, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        handler: Any = None,
+        *,
+        errors: list[grpc.StatusCode] | None = None,
+        at_most_once: bool = False,
+        **kwargs: Any,
+    ) -> None:
         self.events: list[str] = []
         self.runs = 0
         self.redis = FakeRedis()
-        self.stub = FakeStub(self.events, failures=failures)
-        kwargs.setdefault("report_retry_delays", (0, 0))
+        self.stub = FakeStub(self.events, errors=errors)
+        kwargs.setdefault("report_retry_delays", (0,))
         self.engine = RemoteEngine(
             orchestrator_url="grpc://x:1",
             nats_url="nats://x:1",
@@ -88,7 +99,7 @@ class Harness:
             self.events.append("handler")
             return await (handler or default)()
 
-        self.engine.register_workflow("wf", run)
+        self.engine.register_workflow("wf", run, at_most_once=at_most_once)
 
     def msg(self, *, workflow: str = "wf", num_delivered: int = 1) -> Any:
         envelope = types_pb2.TaskEnvelope(
@@ -133,18 +144,130 @@ async def test_unknown_workflow_is_reported_failed() -> None:
     assert h.stub.results[0].status == "failed"
 
 
-async def test_report_is_retried_before_ack() -> None:
-    h = Harness(failures=1)
+@pytest.mark.parametrize(
+    "code",
+    ["UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "UNKNOWN", "ABORTED", "CANCELLED"]
+    + ["UNAUTHENTICATED", "PERMISSION_DENIED"],
+)
+async def test_report_is_retried_without_rerunning_the_handler(code: str) -> None:
+    h = Harness(errors=[grpc.StatusCode[code]] * 12)
+    await h.engine._process(h.msg())
+    assert h.events == ["handler", *["report_error"] * 12, "reported", "ack"]
+    assert h.engine._fetch_allowed.is_set()
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["INVALID_ARGUMENT", "NOT_FOUND", "ALREADY_EXISTS", "FAILED_PRECONDITION"]
+    + ["OUT_OF_RANGE", "UNIMPLEMENTED", "DATA_LOSS"],
+)
+async def test_permanent_report_error_terms_and_marks_done(code: str) -> None:
+    h = Harness(errors=[grpc.StatusCode[code]])
+    await h.engine._process(h.msg())
+    assert h.events == ["handler", "report_error", "term"]
+    assert h.redis.store[_KEY] == b"done"
+
+
+async def test_oversized_result_is_reported_as_failed() -> None:
+    h = Harness(errors=[grpc.StatusCode.RESOURCE_EXHAUSTED])
     await h.engine._process(h.msg())
     assert h.events == ["handler", "report_error", "reported", "ack"]
+    first, second = h.stub.attempts
+    assert (second.status, second.output_json) == ("failed", b"{}")
+    assert second.error == f"result too large to report ({first.ByteSize()} bytes)"
 
 
-async def test_report_that_keeps_failing_naks_and_releases() -> None:
-    h = Harness(failures=99, ack_wait_s=7)
+async def test_oversized_replacement_that_is_rejected_is_permanent() -> None:
+    h = Harness(errors=[grpc.StatusCode.RESOURCE_EXHAUSTED] * 2)
+    await h.engine._process(h.msg())
+    assert h.events == ["handler", "report_error", "report_error", "term"]
+
+
+async def test_report_backoff_repeats_its_last_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    slept: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        slept.append(delay)
+        await real_sleep(0)
+
+    h = Harness(errors=[grpc.StatusCode.UNAVAILABLE] * 4, report_retry_delays=(0.5, 1.0))
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    h.engine._ack_wait_s = 3000  # keeps the ticker's sleep out of the way
+    await h.engine._process(h.msg())
+    assert [d for d in slept if d != 1000] == [0.5, 1.0, 1.0, 1.0]
+
+
+async def test_auth_error_pauses_fetching_until_a_report_succeeds() -> None:
+    h = Harness(errors=[grpc.StatusCode.UNAUTHENTICATED], report_retry_delays=(0.05,))
+    task = asyncio.create_task(h.engine._process(h.msg()))
+    await asyncio.sleep(0.01)
+    assert not h.engine._fetch_allowed.is_set()
+    await task
+    assert h.engine._fetch_allowed.is_set()
+
+
+async def test_cancel_with_an_unreported_result_naks() -> None:
+    h = Harness(errors=[grpc.StatusCode.UNAVAILABLE], report_retry_delays=(60,))
     msg = h.msg()
+    task = asyncio.create_task(h.engine._process(msg))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert h.events == ["handler", "report_error", "nak"]
+    assert _KEY not in h.redis.store
+
+
+async def test_at_most_once_acks_before_the_handler_and_keeps_only_the_claim_alive() -> None:
+    async def slow() -> dict[str, str]:
+        h.redis.ttls[_KEY] = 1
+        await asyncio.sleep(0.2)
+        assert h.redis.ttls[_KEY] == 90
+        return {}
+
+    h = Harness(slow, at_most_once=True, ack_wait_s=0.09)
+    await h.engine._process(h.msg())
+    assert h.events == ["ack_sync", "handler", "reported"]
+    assert h.stub.results[0].status == "succeeded"
+    assert h.redis.store[_KEY] == b"done"
+
+
+async def test_at_most_once_permanent_report_error_does_not_term() -> None:
+    h = Harness(errors=[grpc.StatusCode.NOT_FOUND], at_most_once=True)
+    await h.engine._process(h.msg())
+    assert h.events == ["ack_sync", "handler", "report_error"]
+    assert h.redis.store[_KEY] == b"done"
+
+
+async def test_at_most_once_cancel_abandons_without_nak() -> None:
+    started = asyncio.Event()
+
+    async def forever() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    h = Harness(forever, at_most_once=True)
+    task = asyncio.create_task(h.engine._process(h.msg()))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert h.events == ["ack_sync", "handler"]
+    assert _KEY not in h.redis.store
+
+
+async def test_at_most_once_does_not_run_when_the_ack_is_unconfirmed() -> None:
+    h = Harness(at_most_once=True)
+    msg = h.msg()
+
+    async def lost(**_: Any) -> None:
+        raise TimeoutError
+
+    msg.ack_sync = lost
     await h.engine._process(msg)
-    assert h.events == ["handler", "report_error", "report_error", "report_error", "nak"]
-    assert msg.nak_delays == [7]
+    assert h.events == ["nak"]
+    assert h.runs == 0
     assert _KEY not in h.redis.store
 
 
@@ -177,13 +300,14 @@ async def test_held_claim_naks_until_it_can_have_expired() -> None:
     assert h.redis.store[_KEY] == b"other"
 
 
-async def test_held_claim_on_the_final_delivery_reports_failed() -> None:
+async def test_held_claim_on_the_final_delivery_only_naks() -> None:
     h = Harness(max_deliver=3)
     await h.redis.set(_KEY, b"other", px=4000)
-    await h.engine._process(h.msg(num_delivered=3))
-    assert h.events == ["reported", "ack"]
-    assert h.stub.results[0].status == "failed"
-    assert "redelivery limit" in h.stub.results[0].error
+    msg = h.msg(num_delivered=3)
+    await h.engine._process(msg)
+    assert h.events == ["nak"]
+    assert msg.nak_delays == [5.0]
+    assert h.stub.attempts == []
     assert h.redis.store[_KEY] == b"other"
 
 
@@ -228,6 +352,17 @@ class _ConsumerJS:
         self.created: list[Any] = []
         self.msgs = msgs or []
         self.batches: list[int] = []
+        self.deleted: list[str] = []
+        self.delete_error: Exception | None = None
+
+    async def delete_consumer(self, stream: str, name: str) -> bool:
+        if self.delete_error:
+            raise self.delete_error
+        if name not in self.existing:
+            raise NotFoundError
+        del self.existing[name]
+        self.deleted.append(name)
+        return True
 
     async def consumer_info(self, stream: str, name: str) -> Any:
         if name not in self.existing:
@@ -305,6 +440,30 @@ async def test_new_consumer_resumes_after_the_legacy_ack_floor(
     assert (config.deliver_policy, config.opt_start_seq) == (policy, start)
     assert (config.ack_wait, config.max_deliver) == (12, 7)
     assert config.filter_subject == "helix.tasks.dispatch.research"
+
+
+@pytest.mark.parametrize("pull_exists", [True, False])
+async def test_legacy_consumer_is_deleted_once_the_pull_consumer_exists(pull_exists: bool) -> None:
+    existing: dict[str, Any] = {
+        "worker-research": SimpleNamespace(ack_floor=SimpleNamespace(stream_seq=1))
+    }
+    if pull_exists:
+        existing["worker-research-pull"] = _existing()
+    h = Harness()
+    js = _ConsumerJS(existing)
+    h.engine._js = js  # type: ignore[assignment]
+    await h.engine._ensure_consumer()
+    assert js.deleted == ["worker-research"]
+    assert len(js.created) == (0 if pull_exists else 1)
+
+
+@pytest.mark.parametrize("error", [NotFoundError(), ConnectionError("nats down")])
+async def test_failing_to_delete_the_legacy_consumer_is_not_fatal(error: Exception) -> None:
+    h = Harness()
+    js = _ConsumerJS({"worker-research-pull": _existing()})
+    js.delete_error = error
+    h.engine._js = js  # type: ignore[assignment]
+    assert await h.engine._ensure_consumer() == "worker-research-pull"
 
 
 async def test_existing_consumer_settings_win() -> None:

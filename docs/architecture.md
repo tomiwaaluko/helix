@@ -87,10 +87,16 @@ Stateless Python processes. Each worker subscribes to one or more NATS subjects 
 Worker lifecycle:
 
 1. Connect to the orchestrator over gRPC. Register pool name, capabilities (`llm:claude-sonnet-4`, `tool:web-search`, `tool:code-exec`), max concurrency.
-2. Bind the pool's durable JetStream pull consumer (`worker-{pool}-pull` on stream `HELIX_TASKS`), creating it if missing.
+2. Bind the pool's durable JetStream pull consumer (`worker-{pool}-pull` on stream `HELIX_TASKS`), creating it if missing, and delete the legacy push consumer `worker-{pool}` (stop old workers before starting new ones).
 3. Loop: while a concurrency slot is free, pull a task, deserialize input, look up the workflow handler in the local registry, call it, emit spans, report the result with `CompleteTask`, then ack the message.
 
-Workers are killable at any point. The message is acked only after `CompleteTask` returns, and `in_progress` keeps it alive while the handler runs. If a worker dies mid-task, NATS redelivers the unacked message after `ack_wait` (default 30s), at most `max_deliver` times (default 5). A failed report is retried, then the message is nak'd and the task re-runs. Handlers therefore run at least once; the orchestrator deduplicates by `(task_id, attempt_number)`.
+Workers are killable at any point. The message is acked only after `CompleteTask` returns, and `in_progress` keeps it alive while the handler runs. If a worker dies mid-task, NATS redelivers the unacked message after `ack_wait` (default 30s), at most `max_deliver` times (default 5). Handlers therefore run at least once; the orchestrator deduplicates by `(task_id, attempt_number)`.
+
+`finetune_job` is the exception: it is acked before it runs (at-most-once), because a re-run would overwrite its artifact. A killed job is not retried until task leases exist.
+
+A failed report never re-runs the handler. Transient codes (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `UNKNOWN`, `ABORTED`, `CANCELLED`) retry with backoff capped at 30s; `UNAUTHENTICATED` and `PERMISSION_DENIED` do the same and pause fetching; `RESOURCE_EXHAUSTED` is retried once as a small `failed` result; any other code drops the message and the task stays unfinished. Only a shutdown with an unreported result hands the task back to run again.
+
+Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history on re-creation.
 
 ### Tool adapters
 
@@ -206,7 +212,7 @@ Implementation: the worker accepts a `replay_token` in the task envelope. When p
 
 | Failure | Detection | Recovery |
 |---|---|---|
-| Worker crash mid-task | NATS `ack_wait` expires | Message redelivered to another worker, which runs the task again from the start |
+| Worker crash mid-task | NATS `ack_wait` expires | Message redelivered to another worker, which runs the task again from the start (`finetune_job` is not retried) |
 | Orchestrator crash | K8s liveness probe | Restart; in-flight gRPC retried by clients; run state intact in Postgres |
 | Postgres unavailable | Connection error | Orchestrator returns 503; workers buffer events in NATS until reconnect |
 | ClickHouse unavailable | OTel exporter error | Spans buffer at collector (disk-backed queue) up to 1 hour |

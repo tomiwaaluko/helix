@@ -90,14 +90,18 @@ class Idempotency:
             return
         await self._redis.set(self._key(task_id, attempt), b"done", px=self._done_ttl_ms)
 
-    async def release(self, task_id: str, attempt: int) -> None:
-        """Drop the claim so the attempt can be redelivered and re-run.
+    async def release(self, task_id: str, attempt: int, owner: str = "") -> None:
+        """Drop *owner*'s claim so the attempt can be redelivered and re-run.
 
-        Called when the result could not be reported or the worker is shutting down.
+        GET then DELETE is not atomic, as in :meth:`refresh`: a claim that expires and
+        is re-acquired in between is lost, and ``CompleteTask`` still rejects the
+        duplicate result.
         """
         if self._redis is None:
             return
-        await self._redis.delete(self._key(task_id, attempt))
+        key = self._key(task_id, attempt)
+        if await self._redis.get(key) == (owner or "1").encode():
+            await self._redis.delete(key)
 
 
 # ── Public SDK helper ─────────────────────────────────────────────────────────
