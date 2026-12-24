@@ -123,7 +123,7 @@ services:
         for b in helix-blobs helix-datasets helix-evals; do mc mb --ignore-existing helix/$$b; done
         mc admin policy create helix helix-app /policy/minio-app-policy.json
         mc admin user add helix helix-app helix-app-dev
-        mc admin user info helix helix-app | grep -q helix-app || mc admin policy attach helix helix-app --user helix-app
+        mc admin policy attach helix helix-app --user helix-app || mc admin user info --json helix helix-app | grep -Eq '"policyName": *"helix-app"'
 
 volumes:
   qdrant_storage:

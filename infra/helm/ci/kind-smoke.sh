@@ -71,8 +71,13 @@ natspod=$(kubectl get pod -n "$NS" -l app.kubernetes.io/component=nats -o jsonpa
 if kubectl exec -n "$NS" "$natspod" -- sh -c 'nc -z -w 5 listener.np-target 8080' >/dev/null 2>&1; then
   bad "datastore egress is blocked (nats reached the listener)"
 else
-  kubectl exec -n "$NS" "$natspod" -- sh -c 'nslookup listener.np-target >/dev/null 2>&1' \
-    && pass "datastore egress blocked, DNS still allowed" || bad "datastore DNS still allowed"
+  # Resolution through the cluster DNS (nslookup also exits non-zero on a missing AAAA record).
+  dns=$(kubectl exec -n "$NS" "$natspod" -- sh -c 'nslookup listener.np-target.svc.cluster.local 2>&1' || true)
+  if echo "$dns" | grep -A3 'Name:.*listener.np-target' | grep -q 'Address'; then
+    pass "datastore egress blocked, DNS still allowed"
+  else
+    echo "$dns"; bad "datastore DNS still allowed"
+  fi
 fi
 echo "::endgroup::"
 

@@ -1,4 +1,13 @@
 Helix {{ .Chart.AppVersion }} has been deployed.
+{{- if and .Values.worker.enabled (not .Values.worker.data.existingClaim) }}
+
+WARNING: worker.data.existingClaim is not set, so the workers have no BM25 index, corpus or
+datasets and fail at startup. Provide a PVC with them (see infra/helm/README.md, "Worker data
+and models").
+{{- end }}
+
+Datastore credentials (NATS users, Redis password, MinIO app user) are in the
+{{ include "helix.secretName" . }} Secret.
 
 ------------------------------------------------------------------------
 First-time setup

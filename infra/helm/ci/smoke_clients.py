@@ -103,7 +103,9 @@ async def redis_checks() -> None:
         assert bad is not None
         try:
             await bad.ping()
-        except (AuthenticationError, ResponseError) as e:
+        except AuthenticationError as e:
+            check(True, f"redis refuses {name} ({type(e).__name__}: {e})")
+        except ResponseError as e:
             check("auth" in str(e).lower(), f"redis refuses {name} ({type(e).__name__}: {e})")
         else:
             check(False, f"redis refuses {name}")

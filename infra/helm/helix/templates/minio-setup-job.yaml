@@ -46,9 +46,8 @@ spec:
               {{- end }}
               mc admin policy create helix helix-app /policy/minio-app-policy.json
               mc admin user add helix "$APP_USER" "$APP_PASSWORD"
-              if ! mc admin user info helix "$APP_USER" | grep -q 'helix-app'; then
-                mc admin policy attach helix helix-app --user "$APP_USER"
-              fi
+              # attach fails when the policy is already attached; then check that it is.
+              mc admin policy attach helix helix-app --user "$APP_USER" || mc admin user info --json helix "$APP_USER" | grep -Eq '"policyName": *"helix-app"'
               echo "MinIO buckets, policy helix-app and user $APP_USER are in place"
           env:
             - name: MC_CONFIG_DIR
