@@ -5,6 +5,46 @@
 
 ---
 
+## 2026-12-24 — Devin (T3 Code) → next session (S1.7 phase B: worker CPU image, strict checkpoints)
+
+**Timestamp:** 2026-12-24 18:45 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5bbc890 docs: changelog and issues for the worker image (S1.7 phase B)
+```
+```
+On branch t3/worker-image
+Your branch is ahead of 'origin/t3/worker-image' by 3 commits.
+  (use "git push" to publish your local commits)
+```
+
+**Current task:** worker image, stacked PR https://github.com/tomiwaaluko/helix/pull/31 on #27. Not merged.
+
+**What shipped:**
+- `infra/worker/Dockerfile` (linux/amd64, CPU), `infra/worker/worker_models.py` + `models.lock.json`
+  (pinned Hub revisions, every file checked against the live Hub tree and the lock),
+  `worker/requirements/linux-cpu.txt` (uv, hash-locked, `--exclude-newer 2026-12-17`).
+- `GOLDEN_CHECKPOINT_SCHEMA` generated from a real trainer run in the image (CI run 51684531474);
+  `apply_embedder_checkpoint` (strict load from the validated bytes), wired into `Embedder`.
+- `helix.worker.startup_check`, `.github/workflows/worker-image.yml` (verify on PRs; publish to
+  `ghcr.io/tomiwaaluko/helix-worker` from master and `v*` tags only).
+
+**Evidence:** worker-image run 51686328569: image layout (uid 10001; `/`, `/opt`, `/opt/helix`,
+`/opt/helix/policy` and the marker root-owned, no group/other write, worker cannot write `/opt/helix`),
+startup check with `--network none` (18 baked files re-hashed, dim 768), round trip with `--network none`
+(112 tensors reloaded equal to the trained ones, 108 layer tensors changed by training, probe embedding
+delta 0.0 vs trained and 1.49 vs base, a renamed-tensor copy refused). CI `python` on Linux: 505 passed.
+
+**What's next:** merge #27 then #31; the first master push exercises the publish job (not yet run).
+Helm: the worker chart sets no `securityContext`; the image's `USER 10001` applies. Bump
+`worker.image.tag` when a `v*` tag is published.
+
+**Open questions / gotchas:**
+- The image does not bake the eval corpus or datasets; workers that need them still read them at runtime.
+- Base image digest (python 3.12-slim-bookworm, 2026-12-19) was 5 days old when pinned.
+- Shell heredocs in this Windows environment mangle backslash escapes; write files with an editor tool.
+
 ## 2026-12-24 — Devin (T3 Code) → next session (S1.7 phase A: published as PR #27)
 
 **Timestamp:** 2026-12-24 18:38 EST
