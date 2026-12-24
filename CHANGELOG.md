@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Fix: a worker crash no longer loses its task (S5.1).** Workers now ack a task only after
+  `CompleteTask` returns, keep it alive with `in_progress`, and pull at most 4 at a time from a new
+  durable `worker-{pool}-pull` (heartbeats report the real `in_flight`). Delivery is at-least-once,
+  up to `HELIX_NATS_MAX_DELIVER` (5) with `HELIX_NATS_ACK_WAIT_S` (30). On upgrade the new consumer
+  resumes after the old `worker-{pool}` ack floor; stop old workers first, as they still consume.
+  No proto, schema or orchestrator change.
+
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

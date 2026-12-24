@@ -23,6 +23,26 @@
 
 ---
 
+## Worker
+
+### Ack-before-execute lost tasks on worker crash
+
+- **Date / session:** 2026-12-24, Devin
+- **Symptom:** killing a worker mid-task left the task unfinished for good; heartbeats also
+  always reported `in_flight=0`.
+- **Root cause:** `remote_engine.py` acked the NATS message before running the handler, so
+  JetStream had nothing to redeliver.
+- **Fix:** pull consumer with ack after `CompleteTask`, `in_progress` while running, and a
+  short refreshed Redis claim (`worker/helix/runtime/remote_engine.py`, `idempotency.py`).
+- **Guard:** `worker/tests/test_remote_engine_ack.py`; `tests/integration/test_redelivery.py`
+  (CI job `worker-nats-integration`).
+- **Watch for:** a task stuck `running` after `max_deliver` deliveries (worker logs "NATS will
+  drop it", though a crash logs nothing), or repeat runs from a handler blocking the event loop.
+  On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
+  `localhost` can exceed the client's 2s connect timeout.
+
+---
+
 ## Dashboard
 
 ### A request header skipped the whole Next.js middleware

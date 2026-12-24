@@ -536,6 +536,8 @@ async def _run(
         nats_url=nats_url,
         pool=pool,
         redis=redis,
+        ack_wait_s=float(os.environ.get("HELIX_NATS_ACK_WAIT_S", "30")),
+        max_deliver=int(os.environ.get("HELIX_NATS_MAX_DELIVER", "5")),
     ) as engine:
         engine.register_workflow("deep_research", handle_deep_research)
         engine.register_workflow("finetune_job", handle_finetune_job)

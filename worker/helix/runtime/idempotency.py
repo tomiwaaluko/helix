@@ -10,8 +10,12 @@ Keying is on ``(task_id, attempt)``, not ``task_id`` alone: a genuine orchestrat
 retry carries a new ``attempt_number`` and *must* run. Only duplicate deliveries of
 the **same** attempt are deduplicated.
 
-When Redis is not configured the sentinel is a no-op: ``begin`` always returns
-``True`` and the system behaves exactly as it did in M2 (relying on orchestrator-side
+The claim is short-lived (the engine uses the consumer's ``ack_wait``) and refreshed
+while the handler runs, so a crashed worker's claim expires. It becomes ``done`` only
+after the result has been reported to the orchestrator.
+
+When Redis is not configured the sentinel is a no-op: ``claim`` always returns
+``acquired`` and the system behaves exactly as it did in M2 (relying on orchestrator-side
 idempotency). Local ``make eval`` is unaffected.
 """
 
@@ -19,7 +23,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     # Imported only for type hints. `redis.asyncio` eagerly pulls in OpenTelemetry,
@@ -30,49 +35,65 @@ _KEY_PREFIX = "helix:task"
 _ONCE_PREFIX = "helix:once"
 
 
-class Idempotency:
-    """Redis ``SET NX PX`` sentinel for at-most-once handler execution."""
+@dataclass(frozen=True)
+class Claim:
+    """Outcome of a claim; ``ttl_ms`` is the remaining lifetime of the stored key."""
 
-    def __init__(self, redis: Redis | None, *, ttl_s: int = 300) -> None:
+    state: Literal["acquired", "done", "held"]
+    ttl_ms: int
+
+
+class Idempotency:
+    """Redis ``SET NX PX`` sentinel against concurrent or repeated handler execution."""
+
+    def __init__(self, redis: Redis | None, *, ttl_s: float = 300, done_ttl_s: float = 600) -> None:
         self._redis = redis
-        self._ttl_ms = ttl_s * 1000
+        self._ttl_ms = int(ttl_s * 1000)
+        self._done_ttl_ms = int(done_ttl_s * 1000)
 
     @staticmethod
     def _key(task_id: str, attempt: int) -> str:
         return f"{_KEY_PREFIX}:{task_id}:{attempt}"
 
-    async def begin(self, task_id: str, attempt: int, *, owner: str = "") -> bool:
-        """Claim ``(task_id, attempt)``.
-
-        Returns ``True`` if this caller acquired the claim (run the handler) or if
-        Redis is disabled. Returns ``False`` if another delivery already holds it
-        (skip — duplicate).
-        """
+    async def claim(self, task_id: str, attempt: int, owner: str = "") -> Claim:
+        """Claim ``(task_id, attempt)`` for *owner*."""
         if self._redis is None:
-            return True
-        acquired = await self._redis.set(
-            self._key(task_id, attempt),
-            (owner or "1").encode(),
-            nx=True,
-            px=self._ttl_ms,
-        )
-        return acquired is True
+            return Claim("acquired", 0)
+        key = self._key(task_id, attempt)
+        acquired = await self._redis.set(key, (owner or "1").encode(), nx=True, px=self._ttl_ms)
+        if acquired is True:
+            return Claim("acquired", self._ttl_ms)
+        value = await self._redis.get(key)
+        ttl_ms = max(await self._redis.pttl(key), 0)
+        return Claim("done" if value == b"done" else "held", ttl_ms)
 
-    async def complete(self, task_id: str, attempt: int) -> None:
-        """Mark the attempt done, preserving the TTL window.
+    async def begin(self, task_id: str, attempt: int, *, owner: str = "") -> bool:
+        """``True`` if :meth:`claim` acquired the attempt, or Redis is disabled."""
+        return (await self.claim(task_id, attempt, owner)).state == "acquired"
 
-        The key is left to expire naturally so a late duplicate within the window
-        still sees the claim and skips.
+    async def refresh(self, task_id: str, attempt: int, owner: str = "") -> None:
+        """Extend the claim if *owner* still holds it.
+
+        GET then PEXPIRE is not atomic: a claim can expire and be re-acquired in
+        between, which only lengthens the new holder's TTL by one window. The
+        orchestrator's ``CompleteTask`` remains the authority on duplicates.
         """
         if self._redis is None:
             return
-        await self._redis.set(self._key(task_id, attempt), b"done", keepttl=True)
+        key = self._key(task_id, attempt)
+        if await self._redis.get(key) == (owner or "1").encode():
+            await self._redis.pexpire(key, self._ttl_ms)
+
+    async def complete(self, task_id: str, attempt: int) -> None:
+        """Mark the attempt done so a late duplicate is acked without running."""
+        if self._redis is None:
+            return
+        await self._redis.set(self._key(task_id, attempt), b"done", px=self._done_ttl_ms)
 
     async def release(self, task_id: str, attempt: int) -> None:
         """Drop the claim so the attempt can be redelivered and re-run.
 
-        Called when the handler raises, so a transient failure does not wedge the
-        attempt for the full TTL.
+        Called when the result could not be reported or the worker is shutting down.
         """
         if self._redis is None:
             return

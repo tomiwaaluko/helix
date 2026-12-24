@@ -87,10 +87,10 @@ Stateless Python processes. Each worker subscribes to one or more NATS subjects 
 Worker lifecycle:
 
 1. Connect to the orchestrator over gRPC. Register pool name, capabilities (`llm:claude-sonnet-4`, `tool:web-search`, `tool:code-exec`), max concurrency.
-2. Subscribe to NATS subjects derived from pool name.
-3. Loop: pull task, deserialize input, look up the workflow handler in the local registry, call it, emit spans, ack the message, post completion event.
+2. Bind the pool's durable JetStream pull consumer (`worker-{pool}-pull` on stream `HELIX_TASKS`), creating it if missing.
+3. Loop: while a concurrency slot is free, pull a task, deserialize input, look up the workflow handler in the local registry, call it, emit spans, report the result with `CompleteTask`, then ack the message.
 
-Workers are killable at any point. If a worker dies mid-task, the NATS unacked message will be redelivered after the visibility timeout (default 30s). The orchestrator deduplicates by `(task_id, attempt_number)`.
+Workers are killable at any point. The message is acked only after `CompleteTask` returns, and `in_progress` keeps it alive while the handler runs. If a worker dies mid-task, NATS redelivers the unacked message after `ack_wait` (default 30s), at most `max_deliver` times (default 5). A failed report is retried, then the message is nak'd and the task re-runs. Handlers therefore run at least once; the orchestrator deduplicates by `(task_id, attempt_number)`.
 
 ### Tool adapters
 
@@ -206,7 +206,7 @@ Implementation: the worker accepts a `replay_token` in the task envelope. When p
 
 | Failure | Detection | Recovery |
 |---|---|---|
-| Worker crash mid-task | NATS visibility timeout expires | Message redelivered to another worker; checkpoint resumes from last commit |
+| Worker crash mid-task | NATS `ack_wait` expires | Message redelivered to another worker, which runs the task again from the start |
 | Orchestrator crash | K8s liveness probe | Restart; in-flight gRPC retried by clients; run state intact in Postgres |
 | Postgres unavailable | Connection error | Orchestrator returns 503; workers buffer events in NATS until reconnect |
 | ClickHouse unavailable | OTel exporter error | Spans buffer at collector (disk-backed queue) up to 1 hour |

@@ -228,7 +228,7 @@ These do not apply yet. They will apply when the corresponding milestone lands.
 
 - **The orchestrator is the only Postgres writer for run state.** Workers never write to `runs` or `tasks`; they emit events and call `CompleteTask` / `Checkpoint`.
 - **No long Postgres transactions.** The orchestrator holds connections briefly. Long-running work happens in workers and lands via gRPC.
-- **NATS message visibility timeout is 30s.** Tasks expected to run longer must call `Checkpoint`. Worker SDK does this automatically every 15s.
+- **Task delivery is at-least-once; the worker acks after the report.** It pulls from the durable `worker-{pool}-pull` and acks only once `CompleteTask` returns (`superseded` counts). While a task runs it sends `in_progress` every `ack_wait/3` (default 30s), so handlers must not block the event loop for long. An unacked message is redelivered up to `max_deliver` times (default 5), after which NATS stops delivering it and the task stays unfinished. `HELIX_NATS_ACK_WAIT_S` / `HELIX_NATS_MAX_DELIVER` apply only when the consumer is created. The first worker of a pool resumes after the old push consumer `worker-{pool}`'s ack floor and leaves that consumer in place.
 - **ClickHouse async inserts can lose data on shutdown.** Span writes are async (acceptable). Eval results are synchronous (required for the research thesis).
 - **Qdrant collections cannot be renamed.** Embedding promotions flip the `corpus.active` alias. Never write to a specific collection name from production code; always go through the alias.
 - **OTel collector queue drops on backpressure silently.** Monitor `otelcol_exporter_send_failed_spans`. If it climbs, scale the collector before debugging "missing spans."
