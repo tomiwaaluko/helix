@@ -123,7 +123,7 @@ jobs:
           version: v0.33.0
           cluster_name: helix
       - name: Install chart and run smoke checks
-        run: infra/helm/ci/kind-smoke.sh
+        run: bash infra/helm/ci/kind-smoke.sh
 
   # The compose dev stack enforces the same NATS users, Redis requirepass and scoped MinIO user.
   compose-auth:
