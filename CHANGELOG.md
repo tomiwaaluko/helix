@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Synthetic canary (SBX-04).** A separate synthetic-only worker path, `sandbox_canary`
+  (`worker/helix/worker/canary.py`), and `verify.py live --phases canary`: an operator-side
+  `POST /api/v1/runs` on loopback, a labelled run (`submitted_by` "synthetic canary (no model,
+  not a live workflow)") that must succeed with the synthetic output contract, appear through the
+  read-only edge, and leave `llm_calls` unchanged. Its image holds only the 16 runtime files it
+  needs; `rehearse.sh --canary` runs it on smoke stacks only. Hourly systemd templates for the VM
+  are in `infra/oci/systemd/` (not installed). No API, schema or proto change.
+
 - **Sandbox authorization guards (SBX-03).** The effective no-pull check now needs a render that
   exits 0 and holds the complete service map (all 12 services; an empty or partial map is an
   error, not an empty set of violations), and the one-seed-per-run claim first binds the supplied

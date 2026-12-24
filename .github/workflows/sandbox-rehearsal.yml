@@ -15,6 +15,7 @@ on:
       - "infra/compose/**"
       - "migrations/**"
       - "infra/oci/**"
+      - "worker/helix/worker/canary.py"
       - "scripts/sandbox_footprint.py"
       - ".github/workflows/sandbox-rehearsal.yml"
   workflow_dispatch:
@@ -112,12 +113,12 @@ jobs:
       - name: Build rehearsal images
         run: |
           start=$(date +%s)
-          for target in orchestrator web verifier; do
+          for target in orchestrator web verifier canary; do
             docker build --quiet -f infra/sandbox/Dockerfile --target "$target" \
               -t "helix-sandbox/$target:rehearsal" . >/dev/null
           done
           echo "build_seconds=$(( $(date +%s) - start ))" | tee -a out/host.txt
-          for target in orchestrator web verifier; do
+          for target in orchestrator web verifier canary; do
             img="helix-sandbox/$target:rehearsal"
             arch="$(docker image inspect --format '{{.Architecture}}' "$img")"
             size="$(docker image inspect --format '{{.Size}}' "$img")"
@@ -137,7 +138,7 @@ jobs:
           $PYTHON scripts/sandbox_footprint.py sample --out out/samples.jsonl --stop out/stop.flag 2> out/sampler.err &
           sampler=$!
           set +e
-          bash infra/sandbox/rehearse.sh --local-images 2>&1 | tee out/smoke.log
+          bash infra/sandbox/rehearse.sh --local-images --canary 2>&1 | tee out/smoke.log
           smoke=${PIPESTATUS[0]}
           bash infra/sandbox/rehearse.sh --pack demo-v1 --pack-commit "$PACK_COMMIT" 2>&1 | tee out/restore-1.log
           r1=${PIPESTATUS[0]}
@@ -157,6 +158,7 @@ jobs:
             test "$(wc -l < "$f.sha")" = 1
           done
           diff out/restore-1.log.sha out/restore-2.log.sha
+          grep -E "^CANARY run=[0-9a-f-]+ probe=canary-[0-9TZ]+ status=succeeded$" out/smoke.log | tee -a out/result.txt
           cat out/restore-1.log.sha | tee -a out/result.txt
           for f in out/smoke.log out/restore-1.log out/restore-2.log; do
             echo "$f: $(grep -E -c '^PASS ' "$f" || true) PASS, $(grep -E -c '^FAIL ' "$f" || true) FAIL" | tee -a out/result.txt

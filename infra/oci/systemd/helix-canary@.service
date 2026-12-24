@@ -1,0 +1,16 @@
+# SBX-06 template, not installed by anything in this repo. Runs one synthetic canary check
+# (infra/sandbox/README.md, "Synthetic canary") against the deployment's env file. The worker
+# image has no provider code, so this costs nothing beyond the VM.
+[Unit]
+Description=Helix sandbox synthetic canary (no model, not a live workflow)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/helix
+Environment=HELIX_SANDBOX_ENV=/opt/helix/infra/sandbox/.local/runs/%i/sandbox.env
+ExecStart=/usr/bin/python3.12 infra/sandbox/verify.py compose --env-file ${HELIX_SANDBOX_ENV} -- run --rm -T --no-deps verifier live --phases canary
+NoNewPrivileges=true
+PrivateTmp=true

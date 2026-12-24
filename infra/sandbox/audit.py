@@ -33,9 +33,11 @@ DEV_DEFAULTS = frozenset({"helix", "helixhelix", "dev-token"})
 EXPECTED_SERVICES = frozenset(
     {"postgres", "clickhouse", "nats", "ns", "edge", "web", "orchestrator"}
 )
-SHARED_NS_SERVICES = frozenset({"edge", "web", "orchestrator", "verifier"})
+SHARED_NS_SERVICES = frozenset({"edge", "web", "orchestrator", "verifier", "canary"})
 # Every service of the two compose files (all profiles), and the ones a rehearsal starts.
-ALL_SERVICES = frozenset(EXPECTED_SERVICES | {"tlsgen", "verifier", "qdrant", "redis", "minio"})
+ALL_SERVICES = frozenset(
+    EXPECTED_SERVICES | {"tlsgen", "verifier", "qdrant", "redis", "minio", "canary"}
+)
 IMAGE_CHECK_SERVICES = frozenset(EXPECTED_SERVICES | {"tlsgen", "verifier"})
 MIN_SECRET_LEN = 32
 LETTER_FIRST_SECRETS = frozenset({"HELIX_NATS_TOKEN"})

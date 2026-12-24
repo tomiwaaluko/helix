@@ -320,10 +320,61 @@ run id, start private containers from local images only; VM steps (SBX-04 onward
 scope. Expected: every phase passes, `RESTORE ... anchor_ok`, identical restore-expectation
 digests across the two runs, exit 0 and no labelled leftovers.
 
+## Synthetic canary (SBX-04)
+
+A canary that shows up in `/runs` must never pass for a live workflow. It is a separate,
+synthetic-only worker path; it is not a fixture refresh and it is not `deep_research`.
+
+- **Worker:** `worker/helix/worker/canary.py` registers exactly one workflow, `sandbox_canary`,
+  in its own pool. The handler takes one input (`probe`, `[A-Za-z0-9:._-]{1,64}`) and returns
+  `{"synthetic": true, "kind": "sandbox_canary", "probe": ..., "probe_sha256": ..., "model_calls":
+  0, "cost_usd": 0, "note": ...}`; anything else is refused. It runs under the stock
+  `RemoteEngine` (NATS dispatch, gRPC `RegisterWorker`, `CompleteTask`), so the path it proves is
+  the real one.
+- **Image:** the `canary` Dockerfile target copies only the 16 runtime files it needs (the build
+  context allow-list names them one by one) plus pinned `grpcio`, `protobuf` and `nats-py`. No
+  research, retrieval, embedding or LiteLLM code is in the image, so it cannot call a provider
+  even by mistake; a test pins the import set and the build fails if a copied module needs more.
+- **Service:** `canary` is profile-gated (`--profile canary`), joins the `ns` namespace to reach
+  the orchestrator's loopback gRPC port, is read-only with every capability dropped and carries
+  the run label. Default and pack runs never start it.
+- **Trigger:** the operator side, never the edge (the edge refuses every non-GET). `live --phases
+  canary` posts `{"workflow_name": "sandbox_canary", "input": {"probe": "canary-<UTC stamp>"},
+  "submitted_by": "synthetic canary (no model, not a live workflow)"}` to the orchestrator on
+  loopback with the run's API token. No public API, schema or proto changes: it is the existing
+  `POST /api/v1/runs`.
+- **Checks:** the run reaches `succeeded` within 90 s with exactly one succeeded task; its output
+  is the synthetic contract above; it is visible through the read-only edge in `GET /api/runs`
+  with that `submitted_by` label (the `/runs` table shows the column); the edge detail shows the
+  same output; and `llm_calls` has the same row count before and after, so no model call was
+  recorded. A pack run refuses the phase, because a restored pack must stay exactly as restored
+  (the canary adds a run, a task and a `workers` row).
+- **Run it:** `bash infra/sandbox/rehearse.sh --canary` (with or without `--local-images`; never
+  with `--pack`). The `sandbox-rehearsal` workflow runs it on both runner architectures.
+
+### Hourly on the VM (SBX-06, not active)
+
+On the VM the same phase runs hourly from a systemd timer, against the deployment's own env
+file, with zero provider cost (the worker has no provider code and the phase proves no model call
+was recorded). Templates are in `infra/oci/systemd/`; they are installed only as part of the
+approved SBX-06 launch. Canary runs stay visible in `/runs` with their label; they are never
+deleted or hidden, and they are never counted as workflow runs in any eval or report.
+
+### Operator path (SBX-04)
+
+Only SSH, from the operator CIDR, key only (see `infra/oci/cloud-init.yaml`; `AllowTcpForwarding
+local`, `GatewayPorts no`). Nothing in the namespace is published, so there is no port to forward:
+the operator works from inside it with `verify.py compose --env-file <env> -- exec ...` or
+`run --rm -T --no-deps verifier ...` (the verifier carries `psql` and the ClickHouse HTTP client),
+and reads the dashboard through the edge like everyone else. Migrations are applied by the
+orchestrator at start (it bundles `migrations/`); an upgrade is a new image and a restart, never
+a manual schema change. Fine-tunes need the full worker image and stay out of the lean sandbox.
+MinIO is absent in lean mode (and its Docker Hub image no longer exists).
+
 ## Not done here
 
-Provisioning, public DNS, ACME and certificates from a real CA, systemd units, a public
-listen address, the operator path (SBX-04) and Helm are out of scope. For the deployment
+Provisioning, public DNS, ACME and certificates from a real CA, installing the systemd units, a
+public listen address and Helm are out of scope. For the deployment
 step (SBX-06): mount the certbot `live/<name>` files at `/etc/helix-tls`, serve the ACME
 webroot from a separate location, and set the listen address, ports and origin in the env
 file; the rehearsal pins `SANDBOX_EDGE_LISTEN` to `127.0.0.1` and the `.test` TLD on purpose.
