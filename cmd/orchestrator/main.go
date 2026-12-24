@@ -29,6 +29,7 @@ import (
 	"github.com/tomiwaaluko/helix/internal/config"
 	"github.com/tomiwaaluko/helix/internal/dispatch"
 	grpcserver "github.com/tomiwaaluko/helix/internal/grpc"
+	"github.com/tomiwaaluko/helix/internal/metrics"
 	helixminio "github.com/tomiwaaluko/helix/internal/minio"
 	"github.com/tomiwaaluko/helix/internal/store"
 
@@ -74,8 +75,12 @@ func main() {
 	}
 	defer nc.Close()
 
+	reg := metrics.NewRegistry()
+	metrics.RegisterQueue(reg, nc, log)
+	publisher := metrics.InstrumentPublisher(nc, reg)
+
 	// Build the HTTP handler, wiring in optional trace components.
-	h := api.NewHandler(pg, nc, log, cfg.APIToken)
+	h := api.NewHandler(pg, publisher, log, cfg.APIToken)
 	if cfg.ClickHouseURL != "" {
 		chConn, err := clickhouse.Open(ctx, cfg.ClickHouseURL)
 		if err != nil {
@@ -130,7 +135,7 @@ func main() {
 	}
 
 	grpcSrv := grpc.NewServer()
-	grpcHandler := grpcserver.NewServer(pg, nc, log)
+	grpcHandler := grpcserver.NewServer(metrics.InstrumentStore(pg, reg), publisher, log)
 	if fjs != nil {
 		grpcHandler = grpcHandler.WithFinetuneJobs(fjs)
 	}
@@ -161,6 +166,14 @@ func main() {
 		}
 	}()
 
+	metricsDone := make(chan struct{})
+	go func() {
+		defer close(metricsDone)
+		if err := metrics.Serve(ctx, cfg.MetricsAddr, reg, log); err != nil {
+			log.Error("metrics server error", "err", err)
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("shutting down")
 
@@ -171,6 +184,7 @@ func main() {
 		log.Error("http shutdown error", "err", err)
 	}
 	grpcSrv.GracefulStop()
+	<-metricsDone
 }
 
 func runMigrations(databaseURL string) error {

@@ -17,6 +17,7 @@ type Config struct {
 	HTTPPort      int
 	APIToken      string
 	ClickHouseURL string // optional; enables GET /api/v1/runs/{id}/trace when set
+	MetricsAddr   string // Prometheus listen address; "off" disables
 }
 
 // Load reads configuration from environment variables and returns a validated Config.
@@ -27,6 +28,7 @@ type Config struct {
 //   - GRPC_PORT     (default: 50051)
 //   - HTTP_PORT     (default: 8080)
 //   - HELIX_API_TOKEN (required)
+//   - HELIX_METRICS_ADDR (default: 127.0.0.1:9464; "off" disables; unauthenticated)
 func Load() (Config, error) {
 	cfg := Config{
 		DatabaseURL: envOrDefault("DATABASE_URL", "postgres://helix:helix@localhost:5432/helix?sslmode=disable"),
@@ -34,6 +36,7 @@ func Load() (Config, error) {
 		BindAddr:    envOrDefault("BIND_ADDR", "127.0.0.1"),
 		GRPCPort:    50051,
 		HTTPPort:    8080,
+		MetricsAddr: envOrDefault("HELIX_METRICS_ADDR", "127.0.0.1:9464"),
 	}
 
 	if raw := os.Getenv("GRPC_PORT"); raw != "" {

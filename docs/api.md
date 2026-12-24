@@ -217,6 +217,37 @@ Datasets are immutable. New versions are new datasets, conventionally named `nam
 | GET | `/api/v1/workers` | List workers with pool, status, current load |
 | POST | `/api/v1/workers/{worker_id}/drain` | Mark a worker for drain. It finishes in-flight tasks and stops accepting new ones. |
 
+## Metrics (Prometheus)
+
+The orchestrator and collector each serve `GET /metrics` on their own listener, separate from the
+REST and gRPC ports. It is **unauthenticated**, so it binds loopback by default and logs a warning
+when bound elsewhere. A listener that cannot start is logged and the process keeps running.
+
+| Env var `HELIX_METRICS_ADDR` | Orchestrator | Collector |
+|---|---|---|
+| unset or empty | `127.0.0.1:9464` | `127.0.0.1:9465` |
+| `off` | disabled | disabled |
+
+Scraping from another pod needs it set explicitly, e.g. `0.0.0.0:9464` (orchestrator) or
+`0.0.0.0:9465` (collector), with access restricted by the network.
+
+Both export the Go runtime and process metrics. No metric is labelled with a task ID, run ID or
+user-supplied string.
+
+| Process | Metric | Labels |
+|---|---|---|
+| orchestrator | `helix_dispatch_publish_total` | `result` = `ok`, `error` |
+| orchestrator | `helix_dispatch_publish_duration_seconds` (histogram) | |
+| orchestrator | `helix_task_completions_total` | `status` = `succeeded`, `failed`, `other`; `disposition` = `accepted`, `superseded`, `error` |
+| orchestrator | `helix_tasks_stream_messages` (retained in `HELIX_TASKS`, acked ones included; not the backlog) | |
+| orchestrator | `helix_tasks_consumer_pending`, `_ack_pending`, `_redelivered` | `consumer` |
+| orchestrator | `helix_tasks_queue_scrape_ok` (0 when NATS cannot be read; queue gauges are then absent) | |
+| collector | `helix_collector_rows_written_total`, `_rows_dropped_total` (buffer full), `_flush_errors_total` | `table` = `spans`, `retrievals`, `llm_calls` |
+| collector | `helix_collector_buffer_depth` | `table` |
+
+"Written" means sent to ClickHouse, which inserts asynchronously. Rows lost to a failed flush show
+up in `flush_errors_total` (per batch), not in `rows_dropped_total`.
+
 ## Python SDK
 
 The SDK is the primary authoring surface. Workflow code is plain Python; decorators register it with the runtime.
