@@ -402,7 +402,12 @@ def stage_pack(
     if content:
         raise TrustError("; ".join(content[:6]))
     digest = tree_digest(files)
-    dest.mkdir(parents=True, mode=0o700)
+    # World-readable, owner-writable dir and read-only files: the verifier reads the bind mount
+    # as container root with every capability dropped (no CAP_DAC_OVERRIDE), so on a Linux
+    # daemon a 0700/0400 copy owned by the operator is unreadable inside the container. The
+    # pack is public synthetic data; the run's secrets stay in the 0600 env file beside it.
+    dest.mkdir(parents=True, mode=0o755)
+    os.chmod(dest, 0o755)
     for fname, data in files.items():
         target = dest / fname
         fd = os.open(
@@ -410,7 +415,7 @@ def stage_pack(
         )
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.chmod(target, 0o400)
+        os.chmod(target, 0o444)
     again = {f: read(dest / f, len(d)) for f, d in files.items()}
     if tree_digest(again) != digest:
         raise TrustError("staged copy differs from the verified bytes")

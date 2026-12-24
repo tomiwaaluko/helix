@@ -156,14 +156,15 @@ def test_a_reviewed_pack_stages_and_verifies_from_the_mount(repo):
     assert errors == [] and set(files) == set(canonical.PACK_FILES)
 
 
-def test_stage_copy_is_private_and_digest_bound(repo):
+def test_stage_copy_is_read_only_container_readable_and_digest_bound(repo):
     staged = stage(repo)
     for p in staged.path.iterdir():
         assert p.read_bytes() == (pack_dir(repo) / p.name).read_bytes()
         if os.name == "posix":
-            assert stat.S_IMODE(p.stat().st_mode) == 0o400
+            # Readable by a capability-less container root that does not own the files.
+            assert stat.S_IMODE(p.stat().st_mode) == 0o444
     if os.name == "posix":
-        assert stat.S_IMODE(staged.path.stat().st_mode) == 0o700
+        assert stat.S_IMODE(staged.path.stat().st_mode) == 0o755
     target = staged.path / "corpus.jsonl"
     os.chmod(target, 0o600)
     target.write_bytes(target.read_bytes() + b"x")

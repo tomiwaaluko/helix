@@ -225,8 +225,10 @@ PACK_COMMIT=<sha>`):
 3. The bytes are validated (closed manifest schema, UUIDs, eval ids, cache keys, forbidden terms,
    LF and ASCII only, digests, and every SQL statement parsed against the fixed
    `INSERT INTO <table> (<columns>)` allowlist), copied once to `.local/runs/<run id>/pack/`
-   (directory 0700, files 0400) and re-read; the run's env file then holds
-   `SANDBOX_PACK_DIR`, `SANDBOX_PACK_DIGEST` and `SANDBOX_PACK_COMMIT`. `validate_env` accepts
+   (directory 0755, files 0444, because the verifier reads the mount as a capability-less
+   container root that does not own the files and a 0700 copy is unreadable on a Linux daemon)
+   and re-read; the run's env file then holds `SANDBOX_PACK_DIR`, `SANDBOX_PACK_DIGEST` and
+   `SANDBOX_PACK_COMMIT`. `validate_env` accepts
    only this run's own staged directory.
 4. The verifier mounts that directory read-only (`type: bind`, `create_host_path: false`) and
    `seed` and `live` both repeat the no-follow allowlist and recompute the digest from the mount.

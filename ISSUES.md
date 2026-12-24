@@ -25,6 +25,26 @@
 
 ## Local sandbox
 
+### A pack restore that only Docker Desktop could read: 0700 staging vs a capability-less verifier
+
+- **Date / session:** 2026-12-24, Devin (SBX-03 hosted-runner rehearsal)
+- **Symptom:** on Linux runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, Docker 28.0.4) both demo
+  restores failed the first seed check with `/sandbox/seed: cannot list (PermissionError)`; the
+  smoke rehearsal passed. Cleanup still left no labelled resources.
+- **Root cause:** `stage_pack` wrote the run's copy as a 0700 directory with 0400 files owned by
+  the operator. The verifier runs as container root with `cap_drop: [ALL]`, so it has no
+  `CAP_DAC_OVERRIDE` and cannot read files it does not own. Docker Desktop's file sharing ignores
+  those modes, which is why it never showed up on Windows.
+- **Fix:** stage as a 0755 directory with 0444 files (`infra/sandbox/packtrust.py`). The pack is
+  public synthetic data from a reviewed commit; the run's secrets stay in the 0600 env file.
+- **Guard:** `test_stage_copy_is_read_only_container_readable_and_digest_bound` pins the modes;
+  the `sandbox-rehearsal` workflow restores the pack twice on Linux amd64 and arm64.
+- **Watch for:** any new bind mount into the verifier, edge or app containers that is created with
+  owner-only modes on the host.
+- **Also seen on the runners:** compose 2.38 renders `create_host_path: false` as `bind: {}` (the
+  render tests accept both), and `minio/minio` no longer exists on Docker Hub (pull denied, Hub
+  API 404); the lean sandbox does not start MinIO.
+
 ### A guard that audits nothing passes: failed or empty render, and an unbound marker path
 
 - **Date / session:** 2026-12-19, Devin (SBX-03 guard fixes)
