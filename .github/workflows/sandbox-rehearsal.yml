@@ -14,6 +14,7 @@ on:
       - "infra/sandbox/**"
       - "infra/compose/**"
       - "migrations/**"
+      - "infra/oci/**"
       - "scripts/sandbox_footprint.py"
       - ".github/workflows/sandbox-rehearsal.yml"
   workflow_dispatch:
@@ -69,30 +70,42 @@ jobs:
           $PYTHON -m pip install --quiet pytest
           $PYTHON -m pytest infra/sandbox -q
           $PYTHON infra/sandbox/verify.py static
+          $PYTHON -m pytest infra/oci -q
 
       - name: Image availability (${{ matrix.arch }})
         run: |
-          # Every image of both compose files (all profiles, including MinIO) and the build bases.
-          images="postgres:15 nats:2.10-alpine clickhouse/clickhouse-server:24.3 qdrant/qdrant:v1.12.0
-            redis:7 minio/minio:RELEASE.2024-06-13T22-53-53Z alpine:3.22 nginx:1.30-alpine
-            alpine/openssl:3.5.4 golang:1.25-alpine3.22 node:20-alpine3.22 python:3.12-slim-bookworm"
+          # Every image of both compose files (all profiles) and the build bases. The ones the
+          # lean sandbox starts, and the build bases, must exist for this arch. qdrant, redis
+          # and MinIO are profile-gated off in the sandbox: they are recorded, not required.
+          # MinIO is also tried from quay.io because the Docker Hub repository is gone.
+          required="postgres:15 nats:2.10-alpine clickhouse/clickhouse-server:24.3 alpine:3.22
+            nginx:1.30-alpine alpine/openssl:3.5.4 golang:1.25-alpine3.22 node:20-alpine3.22
+            python:3.12-slim-bookworm"
+          optional="qdrant/qdrant:v1.12.0 redis:7 minio/minio:RELEASE.2024-06-13T22-53-53Z
+            quay.io/minio/minio:RELEASE.2024-06-13T22-53-53Z"
           missing=0
           echo "[" > out/images.json
           first=1
-          for img in $images; do
+          pull_one() {
+            local img="$1" need="$2" arch size status
             if docker pull --quiet --platform "linux/${{ matrix.arch }}" "$img" >/dev/null 2>out/pull.err; then
               arch="$(docker image inspect --format '{{.Architecture}}' "$img")"
               size="$(docker image inspect --format '{{.Size}}' "$img")"
               status=ok
-              [ "$arch" = "${{ matrix.arch }}" ] || { status="wrong-arch:$arch"; missing=1; }
+              [ "$arch" = "${{ matrix.arch }}" ] || status="wrong-arch:$arch"
             else
-              arch=none; size=0; status="pull-failed:$(head -c 200 out/pull.err | tr '\n"' '  ')"; missing=1
+              arch=none; size=0; status="pull-failed:$(head -c 160 out/pull.err | tr '\n"' '  ')"
             fi
+            if [ "$status" != ok ] && [ "$need" = required ]; then missing=1; fi
             [ "$first" = 1 ] || echo "," >> out/images.json
             first=0
-            printf '{"image":"%s","arch":"%s","size":%s,"status":"%s"}\n' "$img" "$arch" "$size" "$status" >> out/images.json
-            printf '%-45s %-6s %6s MiB %s\n' "$img" "$arch" "$((size / 1048576))" "$status" | tee -a out/images.txt
-          done
+            printf '{"image":"%s","need":"%s","arch":"%s","size":%s,"status":"%s"}\n' \
+              "$img" "$need" "$arch" "$size" "$status" >> out/images.json
+            printf '%-50s %-8s %-6s %6s MiB %s\n' "$img" "$need" "$arch" "$((size / 1048576))" "$status" \
+              | tee -a out/images.txt
+          }
+          for img in $required; do pull_one "$img" required; done
+          for img in $optional; do pull_one "$img" optional; done
           echo "]" >> out/images.json
           exit "$missing"
 
@@ -112,7 +125,7 @@ jobs:
             $PYTHON - "$img" "$arch" "$size" <<'EOF'
           import json, sys
           rows = json.load(open("out/images.json"))
-          rows.append({"image": sys.argv[1], "arch": sys.argv[2], "size": int(sys.argv[3]), "status": "built"})
+          rows.append({"image": sys.argv[1], "need": "required", "arch": sys.argv[2], "size": int(sys.argv[3]), "status": "built"})
           json.dump(rows, open("out/images.json", "w"), indent=1)
           EOF
           done

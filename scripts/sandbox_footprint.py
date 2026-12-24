@@ -128,7 +128,14 @@ def summary(samples: Path, images: Path, out: Path) -> int:
         )
         // mib,
         "images": image_rows,
-        "images_total_mib": sum(int(i.get("size", 0)) for i in image_rows) // mib,
+        "images_required_mib": sum(
+            int(i.get("size", 0)) for i in image_rows if i.get("need") != "optional"
+        )
+        // mib,
+        "images_optional_mib": sum(
+            int(i.get("size", 0)) for i in image_rows if i.get("need") == "optional"
+        )
+        // mib,
     }
     out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

@@ -1,0 +1,43 @@
+#cloud-config
+# Helix sandbox VM (SBX-05). Ubuntu 24.04 aarch64 on VM.Standard.A1.Flex (Always Free).
+# Key-only SSH for the default `ubuntu` user, host firewall matching the VCN security list,
+# Docker Engine and Compose v2 from the Ubuntu archive, automatic security updates.
+# No Helix service is started here: the operator runs the sandbox over SSH (SBX-04/06).
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - python3.12
+  - git
+  - ufw
+  - unattended-upgrades
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-helix-sandbox.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      PubkeyAuthentication yes
+      AllowUsers ubuntu
+      MaxAuthTries 3
+      X11Forwarding no
+      AllowAgentForwarding no
+      # The operator path (SBX-04) needs local forwards to the sandbox namespace only.
+      AllowTcpForwarding local
+      GatewayPorts no
+  - path: /etc/docker/daemon.json
+    permissions: "0644"
+    content: |
+      {"log-driver": "local", "log-opts": {"max-size": "20m", "max-file": "3"}, "live-restore": true}
+runcmd:
+  - [systemctl, restart, ssh]
+  - [ufw, default, deny, incoming]
+  - [ufw, default, allow, outgoing]
+  - [ufw, allow, from, "__OPERATOR_CIDR__", to, any, port, "22", proto, tcp]
+  - [sh, -c, 'if [ "__PUBLIC_WEB__" = 1 ]; then ufw allow 80/tcp; ufw allow 443/tcp; fi']
+  - [ufw, --force, enable]
+  - [usermod, -aG, docker, ubuntu]
+  - [systemctl, enable, --now, docker]
+  - [systemctl, enable, --now, unattended-upgrades]
