@@ -49,8 +49,13 @@ probe() {
   kubectl run "$name" -n "$NS" --image=busybox:1.36 --restart=Never \
     --labels="app.kubernetes.io/name=helix,app.kubernetes.io/instance=$REL,app.kubernetes.io/component=$component" \
     --command -- sh -c "nc -z -w 5 $target $port" >/dev/null
-  kubectl wait -n "$NS" --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=60s >/dev/null 2>&1 \
-    && echo open || echo closed
+  local phase="" i
+  for i in $(seq 1 60); do
+    phase=$(kubectl get pod -n "$NS" "$name" -o jsonpath='{.status.phase}')
+    [[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+    sleep 1
+  done
+  [[ "$phase" == Succeeded ]] && echo open || echo closed
   kubectl delete pod -n "$NS" "$name" --wait=false >/dev/null
 }
 [[ $(probe np-worker-redis worker "$REL-redis" 6379) == open ]] && pass "worker label reaches redis" || bad "worker label reaches redis"
@@ -94,7 +99,7 @@ redis_url=$(secret REDIS_URL | local_url)
 export KIND_NATS_ORCHESTRATOR_URL=$orch_url KIND_NATS_WORKER_URL=$worker_url
 export KIND_NATS_ANON_URL=nats://127.0.0.1:4222
 export KIND_NATS_WRONG_URL=nats://worker:wrong-password@127.0.0.1:4222
-go test -tags kindsmoke ./internal/dispatch/ -run '^TestKind_' -count=1 -v || fail=1
+go test -tags kindsmoke ./internal/dispatch/ -run '^TestKind_' -count=1 -timeout 120s -v || fail=1
 
 export NATS_URL=$worker_url REDIS_URL=$redis_url
 export KIND_REDIS_ANON_URL=redis://127.0.0.1:6379/0
@@ -104,7 +109,7 @@ S3_ACCESS_KEY=$(secret S3_ACCESS_KEY)
 S3_SECRET_KEY=$(secret S3_SECRET_KEY)
 KIND_MINIO_ROOT_USER=$(secret MINIO_ROOT_USER)
 export S3_ACCESS_KEY S3_SECRET_KEY KIND_MINIO_ROOT_USER
-PYTHONPATH=worker python infra/helm/ci/smoke_clients.py || fail=1
+timeout 300 env PYTHONPATH=worker python -u infra/helm/ci/smoke_clients.py || fail=1
 kill $(jobs -p) 2>/dev/null || true
 echo "::endgroup::"
 
@@ -128,6 +133,7 @@ if [[ $fail != 0 ]]; then
     kubectl logs -n "$NS" "$p" --all-containers --tail=50 | grep -v -i password || true
   done
   kubectl get events -n "$NS" --sort-by=.lastTimestamp | tail -40 || true
+  tail -n 20 /tmp/pf-*.log || true
   echo "::endgroup::"
   echo "kind smoke: FAILED"
   exit 1

@@ -54,7 +54,7 @@ async def nats_checks() -> None:
     async def on_error(e: Exception) -> None:
         errors.append(e)
 
-    nc = await nats.connect(url, error_cb=on_error, max_reconnect_attempts=0)
+    nc = await nats.connect(url, error_cb=on_error, allow_reconnect=False, connect_timeout=5)
     js = nc.jetstream()
     # The orchestrator smoke test published one envelope to the research pool.
     sub = await js.subscribe("helix.tasks.dispatch.research", durable="worker-research")
@@ -81,7 +81,7 @@ async def nats_checks() -> None:
 
     try:
         anon = await nats.connect(
-            os.environ["KIND_NATS_ANON_URL"], max_reconnect_attempts=0, allow_reconnect=False
+            os.environ["KIND_NATS_ANON_URL"], allow_reconnect=False, connect_timeout=5
         )
     except Exception as e:  # nats-py raises the server's -ERR as a generic error
         refused = "authorization" in str(e).lower() or isinstance(e, nats.errors.NoServersError)
@@ -148,8 +148,9 @@ async def minio_checks() -> None:
 
 async def main() -> int:
     for name, fn in (("nats", nats_checks), ("redis", redis_checks), ("minio", minio_checks)):
+        print(f"--- {name}", flush=True)
         try:
-            await fn()
+            await asyncio.wait_for(fn(), timeout=90)
         except Exception as e:  # report and keep going so one run shows every red
             check(False, f"{name} checks raised {type(e).__name__}: {e}")
     print(f"{len(failures)} failure(s)")

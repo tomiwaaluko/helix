@@ -285,6 +285,46 @@
 
 ## Environment & tooling
 
+### MinIO images are gone from Docker Hub
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `docker compose up` and the kind install fail with `pull access denied for
+  minio/minio, repository does not exist`. The chart's `minio/minio:latest` and compose's pinned
+  `minio/minio:RELEASE.2024-06-13T22-53-53Z` both stopped pulling. `minio/mc` is gone too.
+- **Root cause:** MinIO no longer publishes community images on Docker Hub. Anonymous pulls from
+  quay.io also failed when probed.
+- **Fix:** chart and compose use `cgr.dev/chainguard/minio:latest` and
+  `cgr.dev/chainguard/minio-client:latest-dev`. The `-dev` variant has a shell, which the setup
+  scripts need. Chainguard's free tier only has moving tags. The plain image has no `mc` either,
+  so compose dropped the MinIO healthcheck: `minio-init` waits with `mc ready` instead.
+- **Guard:** the `compose-auth` and `helm-kind` jobs in `.github/workflows/helm-lint.yml` pull
+  both images.
+- **Watch for:** a Chainguard tag that stops pulling or changes behaviour (e.g. `mc admin`
+  syntax). For production, pin by digest or mirror the images.
+
+### `mc admin user info | grep <policy>` always matches
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the scoped MinIO user existed but every call returned `AccessDenied`, even
+  ListBuckets.
+- **Root cause:** the setup scripts attached the policy only when `mc admin user info` did not
+  mention `helix-app`. The user is also named `helix-app`, so the grep always matched and the
+  attach never ran.
+- **Fix:** always run `mc admin policy attach`. It fails when the policy is already attached, so
+  that case falls back to checking `"policyName": "helix-app"` in the `--json` output.
+- **Guard:** `infra/helm/ci/smoke_clients.py` (helm-kind) and `mc ls app/helix-blobs`
+  (compose-auth).
+
+### `! cmd` never fails a GitHub Actions step
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** a negative check written as `! cmd` passed even when `cmd` succeeded.
+- **Root cause:** `bash -e` does not exit on a pipeline negated with `!`, so only a final `! cmd`
+  can fail the step.
+- **Fix:** CI uses `must_fail() { if "$@"; then exit 1; fi; }`, or `if ...; then exit 1; fi` for
+  pipelines.
+- **Watch for:** any new `! ...` line in workflow `run:` blocks.
+
 ### Windows host: `go test` binaries are intermittently blocked, and golang-migrate rejects `file://C:\...`
 
 - **Date / session:** 2026-12-19, Devin (S1.4)
