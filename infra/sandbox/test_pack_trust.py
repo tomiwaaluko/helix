@@ -566,12 +566,19 @@ def seed_mount(cfg: dict):
     return next(m for m in cfg["services"]["verifier"]["volumes"] if m["target"] == "/sandbox/seed")
 
 
+def no_host_path_creation(mount: dict) -> bool:
+    # Compose 2.38 keeps create_host_path as a plain omitempty bool, so `false` renders as
+    # `bind: {}`; later versions render it explicitly. Either way the value must be false.
+    return mount["bind"].get("create_host_path", False) is False
+
+
 @needs_docker
 def test_smoke_default_unchanged():
     cfg, _ = render({})
     mount = seed_mount(cfg)
     assert Path(mount["source"]).resolve() == (HERE / "seed").resolve()
-    assert mount["read_only"] is True and mount["bind"] == {"create_host_path": False}
+    assert mount["read_only"] is True and no_host_path_creation(mount)
+    assert set(mount["bind"]) <= {"create_host_path"}
     assert cfg["services"]["verifier"]["environment"]["SANDBOX_PACK_DIGEST"] == ""
     assert all("pull_policy" not in s for s in cfg["services"].values())
     assert any("build" in s for s in cfg["services"].values())
@@ -600,7 +607,7 @@ def test_a_pack_run_mounts_exactly_its_staged_copy_read_only():
     assert Path(mount["source"]).parts[-5:] == (".local", "runs", rid, "pack") or Path(
         mount["source"]
     ).parts[-4:] == (".local", "runs", rid, "pack")
-    assert mount["read_only"] is True and mount["bind"]["create_host_path"] is False
+    assert mount["read_only"] is True and no_host_path_creation(mount)
     assert cfg["services"]["verifier"]["environment"]["SANDBOX_PACK_DIGEST"] == "a" * 64
 
 

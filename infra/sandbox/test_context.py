@@ -40,7 +40,7 @@ HAS_GIT = shutil.which("git") is not None
         ".env",
         "worker/helix/anything.py",
         "data/corpus.jsonl",
-        "evals/datasets/hotpotqa_dev_holdout_500.jsonl",
+        "evals/datasets/any_split.jsonl",
         ".git/HEAD",
     ],
 )

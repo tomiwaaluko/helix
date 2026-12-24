@@ -160,6 +160,7 @@ jobs:
       - name: Footprint
         if: ${{ !cancelled() }}
         run: |
+          [ -s out/samples.jsonl ] || { echo "no footprint samples (the rehearsal step did not run)"; exit 0; }
           $PYTHON scripts/sandbox_footprint.py summary --samples out/samples.jsonl \
             --images out/images.json --out out/footprint.json
           {

@@ -316,7 +316,7 @@ def test_pack_scan_flags_holdout_and_secrets(tmp_path):
     (pack / "postgres.sql").write_text("select 1;")
     (pack / "clickhouse.sql").write_text("select 1;")
     assert audit.scan_pack(pack) == []
-    (pack / "postgres.sql").write_text("-- from hotpotqa_dev_holdout_500.jsonl\nselect 1;")
+    (pack / "postgres.sql").write_text("-- from the holdout split\nselect 1;")
     assert any("holdout" in e for e in audit.scan_pack(pack))
     (pack / "postgres.sql").write_text("select 'Bearer abc.def';")
     assert audit.scan_pack(pack)
