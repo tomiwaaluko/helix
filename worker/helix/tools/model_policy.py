@@ -684,6 +684,14 @@ def apply_embedder_checkpoint(model: Any, checkpoint: ValidatedCheckpoint) -> No
         raise CheckpointRefused(f"the checkpoint has no {EMBEDDER_WEIGHTS}")
     state = load_safetensors(data)
     target = _transformer_module(model)
+    expected = target.state_dict()
+    if set(state) != set(expected):
+        missing = sorted(set(expected) - set(state))[:5]
+        extra = sorted(set(state) - set(expected))[:5]
+        raise CheckpointRefused(f"checkpoint tensor names differ: missing {missing}, extra {extra}")
+    for key, tensor in state.items():
+        if tensor.shape != expected[key].shape or tensor.dtype != expected[key].dtype:
+            raise CheckpointRefused(f"checkpoint tensor {key!r} has the wrong shape or dtype")
     try:
         target.load_state_dict(state, strict=True)
     except RuntimeError as exc:

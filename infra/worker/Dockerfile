@@ -19,7 +19,8 @@ COPY worker/requirements/linux-cpu.txt /tmp/linux-cpu.txt
 # The PyTorch CPU index only serves the +cpu torch wheel; every file is checked by hash.
 RUN python -m venv /opt/helix/venv \
  && /opt/helix/venv/bin/pip install --no-deps --require-hashes --only-binary=:all: \
-      --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/linux-cpu.txt
+      --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cpu \
+      -r /tmp/linux-cpu.txt
 
 FROM ${PYTHON_IMAGE} AS models
 COPY infra/worker/worker_models.py infra/worker/models.lock.json /tmp/
