@@ -18,8 +18,8 @@
   job's `error` is `incomplete result: <code>`, and a readable raw outcome is kept. Worker metrics
   are kept only when the whole output is well-typed, and then a `reason` the worker sent moves to
   `metrics.worker_reason`. An explicit `null` `before_recall` or `after_recall` is malformed, not
-  zero. The outcome is read once,
-  from the exact `outcome` key (case-variant keys such as `Outcome` are ignored), and sets the
+  zero. The outcome is read once, from
+  the exact `outcome` key (case-variant keys such as `Outcome` are ignored), and sets the
   status, raw outcome, metrics and promotion together. `config`, `gate`, `paired` and `deltas` stay
   opaque: any valid JSON is stored as sent, except that a `null` or absent `config` is stored as
   `{}`. Invalid JSON is rejected by the JSONB `tasks.output`

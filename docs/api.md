@@ -168,9 +168,9 @@ For an incomplete result whose object is still well-typed (`missing_outcome`,
 the worker sent moves to `metrics.worker_reason`. A valid result keeps the worker's reason in
 `metrics.reason`. A task reported `failed` fails both jobs
 without reading the output. Every `failed` embedding job from these paths records
-`metrics.reached_evaluating`, true when its stored status before the write was `evaluating`. A
-A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`. A
-status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
+`metrics.reached_evaluating`, true when its stored status before the write was `evaluating`.
+A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`.
+A status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
 completion, a cancelled job and a job already finalized are left unchanged. That write follows the
 completion's commit, so if it fails the task is complete and the jobs stay in flight (logged);
 recovery is S5.2.
