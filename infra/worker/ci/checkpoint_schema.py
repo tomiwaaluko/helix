@@ -39,7 +39,11 @@ def describe_dir(root: Path) -> dict[str, Any]:
         entry: dict[str, Any] = {"kind": kind}
         if kind == "json":
             doc = json.loads(path.read_text(encoding="utf-8"))
-            entry["keys"] = {k: _TYPE_NAMES[type(v)] for k, v in sorted(doc.items())}
+            if isinstance(doc, dict):
+                entry["keys"] = {k: _TYPE_NAMES[type(v)] for k, v in sorted(doc.items())}
+            else:
+                entry["top"] = _TYPE_NAMES[type(doc)]
+                entry["items"] = doc
         out[rel] = entry
     return out
 
