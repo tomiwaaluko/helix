@@ -42,7 +42,7 @@ func TestURLError(t *testing.T) {
 
 func TestURLErrorRealParseError(t *testing.T) {
 	raw := "clickhouse://u:" + marker + "@127.0.0.1:notaport/default"
-	_, err := url.Parse(raw)
+	_, err := url.Parse(raw) //nolint:staticcheck // SA1007: the URL is invalid on purpose
 	if err == nil || !strings.Contains(err.Error(), marker) {
 		t.Fatalf("precondition: url.Parse should quote the input, got %v", err)
 	}
