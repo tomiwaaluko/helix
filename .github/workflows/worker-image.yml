@@ -1,0 +1,139 @@
+name: worker-image
+
+# Builds the CPU worker image (infra/worker/Dockerfile) from tracked files only, then proves in
+# the built image, with no network: the image layout and the strict-policy marker, the offline
+# startup check, and that trained weights survive a save and a strict reload. Publishes to
+# ghcr.io/tomiwaaluko/helix-worker (the chart's worker.image.repository) only from master pushes
+# and version tags, after those checks pass. Third-party actions are pinned by commit SHA.
+
+on:
+  pull_request:
+    paths:
+      - "worker/**"
+      - "infra/worker/**"
+      - ".github/workflows/worker-image.yml"
+  push:
+    branches: [master]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: worker-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: helix-worker:ci
+  CONTEXT: ${{ github.workspace }}/../worker-image-context
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Tracked-files-only build context
+        run: |
+          mkdir -p "$CONTEXT"
+          git archive --format=tar HEAD | tar -x -C "$CONTEXT"
+          test -z "$(git -C "$GITHUB_WORKSPACE" ls-files --others --exclude-standard)"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ env.CONTEXT }}
+          file: ${{ env.CONTEXT }}/infra/worker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha,scope=worker-image
+          cache-to: type=gha,scope=worker-image,mode=max
+      - name: Image layout and policy marker
+        run: |
+          run() { docker run --rm --network none --entrypoint "$1" "$IMAGE" "${@:2}"; }
+          uid=$(run id -u); echo "worker uid $uid"; test "$uid" -ne 0
+          run stat -c '%n %u %a %h %F' / /opt /opt/helix /opt/helix/policy /opt/helix/policy/strict
+          test "$(run cat /opt/helix/policy/strict)" = "image-strict-v1"
+          test "$(run stat -c '%u %a %h %F' /opt/helix/policy/strict)" = "0 644 1 regular file"
+          for d in / /opt /opt/helix /opt/helix/policy; do
+            test "$(run stat -c '%u' "$d")" = 0
+            test $(( 0$(run stat -c '%a' "$d") & 022 )) -eq 0
+          done
+          test -z "$(run find /opt/helix ! -user 0 -print -quit)"
+          test -z "$(run find /opt/helix ! -type l -perm /022 -print -quit)"
+          for f in /opt/helix/policy/strict /opt/helix/models/x /opt/helix/hf-modules/x; do
+            if run touch "$f"; then echo "worker can write $f"; exit 1; fi
+          done
+          test -z "$(run find / -xdev \( -name pytorch_model.bin -o -name '*.onnx' \) -print -quit)"
+          run python -m helix.worker --help >/dev/null
+      - name: Offline startup check (no network)
+        run: |
+          docker run --rm --network none --entrypoint python "$IMAGE" \
+            -m helix.worker.startup_check --verify-bytes
+      - name: Trained weights survive save and strict reload (no network)
+        run: |
+          docker volume create helix-ci-models
+          status=0
+          docker run --rm --network none -v helix-ci-models:/models \
+            -v "$GITHUB_WORKSPACE/infra/worker/ci:/ci:ro" --entrypoint python "$IMAGE" \
+            /ci/checkpoint_roundtrip.py --report /models/report.json || status=$?
+          docker run --rm -v helix-ci-models:/models --entrypoint cat "$IMAGE" \
+            /models/report.json > "$RUNNER_TEMP/checkpoint-report.json" || true
+          exit $status
+      - name: Upload checkpoint report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checkpoint-report
+          path: ${{ runner.temp }}/checkpoint-report.json
+          if-no-files-found: warn
+
+  publish:
+    needs: build-and-verify
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Tracked-files-only build context
+        run: |
+          mkdir -p "$CONTEXT"
+          git archive --format=tar HEAD | tar -x -C "$CONTEXT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/tomiwaaluko/helix-worker
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+      # Same context, Dockerfile and cache as the verified build, so the layers are the ones the
+      # checks above ran against.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ env.CONTEXT }}
+          file: ${{ env.CONTEXT }}/infra/worker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=worker-image

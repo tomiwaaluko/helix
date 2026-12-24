@@ -652,3 +652,39 @@ def load_model[M](
         assert apply_checkpoint is not None
         apply_checkpoint(model, checkpoint)
     return model
+
+
+# --- applying a validated checkpoint ------------------------------------------------------------
+
+EMBEDDER_WEIGHTS = "model.safetensors"
+
+
+def _transformer_module(model: Any) -> Any:
+    """The Hugging Face module inside a SentenceTransformer's first (Transformer) module."""
+    first = model[0]
+    inner = getattr(first, "auto_model", None)
+    if inner is None:
+        inner = getattr(first, "model", None)
+    if inner is None:
+        raise CheckpointRefused("the baked embedder has no transformer module to load into")
+    return inner
+
+
+def apply_embedder_checkpoint(model: Any, checkpoint: ValidatedCheckpoint) -> None:
+    """Load the validated tensor bytes into the baked embedder, every key or nothing.
+
+    The tensors are parsed from the very bytes the schema validated (no path is reopened) and
+    loaded with ``strict=True``: a missing, extra or misshapen tensor raises instead of leaving
+    base weights in place (the silent no-op the Nomic loader's own ``strict=False`` allows).
+    """
+    from safetensors.torch import load as load_safetensors
+
+    data = checkpoint.files.get(EMBEDDER_WEIGHTS)
+    if data is None:
+        raise CheckpointRefused(f"the checkpoint has no {EMBEDDER_WEIGHTS}")
+    state = load_safetensors(data)
+    target = _transformer_module(model)
+    try:
+        target.load_state_dict(state, strict=True)
+    except RuntimeError as exc:
+        raise CheckpointRefused(f"checkpoint tensors do not fit the baked embedder: {exc}") from exc
