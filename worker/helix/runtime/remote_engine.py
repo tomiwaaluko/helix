@@ -18,6 +18,7 @@ Usage (via ``make worker`` / ``python -m helix.worker``):
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import time
@@ -25,8 +26,10 @@ import uuid
 from collections.abc import Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import grpc
 import nats
@@ -82,6 +85,69 @@ async def emit_task_checkpoint(phase: str) -> None:
         logger.debug("emit_task_checkpoint: gRPC call failed (non-fatal)", exc_info=True)
 
 
+def _with_bearer(details: grpc.aio.ClientCallDetails, token: str) -> grpc.aio.ClientCallDetails:
+    metadata = grpc.aio.Metadata(*(details.metadata or ()), ("authorization", f"Bearer {token}"))
+    return details._replace(metadata=metadata)
+
+
+class _UnaryAuth(grpc.aio.UnaryUnaryClientInterceptor):
+    def __init__(self, token: str) -> None:
+        self._token = token
+
+    async def intercept_unary_unary(
+        self,
+        continuation: Callable[..., Any],
+        client_call_details: grpc.aio.ClientCallDetails,
+        request: Any,
+    ) -> Any:
+        return await continuation(_with_bearer(client_call_details, self._token), request)
+
+
+# grpc.aio files an interceptor under one call type only, hence two classes.
+class _StreamAuth(grpc.aio.StreamStreamClientInterceptor):
+    def __init__(self, token: str) -> None:
+        self._token = token
+
+    async def intercept_stream_stream(
+        self,
+        continuation: Callable[..., Any],
+        client_call_details: grpc.aio.ClientCallDetails,
+        request_iterator: Any,
+    ) -> Any:
+        return await continuation(_with_bearer(client_call_details, self._token), request_iterator)
+
+
+def _is_loopback(target: str) -> bool:
+    host = urlsplit(f"//{target}").hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _build_channel(
+    orchestrator_url: str, token: str | None, tls_ca_file: str | None
+) -> grpc.aio.Channel:
+    """Open the orchestrator channel: TLS for grpcs://, bearer metadata when a token is set."""
+    secure = orchestrator_url.startswith("grpcs://")
+    target = orchestrator_url.removeprefix("grpc://").removeprefix("grpcs://")
+    if tls_ca_file and not secure:
+        raise ValueError("HELIX_GRPC_TLS_CA_FILE requires a grpcs:// orchestrator URL")
+    if not token and not _is_loopback(target):
+        raise ValueError("HELIX_GRPC_TOKEN is required when the orchestrator is not on loopback")
+    interceptors = [_UnaryAuth(token), _StreamAuth(token)] if token else []
+    if not secure:
+        return grpc.aio.insecure_channel(target, interceptors=interceptors)
+    roots = Path(tls_ca_file).read_bytes() if tls_ca_file else None
+    return grpc.aio.secure_channel(
+        target,
+        grpc.ssl_channel_credentials(root_certificates=roots),
+        interceptors=interceptors,
+    )
+
+
 class RemoteEngine:
     """Manages the gRPC + NATS worker lifecycle."""
 
@@ -92,10 +158,12 @@ class RemoteEngine:
         nats_url: str,
         pool: str,
         redis: Redis | None = None,
+        grpc_token: str | None = None,
+        tls_ca_file: str | None = None,
     ) -> None:
-        # Strip scheme for gRPC target
-        grpc_target = orchestrator_url.removeprefix("grpc://").removeprefix("grpcs://")
-        self._grpc_target = grpc_target
+        self._orchestrator_url = orchestrator_url
+        self._grpc_token = grpc_token
+        self._tls_ca_file = tls_ca_file
         self._nats_url = nats_url
         self._pool = pool
         self._workflows: dict[str, WorkflowHandler] = {}
@@ -125,7 +193,7 @@ class RemoteEngine:
         await self._disconnect()
 
     async def _connect(self) -> None:
-        self._channel = grpc.aio.insecure_channel(self._grpc_target)
+        self._channel = _build_channel(self._orchestrator_url, self._grpc_token, self._tls_ca_file)
         self._stub = orchestrator_pb2_grpc.OrchestratorStub(self._channel)
 
         resp = await self._stub.RegisterWorker(

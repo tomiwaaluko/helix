@@ -129,7 +129,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	grpcSrv := grpc.NewServer()
+	grpcOpts, err := grpcserver.ServerOptions(grpcserver.ServerConfig{
+		Token:           cfg.GRPCToken,
+		TLSCertFile:     cfg.GRPCTLSCertFile,
+		TLSKeyFile:      cfg.GRPCTLSKeyFile,
+		MaxRecvMsgBytes: cfg.GRPCMaxRecvMsgBytes,
+	})
+	if err != nil {
+		log.Error("grpc server options", "err", err)
+		os.Exit(1)
+	}
+	tlsEnabled := cfg.GRPCTLSCertFile != ""
+	log.Info("grpc security", "auth_enabled", cfg.GRPCToken != "", "tls_enabled", tlsEnabled)
+	if cfg.GRPCToken != "" && !tlsEnabled && !cfg.BindsLoopback() {
+		log.Warn("grpc token sent in plaintext; set HELIX_GRPC_TLS_CERT_FILE/KEY_FILE")
+	}
+
+	grpcSrv := grpc.NewServer(grpcOpts...)
 	grpcHandler := grpcserver.NewServer(pg, nc, log)
 	if fjs != nil {
 		grpcHandler = grpcHandler.WithFinetuneJobs(fjs)

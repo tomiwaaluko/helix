@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
+  `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
+  (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, `grpcs://` plus `HELIX_GRPC_TLS_CA_FILE` on the worker).
+  Behaviour change: the orchestrator no longer starts on a non-loopback `BIND_ADDR` without the
+  token, and workers need it to reach a non-loopback orchestrator, so set it on both sides before
+  upgrading (Helm: `secrets.grpcToken`). Received messages are capped at
+  `HELIX_GRPC_MAX_RECV_MSG_BYTES` (4 MiB), and `CompleteTask` accepts only `succeeded` or `failed`.
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

@@ -154,6 +154,9 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 	if r == nil {
 		return nil, status.Error(codes.InvalidArgument, "result is required")
 	}
+	if err := validateReportedStatus(r.GetStatus()); err != nil {
+		return nil, err
+	}
 
 	storeResult := store.TaskResult{
 		TaskID:        r.GetTaskId(),
