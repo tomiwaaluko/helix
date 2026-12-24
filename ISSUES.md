@@ -35,7 +35,12 @@
 - **Fix:** pull consumer with ack after `CompleteTask`, `in_progress` while running, and a
   short refreshed Redis claim (`worker/helix/runtime/remote_engine.py`, `idempotency.py`).
   `finetune_job` is at-most-once (acked before running), because a re-run overwrites the artifact
-  a promoted collection points at. Report failures retry the report only, by gRPC code.
+  a promoted collection points at. Report failures retry the report only, by gRPC code;
+  `INTERNAL` is capped because the orchestrator returns it for results it can never store. A lost
+  at-most-once result is logged as `UNREPORTED` to reconcile by hand (durable recovery is S5.2).
+- **Rollback warning:** a pre-S5.1 worker (rollback, or an old pod restarting mid-rollout)
+  recreates the push consumer `worker-{pool}` and replays the pool's whole history. Stop or drain
+  first; the next new worker deletes it. The Helm worker Deployments use `Recreate`.
 - **Open limit:** deleting `worker-{pool}-pull` on a live stream re-creates it with
   `DeliverPolicy.ALL` and replays the pool's history, `finetune_job` included (the "done" claim
   lasts 10 minutes). A fix needs orchestrator-side state or different stream retention

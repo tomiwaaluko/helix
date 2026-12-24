@@ -6,10 +6,15 @@
   up to `HELIX_NATS_MAX_DELIVER` (5) with `HELIX_NATS_ACK_WAIT_S` (30). `finetune_job` is instead
   **at-most-once**: acked before it runs, so a crash or restart leaves it unfinished, with no
   automatic retry until leases exist. A failed report is retried on its own and never re-runs the
-  handler: transient and auth codes back off (up to 30s) indefinitely, auth failures also pause
-  fetching, an oversized result is reported as `failed`, and other codes drop the message, leaving
-  the task unfinished. Upgrade: **stop old workers before starting new ones.** The new consumer
+  handler: `UNAVAILABLE`, `DEADLINE_EXCEEDED` and auth codes back off (up to 30s) indefinitely, auth
+  failures also pause fetching; `INTERNAL`, `UNKNOWN`, `ABORTED` and `CANCELLED` give up after 5
+  failures. Those, and an oversized result, are resent once as `failed`; if that or any other code
+  is rejected the message is dropped, leaving the task unfinished. A lost `finetune_job` result is
+  logged (`UNREPORTED at-most-once result`) to reconcile by hand; durable recovery is S5.2.
+  The Helm worker Deployments now use the `Recreate` strategy. Upgrade: **stop old workers before starting new ones.** The new consumer
   resumes after the old `worker-{pool}` ack floor, then deletes that consumer.
+  **Rollback warning:** a pre-S5.1 worker recreates `worker-{pool}` and replays the pool's whole
+  history. Stop or drain before rolling back; the next new worker deletes that consumer.
   Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history,
   `finetune_job` included. No proto, schema or orchestrator change.
 

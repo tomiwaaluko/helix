@@ -92,9 +92,9 @@ Worker lifecycle:
 
 Workers are killable at any point. The message is acked only after `CompleteTask` returns, and `in_progress` keeps it alive while the handler runs. If a worker dies mid-task, NATS redelivers the unacked message after `ack_wait` (default 30s), at most `max_deliver` times (default 5). Handlers therefore run at least once; the orchestrator deduplicates by `(task_id, attempt_number)`.
 
-`finetune_job` is the exception: it is acked before it runs (at-most-once), because a re-run would overwrite its artifact. A killed job is not retried until task leases exist.
+`finetune_job` is the exception: it is acked before it runs (at-most-once), because a re-run would overwrite its artifact. A killed job is not retried until task leases exist. A result it cannot report is logged as `UNREPORTED at-most-once result` to reconcile by hand; durable recovery is S5.2.
 
-A failed report never re-runs the handler. Transient codes (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `UNKNOWN`, `ABORTED`, `CANCELLED`) retry with backoff capped at 30s; `UNAUTHENTICATED` and `PERMISSION_DENIED` do the same and pause fetching; `RESOURCE_EXHAUSTED` is retried once as a small `failed` result; any other code drops the message and the task stays unfinished. Only a shutdown with an unreported result hands the task back to run again.
+A failed report never re-runs the handler. `UNAVAILABLE` and `DEADLINE_EXCEEDED` retry with backoff capped at 30s; `UNAUTHENTICATED` and `PERMISSION_DENIED` do the same and pause fetching. `INTERNAL`, `UNKNOWN`, `ABORTED` and `CANCELLED` are retried 5 times. After that, or on `RESOURCE_EXHAUSTED`, the result is resent once as a small `failed` one. If that is rejected, or on any other code, the message is dropped and the task stays unfinished. Only a shutdown with an unreported result hands the task back to run again.
 
 Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history on re-creation.
 

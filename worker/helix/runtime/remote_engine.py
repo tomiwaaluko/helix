@@ -34,6 +34,7 @@ from collections.abc import Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, auto
+from functools import partial
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
@@ -65,12 +66,15 @@ _STREAM_NOT_FOUND = 10059
 _REPORT_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)  # the last one repeats
 _REPORT_TIMEOUT_S = 30.0
 _ACK_SYNC_TIMEOUT_S = 5.0
+_CAPPED_RETRIES = 5
+_LOGGED_RESULT_CHARS = 4096
 
-# Any code outside these two sets and RESOURCE_EXHAUSTED will not succeed on retry.
-_TRANSIENT_CODES = frozenset(
+# Outage and auth codes are retried without limit. The orchestrator also answers INTERNAL
+# for results it can never store, so the capped codes give up after _CAPPED_RETRIES. Any
+# other code, RESOURCE_EXHAUSTED apart, will not succeed on retry.
+_OUTAGE_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
+_CAPPED_CODES = frozenset(
     {
-        grpc.StatusCode.UNAVAILABLE,
-        grpc.StatusCode.DEADLINE_EXCEEDED,
         grpc.StatusCode.INTERNAL,
         grpc.StatusCode.UNKNOWN,
         grpc.StatusCode.ABORTED,
@@ -497,11 +501,16 @@ class RemoteEngine:
         task_id = envelope.task_id
         attempt = envelope.attempt_number
         handler = self._workflows.get(envelope.workflow_name)
+        report = partial(
+            self._complete,
+            task_id=task_id,
+            attempt=attempt,
+            workflow=envelope.workflow_name,
+            at_most_once=envelope.workflow_name in self._at_most_once,
+        )
 
         if handler is None:
-            return await self._complete(
-                task_id=task_id,
-                attempt=attempt,
+            return await report(
                 status="failed",
                 output=b"{}",
                 error=f"unknown workflow {envelope.workflow_name!r}",
@@ -514,9 +523,7 @@ class RemoteEngine:
             if not isinstance(input_data, dict):
                 raise ValueError("not a JSON object")
         except ValueError as exc:
-            return await self._complete(
-                task_id=task_id,
-                attempt=attempt,
+            return await report(
                 status="failed",
                 output=b"{}",
                 error=f"invalid input_json: {exc}",
@@ -548,9 +555,7 @@ class RemoteEngine:
         except Exception as exc:  # noqa: BLE001
             duration_ms = int(time.monotonic() * 1000) - start_ms
             logger.exception("task %s failed: %s", task_id, exc)
-            return await self._complete(
-                task_id=task_id,
-                attempt=attempt,
+            return await report(
                 status="failed",
                 output=b"{}",
                 error=str(exc),
@@ -558,9 +563,7 @@ class RemoteEngine:
                 duration_ms=duration_ms,
             )
         else:
-            return await self._complete(
-                task_id=task_id,
-                attempt=attempt,
+            return await report(
                 status="succeeded",
                 output=output_json,
                 error="",
@@ -576,17 +579,18 @@ class RemoteEngine:
         *,
         task_id: str,
         attempt: int,
+        workflow: str,
+        at_most_once: bool,
         status: str,
         output: bytes,
         error: str,
         span_id: str,
         duration_ms: int,
     ) -> _Report:
-        """Report a result, retrying only the report until it can no longer succeed.
+        """Report a result. An at-most-once result that is lost is logged in full.
 
-        ``superseded`` also counts as reported. Raises only on cancellation.
+        Raises only on cancellation.
         """
-        assert self._stub is not None
         result = types_pb2.TaskResult(
             task_id=task_id,
             attempt_number=attempt,
@@ -597,8 +601,34 @@ class RemoteEngine:
             span_id=span_id,
             duration_ms=duration_ms,
         )
-        shrunk = False
-        failures = 0
+        outcome: _Report | None = None
+        try:
+            outcome = await self._send_report(result)
+            return outcome
+        finally:
+            # A changed error means the fallback replaced the result.
+            if at_most_once and (outcome is not _Report.REPORTED or result.error != error):
+                logger.error(
+                    "UNREPORTED at-most-once result, reconcile by hand: task_id=%s attempt=%d "
+                    "workflow=%s status=%s error=%r output_json=%s",
+                    task_id,
+                    attempt,
+                    workflow,
+                    status,
+                    error[:_LOGGED_RESULT_CHARS],
+                    output.decode(errors="replace")[:_LOGGED_RESULT_CHARS],
+                )
+
+    async def _send_report(self, result: types_pb2.TaskResult) -> _Report:
+        """Send *result*, retrying only the report until it can no longer succeed.
+
+        A result that is too large, or keeps failing with a capped code, is replaced once
+        by a small ``failed`` one. ``superseded`` also counts as reported.
+        """
+        assert self._stub is not None
+        task_id = result.task_id
+        replaced = False
+        failures = capped_failures = 0
         try:
             while True:
                 try:
@@ -608,17 +638,17 @@ class RemoteEngine:
                     )
                 except grpc.aio.AioRpcError as e:
                     code = e.code()
-                    if code is grpc.StatusCode.RESOURCE_EXHAUSTED and not shrunk:
-                        size = result.ByteSize()
-                        logger.error("result of task %s too large (%d bytes)", task_id, size)
-                        result.status = "failed"
-                        result.output_json = b"{}"
-                        result.error = f"result too large to report ({size} bytes)"
-                        shrunk = True
-                        continue
+                    fallback = None
                     if code in _AUTH_CODES:
                         self._pause_fetching(task_id, code)
-                    elif code not in _TRANSIENT_CODES:
+                    elif code is grpc.StatusCode.RESOURCE_EXHAUSTED and not replaced:
+                        fallback = f"result too large to report ({result.ByteSize()} bytes)"
+                    elif code in _CAPPED_CODES and not replaced:
+                        capped_failures += 1
+                        if capped_failures >= _CAPPED_RETRIES:
+                            details = (e.details() or "").replace("\x00", "")[:500]
+                            fallback = f"result could not be reported ({code.name}): {details}"
+                    elif code not in _OUTAGE_CODES:
                         logger.error(
                             "CompleteTask for %s failed permanently (%s); it stays unfinished: %s",
                             task_id,
@@ -626,6 +656,13 @@ class RemoteEngine:
                             e.details(),
                         )
                         return _Report.PERMANENT
+                    if fallback is not None:
+                        logger.error("reporting task %s as failed: %s", task_id, fallback)
+                        result.status = "failed"
+                        result.output_json = b"{}"
+                        result.error = fallback
+                        replaced = True
+                        continue
                     delays = self._report_retry_delays
                     delay = delays[min(failures, len(delays) - 1)]
                     failures += 1

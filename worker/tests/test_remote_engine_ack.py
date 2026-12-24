@@ -145,15 +145,39 @@ async def test_unknown_workflow_is_reported_failed() -> None:
 
 
 @pytest.mark.parametrize(
-    "code",
-    ["UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "UNKNOWN", "ABORTED", "CANCELLED"]
-    + ["UNAUTHENTICATED", "PERMISSION_DENIED"],
+    "code", ["UNAVAILABLE", "DEADLINE_EXCEEDED", "UNAUTHENTICATED", "PERMISSION_DENIED"]
 )
-async def test_report_is_retried_without_rerunning_the_handler(code: str) -> None:
-    h = Harness(errors=[grpc.StatusCode[code]] * 12)
+async def test_outage_and_auth_errors_are_retried_without_limit(code: str) -> None:
+    h = Harness(errors=[grpc.StatusCode[code]] * 20)
     await h.engine._process(h.msg())
-    assert h.events == ["handler", *["report_error"] * 12, "reported", "ack"]
+    assert h.events == ["handler", *["report_error"] * 20, "reported", "ack"]
+    assert h.stub.results[0].status == "succeeded"
     assert h.engine._fetch_allowed.is_set()
+
+
+@pytest.mark.parametrize("code", ["INTERNAL", "UNKNOWN", "ABORTED", "CANCELLED"])
+async def test_capped_error_falls_back_to_a_failed_result(code: str) -> None:
+    h = Harness(errors=[grpc.StatusCode[code]] * 5)
+    await h.engine._process(h.msg())
+    assert h.events == ["handler", *["report_error"] * 5, "reported", "ack"]
+    result = h.stub.results[0]
+    assert (result.status, result.output_json) == ("failed", b"{}")
+    assert result.error.startswith(f"result could not be reported ({code}): ")
+
+
+async def test_capped_error_on_the_fallback_is_permanent() -> None:
+    h = Harness(errors=[grpc.StatusCode.INTERNAL] * 50)
+    await h.engine._process(h.msg())
+    assert h.events == ["handler", *["report_error"] * 6, "term"]
+    assert h.redis.store[_KEY] == b"done"
+
+
+async def test_outage_on_the_fallback_keeps_retrying() -> None:
+    codes = [grpc.StatusCode.INTERNAL] * 5 + [grpc.StatusCode.UNAVAILABLE] * 8
+    h = Harness(errors=codes)
+    await h.engine._process(h.msg())
+    assert h.events[-2:] == ["reported", "ack"]
+    assert h.stub.results[0].status == "failed"
 
 
 @pytest.mark.parametrize(
@@ -166,6 +190,51 @@ async def test_permanent_report_error_terms_and_marks_done(code: str) -> None:
     await h.engine._process(h.msg())
     assert h.events == ["handler", "report_error", "term"]
     assert h.redis.store[_KEY] == b"done"
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [["NOT_FOUND"], ["INTERNAL"] * 6, ["INTERNAL"] * 5],
+    ids=["permanent", "fallback-rejected", "fallback-accepted"],
+)
+async def test_lost_at_most_once_result_is_logged(
+    errors: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    async def big() -> dict[str, str]:
+        return {"artifact": "x" * 5000}
+
+    h = Harness(big, at_most_once=True, errors=[grpc.StatusCode[c] for c in errors])
+    await h.engine._process(h.msg())
+    (line,) = [r.getMessage() for r in caplog.records if "UNREPORTED" in r.getMessage()]
+    assert "task_id=task-1 attempt=1 workflow=wf status=succeeded" in line
+    assert 'output_json={"artifact": "xxx' in line
+    assert len(line.split("output_json=")[1]) == 4096
+
+
+async def test_cancelled_at_most_once_report_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    h = Harness(
+        at_most_once=True,
+        errors=[grpc.StatusCode.UNAUTHENTICATED],
+        report_retry_delays=(60,),
+    )
+    task = asyncio.create_task(h.engine._process(h.msg()))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    (line,) = [r.getMessage() for r in caplog.records if "UNREPORTED" in r.getMessage()]
+    assert 'output_json={"answer": "ok"}' in line
+    assert h.engine._fetch_allowed.is_set()
+
+
+@pytest.mark.parametrize("at_most_once", [True, False])
+async def test_reported_or_redeliverable_results_are_not_logged_as_lost(
+    at_most_once: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    errors = [] if at_most_once else [grpc.StatusCode.NOT_FOUND]
+    h = Harness(at_most_once=at_most_once, errors=errors)
+    await h.engine._process(h.msg())
+    assert "UNREPORTED" not in caplog.text
 
 
 async def test_oversized_result_is_reported_as_failed() -> None:
