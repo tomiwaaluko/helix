@@ -5,6 +5,32 @@
 
 ---
 
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 second review rework, PR 34)
+
+**Timestamp:** 2026-12-24 18:37 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+62691c0 fix(worker): cap unstorable-report retries and log lost at-most-once results (S5.1)
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is ahead of 'origin/s5.1-nats-ack-after-report' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** second round of review findings on PR 34 addressed, PR open (not merged).
+
+**What shipped:** `INTERNAL`/`UNKNOWN`/`ABORTED`/`CANCELLED` report errors give up after 5 failures and send one `failed` fallback; only outages and auth retry without limit; lost at-most-once results are logged as `UNREPORTED`; rollback warning in docs; Helm worker Deployments use `Recreate`; fixed the finetune-worker test mock that turned CI red.
+
+**What's next / open:** durable recovery of unreported results and leases (S5.2); replay when `worker-{pool}-pull` is deleted or a pre-S5.1 worker is restarted.
+
+**Gotchas:** run the whole suite (`PYTHONPATH=. pytest tests/ --ignore=tests/integration`) before pushing; on Windows 4 tests fail the same way without this branch's changes (path separators in two `test_finetune_worker` `main` tests, a safetensors mmap error in `test_trainer` and `test_cli` finetune).
+
+---
+
 ## 2026-12-24 — Devin (T3 Code) → next session (S5.1 review rework, PR 34)
 
 **Timestamp:** 2026-12-24 18:26 EST
