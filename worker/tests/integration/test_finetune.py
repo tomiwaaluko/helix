@@ -127,6 +127,10 @@ def test_finetune_job_mines_seeded_traces_and_reaches_training(headers: dict[str
         delete_traces(traces)  # wrong-on-purpose retrievals of real train questions
 
     assert status in _REACHED_TRAINING, f"job did not reach training within 300s; status={status}"
+    if status == "archived":
+        # no_failures and no_triplets are archived too, and neither one trained.
+        outcome = client.get(f"/api/v1/finetune-jobs/{job_id}", headers=headers).json()["outcome"]
+        assert outcome == "archived", f"job ended before training; outcome={outcome}"
 
 
 def test_create_finetune_job_requires_splits(headers: dict[str, str]) -> None:
