@@ -5,6 +5,29 @@
 
 ---
 
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 ack after report, PR 34)
+
+**Timestamp:** 2026-12-24 18:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8458322 Run a task unguarded when the Redis claim fails
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is up to date with 'origin/s5.1-nats-ack-after-report'.
+```
+
+**Current task:** S5.1 done, PR 34 open (not merged).
+
+**What shipped:** worker pulls from durable `worker-{pool}-pull` and acks only after `CompleteTask` returns; `in_progress` + Redis claim refresh every ack_wait/3; bounded redelivery (`max_deliver` 5); held/done/final-delivery claim handling; real `in_flight`; legacy push-consumer ack-floor migration; Redis outage runs unguarded. CI job `worker-nats-integration` (real NATS + Redis, fake orchestrator) covers a SIGKILLed worker whose task another worker completes.
+
+**What's next / open:** tasks whose `max_deliver` is exhausted stay non-terminal (needs an S5.2 reaper/lease); handlers that block the event loop longer than ack_wait can run twice; no E2E against the real Go orchestrator yet; stop old workers before rollout.
+
+**Gotchas:** the editable `helix` install on this machine points at another checkout, so run local pytest with `PYTHONPATH=.` from `worker/`.
+
+---
+
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
 
 **Timestamp:** 2026-12-19 20:05 EST
