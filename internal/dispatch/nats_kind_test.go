@@ -64,6 +64,18 @@ func TestKind_OrchestratorDispatches(t *testing.T) {
 	}
 }
 
+// The orchestrator's queue metrics list the consumers, so its permissions must allow that.
+func TestKind_OrchestratorReadsQueueStats(t *testing.T) {
+	c, err := NewClient(kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"))
+	if err != nil {
+		t.Fatalf("orchestrator NewClient: %v", err)
+	}
+	defer c.Close()
+	if _, err := c.TaskQueueStats(context.Background()); err != nil {
+		t.Fatalf("orchestrator queue stats: %v", err)
+	}
+}
+
 func TestKind_OrchestratorCannotConsume(t *testing.T) {
 	nc, errs := permissionErrors(t, kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"))
 	if _, err := nc.SubscribeSync("helix.tasks.dispatch.research"); err != nil {

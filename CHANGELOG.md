@@ -20,6 +20,11 @@
   connect error. The MinIO images are Chainguard's, pinned by digest, because `minio/minio` and
   `minio/mc` left Docker Hub. New `helm-kind` and `compose-auth` CI jobs; upgrade notes in
   `infra/helm/README.md` ("Upgrading to the hardened chart").
+- **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
+  `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
+  task publishes and completions, task queue depth per consumer, and collector rows written,
+  dropped, failed flushes and buffer depth. New dependency `prometheus/client_golang` v1.24.1.
+  Workers, Helm and dashboards are not covered.
 - **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
   `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
   (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, `grpcs://` plus `HELIX_GRPC_TLS_CA_FILE` on the worker).

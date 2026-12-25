@@ -176,7 +176,8 @@ authorization {
             "$JS.API.INFO",
             "$JS.API.STREAM.CREATE.HELIX_TASKS",
             "$JS.API.STREAM.UPDATE.HELIX_TASKS",
-            "$JS.API.STREAM.INFO.HELIX_TASKS"
+            "$JS.API.STREAM.INFO.HELIX_TASKS",
+            "$JS.API.CONSUMER.LIST.HELIX_TASKS"
           ]
         }
         subscribe: { allow: ["_INBOX.>"] }

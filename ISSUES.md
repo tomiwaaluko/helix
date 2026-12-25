@@ -529,6 +529,20 @@
 
 ## Pipeline / design traps
 
+### Queue metrics and the NATS allow list broke each other with no merge conflict
+
+- **Date / session:** 2026-12-24, Claude Code (PR #37)
+- **Symptom:** with the S4.2 NATS users and the S5.6 queue gauges together, the server logs
+  `Publish Violation - User "orchestrator", Subject "$JS.API.CONSUMER.LIST.HELIX_TASKS"` on every
+  scrape, `TaskQueueStats` times out after 2s and `helix_tasks_queue_scrape_ok` stays 0.
+- **Root cause:** S5.6 added `ListConsumers` while the allow list, written on another branch,
+  covered only the calls that existed then. Each branch passed CI on its own.
+- **Fix:** allow that subject for the orchestrator in `infra/helm/helix/templates/_helpers.tpl`
+  and `infra/compose/nats.conf`.
+- **Guard:** `TestKind_OrchestratorReadsQueueStats` (`internal/dispatch/nats_kind_test.go`).
+- **Watch for:** any new NATS or JetStream call in `internal/dispatch` or the worker needs its
+  subject in both allow lists; a denied request shows up as a timeout, not as an auth error.
+
 ### A finished finetune task was matched to its embedding job by a worker-supplied ID and could half-apply
 
 - **Date / session:** 2026-12-19, Devin (S1.5)
