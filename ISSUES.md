@@ -1147,6 +1147,10 @@
   path-based opens. Its traversal tests skip on Windows; run them on Linux, e.g. through WSL with a
   stub `helix`/`helix.tools` package (the module imports only the standard library).
 - **Guard:** `test_reading_is_refused_on_platforms_without_nofollow_dir_fd` (runs everywhere).
+- **2026-12-25 follow-up (Codex):** native Windows Make also rejects the POSIX `PYTHONPATH=worker`
+  assignment in `make lint`; `make test` requires pytest installed under the specific
+  `python3.12` executable. The integrity check passes with `PYTHONPATH` set in PowerShell.
+  The Linux CI jobs are the reference for the full lint and test run.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.

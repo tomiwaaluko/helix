@@ -26,11 +26,10 @@ components that are defined in `infra/compose/docker-compose.yml`.
 
 ## Images
 
-The orchestrator, collector and worker default to the images built from one `master` commit
-(`sha-*` tags in `values.yaml`). No `v*` git tag has been pushed, so there is no release image
-yet; pushing `vX.Y.Z` publishes `X.Y.Z` of all of them (`.github/workflows/images.yml` and
-`worker-image.yml`). The worker image is linux/amd64 only. The workers also need
-`worker.data.existingClaim`, or they fail at startup.
+The orchestrator, collector and worker default to the `0.2.0` release images. Pushing a Git tag
+of the form `vX.Y.Z` publishes image tag `X.Y.Z` through `.github/workflows/images.yml` and
+`.github/workflows/worker-image.yml`. The worker image is linux/amd64 only. The workers also
+need `worker.data.existingClaim` to start.
 
 ## Quick start (dev/local)
 
