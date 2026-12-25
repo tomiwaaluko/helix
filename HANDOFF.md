@@ -5,6 +5,27 @@
 
 ---
 
+## 2026-12-25 04:39 EST — Claude Code → next session (#36 retargeted to master)
+
+**Last commit:** `b80b017`. **Task position:** #26 to #38 are on master except #36 (SBX-04, this branch) and #30 (S5 plan, waiting for Tomiwa's approval).
+
+**Shipped:** #28 merged with a merge commit (`4831c5b`). This branch merges that master; the service list in `audit.py` and HANDOFF conflicted. `b80b017` fixes two low findings from the #28 merge review (dev-default audit, rehearsal image list).
+
+**Next:** CI, Codex and an independent check of this head, then squash merge #36 and verify master. **Follow-ups:** copy the Chainguard MinIO images into GHCR; #36's canary timer cannot work as written (before SBX-06); the chart's `deep_research`/`research` pool mismatch (ISSUES.md).
+
+**Open questions:** #30 approval; OCI region, API key and SBX-06 launch approval. **Gotcha:** two TLS tests in `test_verify.py` fail on local Python 3.14 and pass in CI (3.12).
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b80b017 fix(sandbox): audit the new dev passwords and check the pinned MinIO images
+On branch captain/pr36-merge
+Your branch is ahead of 'origin/t3/sbx04-canary' by 9 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 00:10 -05:00 — Claude Code (T3 sub-agent) → next session (#36 now holds #28's fixes)
 
 Merged #28 (`55448b1`) into `t3/sbx04-canary` as `52f159c`; only CHANGELOG/HANDOFF conflicted. #36 adds no
