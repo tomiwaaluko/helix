@@ -5,6 +5,37 @@
 
 ---
 
+## 2026-12-25 00:12 EST — Claude Code → next session (PR #31: merged the updated PR #27 branch)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; detached HEAD
+pushed to `t3/worker-image`):
+
+```
+37a8a26 Merge remote-tracking branch 'origin/t3/worker-model-policy' into HEAD
+```
+
+```
+HEAD detached from origin/t3/worker-image
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged `t3/worker-model-policy` (`9afcf30`, which carries `master` `09d4c43`: #29, #33)
+into `t3/worker-image`. `HANDOFF.md` and `ISSUES.md` conflicted; both sides' entries are kept. No
+code conflicts.
+
+**Verified on the merge commit:** `ruff check`, `ruff format --check` and `mypy --strict helix/`
+clean; `pytest` in `worker/` 418 passed, 120 skipped, 3 failed (the same 3 that fail on plain
+master on this Windows host); `go build` and `go test ./cmd/... ./internal/...` pass.
+
+**Not run here:** image build, real-model round trip and startup check (the `worker-image` workflow
+covers them), integration tests, holdout integrity script. `pytest infra/docker` did not finish
+within my 500s limit; #31 does not change `infra/docker` relative to master.
+
+**Open (not in these PRs):** `.github/workflows/images.yml` on master still moves `latest` and
+`X.Y` backwards when an older `vX.Y.Z` tag is pushed.
+
+**Next:** check `ci` and `worker-image` on the pushed head and the `@codex review` results.
+
 ## 2026-12-24 23:53 EST — Claude Code → next session (PR #27: master merged again)
 
 **Last commit / working tree** (verbatim, taken right before this entry was committed):
