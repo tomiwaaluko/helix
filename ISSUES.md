@@ -83,6 +83,64 @@
 - **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
 - **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
 
+## Worker
+
+### A stalled Redis stopped the NATS keepalive
+
+- **Date / session:** 2026-12-24, Claude Code (Codex P1 on PR 34)
+- **Symptom:** with Redis hanging (not refusing), a running task's `in_progress` stops, so NATS
+  redelivers it while it still runs and the claim has expired too: two concurrent runs.
+- **Root cause:** the keepalive awaited the claim refresh before the next `in_progress`, and the
+  client is built without a socket timeout. A hung `claim` also held a slot before the handler
+  started, and a hung `release`/`complete` ran after the keepalive had stopped.
+- **Fix:** an `ack_wait/6` `asyncio.timeout` around every Redis call for a delivery
+  (`remote_engine.py`). The rate limiter and `exactly_once` run inside the handler while the
+  keepalive continues, so a hang there stalls the task but cannot duplicate it; left unbounded.
+- **Guard:** the `*_hung_claim_*` and `*_hangs` tests in `worker/tests/test_remote_engine_ack.py`.
+- **Watch for:** any new await on the delivery path between two `in_progress` calls.
+
+### A short Postgres outage discarded a finished result
+
+- **Date / session:** 2026-12-24, Claude Code (review of PR 34)
+- **Symptom:** a database outage longer than about 7.5s at report time ended with the message
+  terminated and the task unfinished, or a successful task recorded as `failed`.
+- **Root cause:** `CompleteTask` answered `INTERNAL` for every store error, so the worker capped
+  `INTERNAL` at 5 tries to get rid of unstorable results, and treated an outage the same way.
+- **Fix:** `completeTaskCode` (`internal/grpc/validate.go`) returns `NOT_FOUND`,
+  `INVALID_ARGUMENT` (SQLSTATE class 22) or `UNAVAILABLE`; the worker sends the `failed` fallback
+  only for a rejected result and otherwise retries for as long as the outage lasts.
+- **Guard:** `TestCompleteTask_StoreError_StatusSaysWhetherARetryCanSucceed`,
+  `test_a_long_outage_is_retried_until_the_good_result_is_stored`.
+- **Watch for:** a slot held for good with "reporting task ... failed with UNAVAILABLE" every 30s:
+  a deterministic store error outside class 22, which should be added to `completeTaskCode`.
+
+### Ack-before-execute lost tasks on worker crash
+
+- **Date / session:** 2026-12-24, Devin
+- **Symptom:** killing a worker mid-task left the task unfinished for good; heartbeats also
+  always reported `in_flight=0`.
+- **Root cause:** `remote_engine.py` acked the NATS message before running the handler, so
+  JetStream had nothing to redeliver.
+- **Fix:** pull consumer with ack after `CompleteTask`, `in_progress` while running, and a
+  short refreshed Redis claim (`worker/helix/runtime/remote_engine.py`, `idempotency.py`).
+  `finetune_job` is at-most-once (acked before running), because a re-run overwrites the artifact
+  a promoted collection points at. Report failures retry the report only, by gRPC code. A lost
+  at-most-once result is logged as `UNREPORTED` to reconcile by hand (durable recovery is S5.2).
+- **Rollback warning:** a pre-S5.1 worker (rollback, or an old pod restarting mid-rollout)
+  recreates the push consumer `worker-{pool}` and replays the pool's whole history. Drain, stop and
+  purge the pool's subject first (`infra/helm/README.md`). The Helm worker Deployments use `Recreate`.
+- **Open limit:** deleting `worker-{pool}-pull` on a live stream re-creates it with
+  `DeliverPolicy.ALL` and replays the pool's history, `finetune_job` included (the "done" claim
+  lasts 10 minutes). A fix needs orchestrator-side state or different stream retention
+  (WorkQueue cannot be applied to an existing stream).
+- **Guard:** `worker/tests/test_remote_engine_ack.py`; `tests/integration/test_redelivery.py`
+  (CI job `worker-nats-integration`).
+- **Watch for:** a task stuck `running`: `max_deliver` used up, an abandoned `finetune_job`
+  ("abandoned" in the log, nothing after a hard crash) or a permanent report error; or repeat
+  runs from a handler blocking the event loop. Restarting an old worker after the upgrade
+  recreates the legacy consumer, which the next new worker deletes again.
+  On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
+  `localhost` can exceed the client's 2s connect timeout.
 ## Worker image
 
 ### A strict checkpoint load kept the base model's input limit, so long inputs embedded differently

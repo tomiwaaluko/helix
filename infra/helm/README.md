@@ -249,6 +249,29 @@ kubectl delete pod -n helix helix-minio-0
 The old chart's NATS and Qdrant run as root again and read the data as it is, and the Secret
 gets `NATS_URL` back. NATS auth, Redis requirepass and the NetworkPolicies are gone after a
 rollback. Upgrading again repairs the ownership of anything written in between.
+If the old revision's worker image predates S5.1, follow
+[Rolling back the workers](#rolling-back-the-workers) first.
+
+## Rolling back the workers
+
+A worker image from before S5.1 (ack after report) recreates the push consumer `worker-<pool>`,
+which replays every task the pool ever received, `finetune_job` included. Do this first, with the
+[`nats` CLI](https://github.com/nats-io/natscli) pointed at the cluster's NATS. Pools are
+`research` (`worker.pool`) and `finetune_job`.
+
+1. Stop submitting runs and finetune jobs.
+2. Drain: wait until `nats consumer info HELIX_TASKS worker-<pool>-pull` shows no unprocessed
+   messages and no outstanding acks, and no finetune job is still running (those are acked before
+   they run, so the consumer does not show them).
+3. Stop the workers:
+   `kubectl scale -n helix deployment/helix-worker deployment/helix-worker-finetune --replicas=0`
+4. For each pool, purge its subject:
+   `nats stream purge HELIX_TASKS --subject helix.tasks.dispatch.<pool>`.
+   This discards anything not drained; those tasks stay unfinished.
+5. For each pool, delete the pull consumer, so that a later upgrade does not redeliver what the old
+   workers ran: `nats consumer rm HELIX_TASKS worker-<pool>-pull`. Only do this with the workers
+   stopped and the subject purged.
+6. Start the old workers: `helm rollback helix <revision> -n helix`.
 
 ## Uninstalling
 
