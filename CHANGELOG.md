@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Helm and compose upgrade fixes from review of the hardening change.** Upgrading an existing
+  install crash-looped NATS, Qdrant and MinIO, because their volumes were written by root and the
+  new pods run as uid 1000. A root `fix-ownership` init container (`CHOWN` and `DAC_OVERRIDE` only,
+  `fixVolumeOwnership: true`) now hands the files over; compose does the same for `minio_data` with a
+  one-shot `minio-permissions` service. `values-prod.yaml` sets `secrets.rejectDevDefaults`, so a
+  production render fails unless the API token, gRPC token, Postgres password and MinIO root
+  password are all set to non-default values. **Existing production installs on the defaults must
+  rotate them** (`infra/helm/README.md`, Upgrading). Worker `/tmp` is capped by
+  `worker.tmpSizeLimit` (10Gi). The upgrade command now passes all current credentials, rollback is
+  documented, and a `helm-kind-upgrade` CI job upgrades, rolls back and upgrades again with data in
+  NATS, Postgres, MinIO and Qdrant.
 - **Fix: a graceful worker restart redelivers its tasks at once.** A worker with a free slot had a
   fetch open when it was stopped, and the server redelivered its shutdown `nak` to that dead
   request: the task waited `ack_wait` (30s) and each restart used two of `max_deliver`, so a few
@@ -39,6 +50,26 @@
 
 - **Worker model policy for the image (S1.7 phase A).** New `helix/tools/model_policy.py`; `Embedder`, `Reranker` and the trainer's base-model load now go through `load_model`. The strict policy is selected only by the fixed image marker `/opt/helix/policy/strict` (no environment variable selects or relaxes it): opened descriptor-relative with no-follow from `/`, every directory and the file owned by uid 0 and closed to group/other writers, a regular single-link file with exactly `image-strict-v1\n`, and the worker must not run as uid 0. A missing path component means host behavior even under a writable or foreign-owned ancestor (constructor calls unchanged); a marker that exists but fails any check raises. In image mode the constructor gets only a fixed baked location plus `trust_remote_code` from the baked spec and `local_files_only=True`, and `HF_HUB_OFFLINE=1` and an absolute `HELIX_MODELS_DIR` are required. A checkpoint is validated as fixed-schema data before any constructor (no-follow reads from `HELIX_MODELS_DIR`, regular single-link files, each read request bounded by the remaining per-file and total budgets, finite JSON numbers only, unknown entries rejected) and is never reopened by the loader. The golden checkpoint schema and a checkpoint applier do not exist yet, so every checkpoint load is refused in image mode. No Dockerfile, Makefile or dependency change.
 
+- **Helm chart: datastore auth, pod hardening and real worker data mounts (S4.2, S4.3, S4.4,
+  S4.5b, S1.6 chart half).** NATS now refuses anonymous clients: the chart renders a
+  `nats.conf` with an `orchestrator` and a `worker` user, each limited to the subjects it uses
+  (only the orchestrator may publish dispatch subjects or create the `HELIX_TASKS` stream; workers
+  may only bind and ack their consumers). Redis runs with `requirepass`. Clients get a scoped MinIO
+  user (`helix-app`: object read/write and listing on the three Helix buckets, no bucket creation,
+  deletion or admin) made by a post-install/post-upgrade hook Job; root stays with the server.
+  Credentials reach clients through the existing `NATS_URL`, `REDIS_URL` and `S3_*` variables
+  (orchestrator and workers now read different Secret keys for `NATS_URL`). Empty passwords are
+  generated once and reused on upgrade. Every pod runs non-root with `RuntimeDefault` seccomp, no
+  privilege escalation and all capabilities dropped (read-only root filesystem except ClickHouse),
+  and NetworkPolicies deny ingress except from the components that use each service and limit
+  datastore egress to DNS (`networkPolicy.enabled`). Workers mount `worker.data.existingClaim` at
+  `/data` (`HELIX_DATA_DIR`); the finetune pool's models dir can be an existing claim or a
+  chart-made PVC, and the research pool gets a writable `/models`. Compose gets the same NATS users,
+  Redis password and scoped MinIO user (`minio-init`); `make orchestrator`/`worker`/
+  `test-integration` use them. `dispatch.NewClient` no longer prints the NATS password in its
+  connect error. The MinIO images are Chainguard's, pinned by digest, because `minio/minio` and
+  `minio/mc` left Docker Hub. New `helm-kind` and `compose-auth` CI jobs; upgrade notes in
+  `infra/helm/README.md` ("Upgrading to the hardened chart").
 - **Add: `images` workflow (S1.7).** Builds orchestrator, collector and dashboard images on native linux/amd64 and
   linux/arm64 runners, runs the offline image smoke and a connected startup test against Postgres 15, ClickHouse 24.3
   and NATS 2.10 that sends one OTLP span through the collector and finds its ClickHouse row, and publishes the tested
@@ -71,7 +102,6 @@
   task publishes and completions, task queue depth per consumer, and collector rows written,
   dropped, failed flushes and buffer depth. New dependency `prometheus/client_golang` v1.24.1.
   Workers, Helm and dashboards are not covered.
-
 - **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
   `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
   (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, `grpcs://` plus `HELIX_GRPC_TLS_CA_FILE` on the worker).

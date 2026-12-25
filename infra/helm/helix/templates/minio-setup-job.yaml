@@ -1,0 +1,90 @@
+# Creates the buckets, the application policy and the scoped application user (S4.5b).
+# Idempotent: every step is safe to repeat, so it runs after each install and upgrade.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "helix.fullname" . }}-minio-setup
+  labels:
+    {{- include "helix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: minio-setup
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "0"
+    # Kept after success so its log can be read; replaced on the next install or upgrade.
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        {{- include "helix.labels" . | nindent 8 }}
+        app.kubernetes.io/component: minio-setup
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.minio.podSecurityContext | nindent 8 }}
+      containers:
+        - name: mc
+          image: {{ .Values.minio.mcImage | quote }}
+          imagePullPolicy: {{ .Values.minio.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.minio.securityContext | nindent 12 }}
+          command:
+            - sh
+            - -ec
+            - |
+              url="http://{{ include "helix.fullname" . }}-minio:{{ .Values.minio.apiPort }}"
+              i=0
+              # The root keys go to mc on stdin: in an MC_HOST_ URL a ":" in the password is misread.
+              until printf '%s\n%s\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" | mc alias set helix "$url" >/dev/null 2>&1 && mc ready helix >/dev/null 2>&1; do
+                i=$((i+1)); [ "$i" -lt 60 ] || { echo "MinIO not ready, or it rejected the root keys, after 5 minutes" >&2; exit 1; }
+                sleep 5
+              done
+              {{- range .Values.minio.buckets }}
+              mc mb --ignore-existing helix/{{ . }}
+              {{- end }}
+              mc admin policy create helix helix-app /policy/minio-app-policy.json
+              mc admin user add helix "$APP_USER" "$APP_PASSWORD"
+              # attach fails when the policy is already attached; then check that it is.
+              mc admin policy attach helix helix-app --user "$APP_USER" || mc admin user info --json helix "$APP_USER" | grep -Eq '"policyName": *"helix-app"'
+              echo "MinIO buckets, policy helix-app and user $APP_USER are in place"
+          env:
+            - name: MC_CONFIG_DIR
+              value: /tmp/.mc
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: MINIO_ROOT_USER
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: MINIO_ROOT_PASSWORD
+            - name: APP_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: S3_ACCESS_KEY
+            - name: APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: S3_SECRET_KEY
+          volumeMounts:
+            - name: policy
+              mountPath: /policy
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: policy
+          secret:
+            secretName: {{ include "helix.secretName" . }}
+            items:
+              - key: minio-app-policy.json
+                path: minio-app-policy.json
+        - name: tmp
+          emptyDir: {}

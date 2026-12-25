@@ -79,6 +79,19 @@ func TestURLErrorPasswordEscapedByQuoting(t *testing.T) {
 	}
 }
 
+// nats.go adds the scheme itself, so its errors quote a longer string than the configured one.
+func TestURLErrorSchemelessAddress(t *testing.T) {
+	raw := "u:" + marker + "@127.0.0.1:4222"
+	err := errors.New("parse \"nats://" + raw + "\": bad address")
+	if got := redact.URLError(err, raw); strings.Contains(got.Error(), marker) {
+		t.Fatalf("secret leaked: %v", got)
+	}
+	err = errors.New("auth failed for password " + marker)
+	if got := redact.URLError(err, raw); strings.Contains(got.Error(), marker) {
+		t.Fatalf("secret leaked: %v", got)
+	}
+}
+
 func TestURLErrorPassthrough(t *testing.T) {
 	if redact.URLError(nil, "x://u:p@h") != nil {
 		t.Fatal("nil must stay nil")

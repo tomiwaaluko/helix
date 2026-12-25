@@ -16,11 +16,27 @@ spec:
       labels:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: redis
+      annotations:
+        {{- include "helix.secretChecksum" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.redis.podSecurityContext | nindent 8 }}
       containers:
         - name: redis
           image: {{ .Values.redis.image | quote }}
           imagePullPolicy: {{ .Values.redis.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.redis.securityContext | nindent 12 }}
+          # requirepass (S4.3) comes from the mounted config, not the command line.
+          args:
+            - /etc/redis/redis.conf
+          env:
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: REDIS_PASSWORD
           ports:
             - name: redis
               containerPort: {{ .Values.redis.port }}
@@ -43,5 +59,20 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/redis
+              readOnly: true
+            - name: data
+              mountPath: /data
           resources:
             {{- toYaml .Values.redis.resources | nindent 12 }}
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ include "helix.secretName" . }}
+            items:
+              - key: redis.conf
+                path: redis.conf
+        - name: data
+          emptyDir: {}

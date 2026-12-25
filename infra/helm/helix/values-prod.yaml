@@ -1,5 +1,10 @@
 # Production overrides for helix Helm chart.
-# Apply with: helm upgrade helix infra/helm/helix -f infra/helm/helix/values-prod.yaml
+# It refuses to render until you supply real credentials; see infra/helm/README.md,
+# "Production install" and "Upgrading", for the full commands.
+
+# Fail the render on an empty or public default token or password.
+secrets:
+  rejectDevDefaults: true
 
 orchestrator:
   replicaCount: 2

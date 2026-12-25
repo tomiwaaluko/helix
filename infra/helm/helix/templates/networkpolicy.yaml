@@ -1,0 +1,111 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $fullname := include "helix.fullname" . }}
+{{- $workers := list "worker" "worker-finetune" }}
+# Deny all ingress to every pod of this release; the policies below open what is used (S4.4).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-default-deny
+  labels:
+    {{- include "helix.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helix.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+{{- $rules := list
+  (dict "component" "postgresql" "ports" (list .Values.postgresql.port) "from" (concat (list "orchestrator") $workers))
+  (dict "component" "nats" "ports" (list .Values.nats.port) "from" (concat (list "orchestrator") $workers))
+  (dict "component" "redis" "ports" (list .Values.redis.port) "from" $workers)
+  (dict "component" "clickhouse" "ports" (list .Values.clickhouse.port .Values.clickhouse.nativePort) "from" (concat (list "orchestrator" "collector") $workers))
+  (dict "component" "minio" "ports" (list .Values.minio.apiPort) "from" (concat (list "orchestrator" "minio-setup") $workers))
+  (dict "component" "qdrant" "ports" (list .Values.qdrant.port .Values.qdrant.grpcPort) "from" $workers)
+  (dict "component" "collector" "ports" (list .Values.collector.port) "from" (concat (list "orchestrator") $workers))
+}}
+{{- range $rules }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-{{ .component }}
+  labels:
+    {{- include "helix.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ .component }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helix.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ .component }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- include "helix.fromComponents" (prepend .from $) | trim | nindent 8 }}
+      ports:
+        {{- range .ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-orchestrator
+  labels:
+    {{- include "helix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: orchestrator
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helix.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: orchestrator
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- include "helix.fromComponents" (prepend $workers .) | trim | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.orchestrator.grpcPort }}
+    {{- with .Values.networkPolicy.orchestratorHttpFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.orchestrator.port }}
+    {{- end }}
+{{- if .Values.networkPolicy.restrictDatastoreEgress }}
+---
+# Datastores open no outbound connections; allow DNS only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-datastore-egress
+  labels:
+    {{- include "helix.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/instance
+        operator: In
+        values:
+          - {{ .Release.Name | quote }}
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [postgresql, nats, redis, clickhouse, minio, qdrant]
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}
+{{- end }}

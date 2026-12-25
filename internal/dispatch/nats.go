@@ -40,10 +40,10 @@ type Client struct {
 
 // NewClient connects to NATS, obtains a JetStream context, and ensures the
 // HELIX_TASKS stream exists.
-func NewClient(url string) (*Client, error) {
-	conn, err := nats.Connect(url, connectOptions...)
+func NewClient(natsURL string) (*Client, error) {
+	conn, err := nats.Connect(natsURL, connectOptions...)
 	if err != nil {
-		return nil, fmt.Errorf("dispatch: connect to NATS: %w", redact.URLError(err, url))
+		return nil, fmt.Errorf("dispatch: connect to NATS: %w", redact.URLError(err, natsURL))
 	}
 
 	js, err := conn.JetStream()

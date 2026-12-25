@@ -74,7 +74,7 @@ build:
 # Run orchestrator against local dev stack
 orchestrator: build
 	DATABASE_URL=postgres://helix:helix@localhost:5432/helix?sslmode=disable \
-	NATS_URL=nats://localhost:4222 \
+	NATS_URL=nats://orchestrator:orchestrator-dev@localhost:4222 \
 	HELIX_API_TOKEN=dev-token \
 	CLICKHOUSE_URL=clickhouse://helix:helix@localhost:9000/default \
 	./bin/orchestrator
@@ -95,7 +95,7 @@ worker: data/datasets
 	cd worker && OTEL_EXPORTER_OTLP_ENDPOINT=$${OTEL_EXPORTER_OTLP_ENDPOINT-localhost:4317} \
 	  python3.12 -m helix.worker \
 	  --orchestrator grpc://localhost:50051 \
-	  --nats nats://localhost:4222 \
+	  --nats nats://worker:worker-dev@localhost:4222 \
 	  --pool research
 
 test: web-test
@@ -104,11 +104,12 @@ test: web-test
 
 # End-to-end integration test (requires make dev running).
 # Set CLICKHOUSE_URL, DATABASE_URL, REDIS_URL, S3_ENDPOINT, and HELIX_INTEGRATION=1
-# (the Go Postgres tests read HELIX_TEST_DATABASE_URL instead). S3 credentials default
-# to the compose MinIO's local development values.
+# (the Go Postgres tests read HELIX_TEST_DATABASE_URL instead). Redis and S3 credentials
+# default to the compose dev values (requirepass, the scoped MinIO app user).
 test-integration:
 	cd worker && HELIX_INTEGRATION=1 \
-	  S3_ACCESS_KEY=$${S3_ACCESS_KEY:-helix} S3_SECRET_KEY=$${S3_SECRET_KEY:-helixhelix} \
+	  REDIS_URL=$${REDIS_URL:-redis://:helix@localhost:6379/0} \
+	  S3_ACCESS_KEY=$${S3_ACCESS_KEY:-helix-app} S3_SECRET_KEY=$${S3_SECRET_KEY:-helix-app-dev} \
 	  CLICKHOUSE_HTTP_URL=$${CLICKHOUSE_HTTP_URL:-http://helix:helix@localhost:8123} \
 	  python3.12 -m pytest tests/integration/ -x -q -v
 	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://helix:helix@localhost:9000/default} \

@@ -1,26 +1,42 @@
 name: helm-lint
 
-# Lints the Helix Helm chart and renders it with both the default and the
-# production values files, so template errors are caught in CI (the chart cannot
-# be validated against a live cluster). Runs only when the chart changes.
+# Lints the Helix Helm chart and renders it with both the default and the production values
+# files (lint job), then installs it into a kind cluster and proves the datastores run with
+# auth, security contexts and NetworkPolicies on (helm-kind job), and that the compose dev
+# stack enforces the same client auth (compose-auth job). Runs when the chart, compose, the CI
+# helpers or the client code they exercise change. Third-party actions are pinned by commit SHA.
 
 on:
   push:
     paths:
       - "infra/helm/**"
+      - "infra/compose/**"
+      - "internal/dispatch/**"
+      - "worker/helix/runtime/remote_engine.py"
+      - "worker/helix/tools/blob.py"
+      - "worker/helix/tools/redis_conn.py"
       - ".github/workflows/helm-lint.yml"
   pull_request:
     paths:
       - "infra/helm/**"
+      - "infra/compose/**"
+      - "internal/dispatch/**"
+      - "worker/helix/runtime/remote_engine.py"
+      - "worker/helix/tools/blob.py"
+      - "worker/helix/tools/redis_conn.py"
       - ".github/workflows/helm-lint.yml"
+
+permissions:
+  contents: read
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.14.0
       - name: helm lint (default values)
@@ -29,10 +45,29 @@ jobs:
         run: helm lint infra/helm/helix --values infra/helm/helix/values-prod.yaml
       - name: helm template (default values)
         run: helm template helix infra/helm/helix >/dev/null
+      # values-prod.yaml renders only with real credentials; these are throwaway CI strings.
       - name: helm template (production values)
-        run: helm template helix infra/helm/helix --values infra/helm/helix/values-prod.yaml >/dev/null
+        run: |
+          helm template helix infra/helm/helix --values infra/helm/helix/values-prod.yaml \
+            --set secrets.apiToken=ci-api-token --set secrets.grpcToken=ci-grpc-token \
+            --set secrets.postgresPassword=ci-postgres-pass --set secrets.minioRootPassword=ci-minio-pass \
+            >/dev/null
+      - name: Assert production values refuse dev credentials
+        run: |
+          must_fail() { if "$@"; then echo "unexpectedly succeeded: $*" >&2; exit 1; fi; }
+          prod=(helm template helix infra/helm/helix --values infra/helm/helix/values-prod.yaml)
+          real=(--set secrets.apiToken=ci-api-token --set secrets.grpcToken=ci-grpc-token
+            --set secrets.postgresPassword=ci-postgres-pass --set secrets.minioRootPassword=ci-minio-pass)
+          err=$("${prod[@]}" 2>&1 >/dev/null || true)
+          echo "$err" | grep -q 'set real values for secrets.apiToken, secrets.grpcToken, secrets.minioRootPassword, secrets.postgresPassword'
+          # Each one alone is enough to fail: empty, or the public default.
+          for field in apiToken=dev-token grpcToken=dev-grpc-token postgresPassword=helix minioRootPassword=helixhelix; do
+            must_fail "${prod[@]}" "${real[@]}" --set "secrets.$field" >/dev/null
+            must_fail "${prod[@]}" "${real[@]}" --set "secrets.${field%%=*}=" >/dev/null
+          done
       - name: Assert runtime wiring in rendered chart
         run: |
+          must_fail() { if "$@"; then echo "unexpectedly succeeded: $*" >&2; exit 1; fi; }
           out=$(helm template helix infra/helm/helix)
           echo "$out" | grep -q -- '- "--http_port=8222"'
           [ "$(echo "$out" | grep -c 'name: HELIX_ORCHESTRATOR_GRPC_URL')" -eq 2 ]
@@ -46,3 +81,157 @@ jobs:
           echo "$out" | grep -A1 'name: HELIX_MODELS_DIR' | grep -q 'value: /models'
           echo "$out" | grep -B1 'mountPath: /models' | grep -q 'name: models'
           echo "$out" | grep -A1 'name: models' | grep -q 'emptyDir: {}'
+          # S4.2/S4.3/S4.5b: per-role NATS URLs, requirepass, scoped MinIO user, config mounts.
+          echo "$orch" | grep -q 'key: NATS_ORCHESTRATOR_URL'
+          [ "$(echo "$out" | grep -c 'key: NATS_WORKER_URL')" -eq 2 ]
+          if echo "$out" | grep -q 'key: NATS_URL$'; then exit 1; fi
+          echo "$out" | grep -q -- '- "--config=/etc/nats/nats.conf"'
+          echo "$out" | grep -q -- '- /etc/redis/redis.conf'
+          secret=$(helm template helix infra/helm/helix --show-only templates/secrets.yaml)
+          [ "$(echo "$secret" | awk '/ S3_ACCESS_KEY:/{print $2}' | tr -d '"' | base64 -d)" = helix-app ]
+          echo "$secret" | awk '/ redis.conf:/{print $2}' | tr -d '"' | base64 -d | grep -q '^requirepass '
+          echo "$secret" | awk '/ REDIS_URL:/{print $2}' | tr -d '"' | base64 -d | grep -Eq '^redis://:[A-Za-z0-9]{32}@helix-redis:6379/0$'
+          # Explicit passwords are used as given; URL-unsafe ones are refused.
+          helm template helix infra/helm/helix --set secrets.redisPassword=fixed-pass-1 --show-only templates/secrets.yaml \
+            | awk '/ REDIS_URL:/{print $2}' | tr -d '"' | base64 -d | grep -q '^redis://:fixed-pass-1@'
+          must_fail helm template helix infra/helm/helix --set 'secrets.natsWorkerPassword=bad@pass'
+          # S4.4: security contexts and NetworkPolicies.
+          [ "$(echo "$out" | grep -c 'runAsNonRoot: true')" -ge 10 ]
+          [ "$(echo "$out" | grep -c 'allowPrivilegeEscalation: false')" -ge 11 ]
+          [ "$(echo "$out" | grep -c '^kind: NetworkPolicy')" -eq 10 ]
+          [ "$(helm template helix infra/helm/helix --set networkPolicy.enabled=false | grep -c '^kind: NetworkPolicy' || true)" -eq 0 ]
+          # Ownership init containers on NATS, Qdrant and MinIO, and the switch that drops them.
+          [ "$(echo "$out" | grep -c -- '- name: fix-ownership')" -eq 3 ]
+          [ "$(echo "$out" | grep -c 'add: \["CHOWN", "DAC_OVERRIDE"\]')" -eq 3 ]
+          [ "$(helm template helix infra/helm/helix --set fixVolumeOwnership=false | grep -c -- '- name: fix-ownership' || true)" -eq 0 ]
+          # Worker /tmp is capped.
+          [ "$(echo "$out" | grep -c 'sizeLimit: 10Gi')" -eq 2 ]
+          # Training writes relative to the working directory, which must be writable.
+          [ "$(echo "$out" | grep -c 'workingDir: /tmp')" -eq 1 ]
+          # MinIO restarts when its root password changes.
+          helm template helix infra/helm/helix --show-only templates/minio-statefulset.yaml | grep -q 'checksum/secrets:'
+          # S1.6: worker data claim and finetune models claim.
+          data=$(helm template helix infra/helm/helix --set worker.data.existingClaim=helix-data \
+            --set worker.finetune.models.existingClaim=helix-models)
+          [ "$(echo "$data" | grep -c 'claimName: "helix-data"')" -eq 2 ]
+          [ "$(echo "$data" | grep -A1 'name: HELIX_DATA_DIR' | grep -c 'value: "/data"')" -eq 2 ]
+          echo "$data" | grep -q 'claimName: "helix-models"'
+          pvc=$(helm template helix infra/helm/helix --set worker.finetune.models.persistence.enabled=true)
+          echo "$pvc" | grep -q 'claimName: helix-finetune-models'
+          echo "$pvc" | grep -q '^kind: PersistentVolumeClaim'
+          # MinIO images: pinned by digest, and the same in the chart and in compose.
+          images=$(echo "$out" | awk '$1 == "image:" && /minio/ {print $2}' | tr -d '"' | sort -u)
+          [ "$(echo "$images" | wc -l)" -eq 2 ]
+          for img in $images; do
+            echo "$img" | grep -Eq '@sha256:[0-9a-f]{64}$'
+            grep -qF "image: $img" infra/compose/docker-compose.yml
+          done
+          # Postgres: PGDATA in a subdirectory, guarded against data at the volume root.
+          echo "$out" | grep -A1 'name: PGDATA' | grep -q 'value: /var/lib/postgresql/data/pgdata'
+          if helm template helix infra/helm/helix --set postgresql.pgdataSubdir= | grep -q 'name: PGDATA'; then exit 1; fi
+
+  # Installs the chart into kind and runs infra/helm/ci/kind-smoke.sh. The application images
+  # are not published yet, so infra/helm/ci/values-kind.yaml disables the orchestrator,
+  # collector and worker Deployments: their pods, their securityContexts in practice and their
+  # end-to-end wiring are NOT proven here. Their clients are exercised from the runner instead
+  # (internal/dispatch, helix.tools.redis_conn, helix.tools.blob) through port-forwards.
+  helm-kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: lint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.14.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the worker's datastore clients
+        # grpcio and protobuf let smoke_clients.py import the worker's RemoteEngine.
+        run: pip install "nats-py>=2.3" "redis>=5" "boto3>=1.34" "grpcio>=1.60" "protobuf>=4.25"
+      # kind >= v0.24 enforces NetworkPolicy with its default CNI (kindnet).
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          cluster_name: helix
+      - name: Install chart and run smoke checks
+        run: bash infra/helm/ci/kind-smoke.sh
+
+  # Installs the pre-hardening chart (datastores as root), seeds data, upgrades to this chart
+  # and checks that every datastore starts again with its data (infra/helm/ci/kind-upgrade.sh).
+  helm-kind-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: lint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.14.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the datastore clients
+        run: pip install "nats-py>=2.3" "boto3>=1.34"
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          cluster_name: helix
+      - name: Upgrade from the pre-hardening chart
+        run: bash infra/helm/ci/kind-upgrade.sh
+
+  # The compose dev stack enforces the same NATS users, Redis requirepass and scoped MinIO user.
+  compose-auth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A minio_data volume from the old root-running image: MinIO as root writes an object.
+      - name: Seed a root-written MinIO volume
+        run: |
+          set -x
+          compose() { docker compose -f infra/compose/docker-compose.yml "$@"; }
+          mc_image=$(compose config --format json | jq -er '.services["minio-init"].image')
+          compose run -d --name old-minio --user 0:0 --service-ports --no-deps minio \
+            server /data --console-address ":9001"
+          mc="docker run --rm -i --network host --entrypoint sh -e MC_HOST_root=http://helix:helixhelix@127.0.0.1:9100 $mc_image -ec"
+          $mc 'i=0; until mc ready root >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 60 ] || exit 1; sleep 2; done
+               mc mb root/helix-blobs; echo old | mc pipe root/helix-blobs/from-root'
+          docker stop old-minio && docker rm old-minio
+      - name: Boot NATS, Redis and MinIO
+        run: |
+          docker compose -f infra/compose/docker-compose.yml up -d --wait nats redis
+          docker compose -f infra/compose/docker-compose.yml up -d minio
+          docker compose -f infra/compose/docker-compose.yml up --exit-code-from minio-init minio-init
+      - name: Check credentials
+        run: |
+          set -x
+          must_fail() { if "$@"; then echo "unexpectedly succeeded: $*" >&2; exit 1; fi; }
+          box="docker run --rm --network host natsio/nats-box:0.20.2"
+          $box nats --server nats://orchestrator:orchestrator-dev@127.0.0.1:4222 stream add HELIX_TASKS \
+            --subjects 'helix.tasks.dispatch.*' --defaults
+          $box nats --server nats://orchestrator:orchestrator-dev@127.0.0.1:4222 pub helix.tasks.dispatch.research hi
+          must_fail $box nats --server nats://127.0.0.1:4222 pub helix.tasks.dispatch.research anon
+          must_fail $box nats --server nats://worker:worker-dev@127.0.0.1:4222 stream add OTHER --subjects other --defaults
+          docker compose -f infra/compose/docker-compose.yml exec -T redis redis-cli -a helix --no-auth-warning ping | grep -q PONG
+          docker compose -f infra/compose/docker-compose.yml exec -T redis sh -c 'unset REDISCLI_AUTH; redis-cli ping' | grep -q NOAUTH
+          # The same digest-pinned mc image as compose's minio-init.
+          mc_image=$(docker compose -f infra/compose/docker-compose.yml config --format json \
+            | jq -er '.services["minio-init"].image')
+          mc="docker run --rm -i --network host --entrypoint mc -e MC_HOST_app=http://helix-app:helix-app-dev@127.0.0.1:9100 $mc_image"
+          $mc ls app/helix-blobs
+          [ "$($mc cat app/helix-blobs/from-root)" = old ]
+          echo hi | $mc pipe app/helix-blobs/compose-smoke
+          must_fail $mc mb app/not-allowed
+          must_fail $mc admin info app
+      - name: Diagnostics
+        if: failure()
+        run: docker compose -f infra/compose/docker-compose.yml logs --tail=50

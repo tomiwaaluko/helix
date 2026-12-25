@@ -1,4 +1,4 @@
-{{- if .Values.orchestrator.autoscaling.enabled }}
+{{- if and .Values.orchestrator.enabled .Values.orchestrator.autoscaling.enabled }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:

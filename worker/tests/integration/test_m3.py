@@ -5,9 +5,9 @@ Exercises the paths that the unit tests fake: a live exactly-once sentinel and a
 blob round-trip through MinIO including a presigned GET.
 
     HELIX_INTEGRATION=1 \
-    REDIS_URL=redis://localhost:6379/0 \
+    REDIS_URL=redis://:helix@localhost:6379/0 \
     S3_ENDPOINT=http://localhost:9100 \
-    S3_ACCESS_KEY=helix S3_SECRET_KEY=helixhelix \
+    S3_ACCESS_KEY=helix-app S3_SECRET_KEY=helix-app-dev \
     python -m pytest tests/integration/test_m3.py -v
 """
 
@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(
 
 
 async def test_exactly_once_against_real_redis() -> None:
-    redis = get_redis(os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+    redis = get_redis(os.environ.get("REDIS_URL", "redis://:helix@localhost:6379/0"))
     assert redis is not None
     idem = Idempotency(redis, ttl_s=30)
     task_id = f"itest-{uuid.uuid4().hex}"

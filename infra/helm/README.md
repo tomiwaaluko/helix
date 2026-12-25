@@ -35,16 +35,22 @@ helm install helix infra/helm/helix \
 
 ## Production install
 
+`values-prod.yaml` refuses to render while any of these four is empty or still the public dev
+default. `openssl rand -hex` output is safe inside the connection URLs:
+
 ```bash
 helm install helix infra/helm/helix \
   -n helix \
   --create-namespace \
   -f infra/helm/helix/values-prod.yaml \
-  --set secrets.apiToken=<your-token> \
-  --set secrets.grpcToken=<strong-token> \
-  --set secrets.postgresPassword=<strong-password> \
-  --set secrets.minioRootPassword=<strong-password>
+  --set secrets.apiToken="$(openssl rand -hex 32)" \
+  --set secrets.grpcToken="$(openssl rand -hex 32)" \
+  --set secrets.postgresPassword="$(openssl rand -hex 24)" \
+  --set secrets.minioRootPassword="$(openssl rand -hex 24)"
 ```
+
+The API token you generate here is in the release Secret (`HELIX_API_TOKEN`). ClickHouse has no
+password and Qdrant no API key by default; only the NetworkPolicies protect them.
 
 ## First-time setup
 
@@ -70,6 +76,66 @@ After all pods are running:
    kubectl exec -n helix deploy/helix-worker \
      -- python -m helix.scripts.seed
    ```
+
+## Security defaults
+
+What the chart enforces out of the box. The `helm-kind` CI job checks each item on a kind
+cluster (datastores only, until the application images are published; see the job comment in
+`.github/workflows/helm-lint.yml`).
+
+- **NATS users (S4.2).** `nats.conf` (in the release Secret) defines an `orchestrator` and a
+  `worker` user. Anonymous clients are refused. The orchestrator may publish
+  `helix.tasks.dispatch.*` and create or update the `HELIX_TASKS` stream; workers may only look
+  up the stream, create or bind their durable consumers and ack. Both may subscribe to
+  `_INBOX.>` (JetStream API replies and push delivery), so one role can still read replies meant
+  for the other. A per-user inbox prefix would close that, but the clients have no URL setting
+  for it yet. The monitor port (8222) has no auth; only kubelet probes reach it under the
+  NetworkPolicies.
+- **Redis requirepass (S4.3).** The password is in `redis.conf` (mounted from the Secret, not on
+  the command line) and in `REDIS_URL` (`redis://:<password>@host:6379/0`).
+- **Scoped MinIO user (S4.5b).** Pods get `S3_ACCESS_KEY=helix-app`. The
+  `<release>-minio-setup` hook Job (post-install and post-upgrade) creates the buckets in
+  `minio.buckets`, a `helix-app` policy and the user. The policy allows object get/put and
+  listing on those buckets, plus `ListAllMyBuckets` (the worker lists buckets at startup). It
+  does not allow creating or deleting buckets, deleting objects, or admin calls. The root
+  credentials are used only by the MinIO server and the hook.
+- **Generated passwords.** `secrets.natsOrchestratorPassword`, `natsWorkerPassword`,
+  `redisPassword` and `minioAppPassword` default to empty. An empty one is read back from the
+  existing release Secret, or generated (32 characters) on first install. GitOps tools that render
+  with `helm template` cannot read the Secret back, so every render would rotate the passwords.
+  For those, set the passwords explicitly. Allowed characters: `A-Z a-z 0-9 . _ ~ -`, at least 8.
+- **Pod security (S4.4).** Every pod runs non-root, with `RuntimeDefault` seccomp, no privilege
+  escalation, all capabilities dropped and no service-account token. Every container has a
+  read-only root filesystem except ClickHouse, whose entrypoint writes `users.d/` at startup.
+  Writable paths are emptyDirs (`/tmp`, Redis `/data`, Qdrant `/qdrant/snapshots`, the Postgres
+  socket dir). App pods run as uid 65532; the workers get `HOME=/tmp`. Override with
+  `<component>.podSecurityContext` and `<component>.securityContext`.
+- **NetworkPolicies (S4.4).** `networkPolicy.enabled` (default true) denies all ingress to
+  release pods and then allows each port only from the components that use it. Postgres and
+  NATS accept the orchestrator and workers. Redis and Qdrant accept workers only. ClickHouse
+  accepts the collector, orchestrator and workers, and MinIO accepts the orchestrator, workers
+  and the setup Job. The collector accepts the orchestrator and workers. The orchestrator
+  accepts gRPC from workers and REST from `networkPolicy.orchestratorHttpFrom` (default: any pod
+  in the namespace; add your ingress controller when `ingress.enabled`). Datastore pods may
+  only send DNS (`networkPolicy.restrictDatastoreEgress`). The policies need a CNI that enforces
+  them; without one they are accepted and ignored. `kubectl port-forward` is not subject to them.
+
+## Worker data and models (S1.6)
+
+- `worker.data.existingClaim`: a PVC you provide with the BM25 index
+  (`bright_bm25_index.pkl`), `corpus.jsonl` and `datasets/<split>.jsonl`. It is mounted read-only
+  at `/data` in both pools, with `HELIX_DATA_DIR=/data`. Several pods mount it, so use a
+  ReadOnlyMany or ReadWriteMany claim, or keep the pods on one node. Without it the workers have
+  no data and fail at startup.
+- The finetune pool's `HELIX_MODELS_DIR` (`/models`) holds training output and serving
+  checkpoints. `worker.finetune.models.existingClaim` mounts your PVC there.
+  `worker.finetune.models.persistence.enabled` makes the chart create one
+  (`<release>-finetune-models`, kept on uninstall). Otherwise it is an emptyDir, as before;
+  every checkpoint is uploaded to MinIO before the job completes. With more than one replica,
+  a ReadWriteOnce claim needs all pods on one node.
+- The research pool now gets a writable emptyDir `/models` too (`HELIX_MODELS_DIR`): it extracts
+  promoted checkpoints there. It used to resolve to `<data dir>/models`, which is read-only
+  once the data claim is mounted.
 
 ## Accessing services
 
@@ -100,13 +166,92 @@ kubectl port-forward -n helix svc/helix-minio 9101:9101
 
 ## Upgrading
 
+Helm does not carry `--set` values over to the next release, so pass every credential again or
+it reverts to the public default. Read the current ones back from the release Secret:
+
 ```bash
+current() { kubectl get secret -n helix helix-secrets -o "jsonpath={.data.$1}" | base64 -d; }
+
 helm upgrade helix infra/helm/helix \
   -n helix \
   -f infra/helm/helix/values-prod.yaml \
-  --set secrets.apiToken=<your-token> \
-  --set secrets.grpcToken=<strong-token>
+  --set secrets.apiToken="$(current HELIX_API_TOKEN)" \
+  --set secrets.grpcToken="$(current HELIX_GRPC_TOKEN)" \
+  --set secrets.postgresPassword="$(current POSTGRES_PASSWORD)" \
+  --set secrets.minioRootPassword="$(current MINIO_ROOT_PASSWORD)" \
+  --set secrets.clickhousePassword="$(current CLICKHOUSE_PASSWORD)"
 ```
+
+Add the other flags you installed with (`worker.data.existingClaim`,
+`postgresql.pgdataSubdir`, and so on). If the release still uses a dev default,
+`values-prod.yaml` refuses it. Pass a new value instead. For Postgres, change it in the database
+first, because the server reads `POSTGRES_PASSWORD` only when it initialises an empty volume:
+
+```bash
+kubectl exec -n helix helix-postgresql-0 -- \
+  psql -U helix -d helix -c "ALTER USER helix PASSWORD '<new-password>'"
+```
+
+A new API token also has to reach whatever calls the API.
+
+### Upgrading to the hardened chart (S4.2-S4.5b, S1.6)
+
+Read this before you run `helm upgrade` on a release installed before this change.
+
+1. **Postgres data location.** New installs keep PGDATA in `pgdata/` inside the volume, because
+   the non-root server cannot run initdb on a mount root it does not own. An existing release
+   has its data at the volume root, so set `--set postgresql.pgdataSubdir=""`. If you forget, the
+   `check-pgdata` init container stops the pod with a message; it never creates an empty
+   cluster on top of your data. To recover, upgrade again with the flag, then delete the stuck
+   pod (`kubectl delete pod <release>-postgresql-0`): the StatefulSet does not replace it itself.
+2. **File ownership.** The datastores now run as non-root uids: Postgres 999, ClickHouse 101,
+   Redis 999, NATS/MinIO/Qdrant 1000. NATS, MinIO and Qdrant used to run as root, and `fsGroup`
+   changes only the group (hostPath and local-path volumes ignore it altogether), so their new
+   user could not write its own files. With `fixVolumeOwnership` (default `true`) each of the
+   three runs a `fix-ownership` init container first: root, only `CHOWN` and `DAC_OVERRIDE`, and
+   it changes only files that have another owner. It scans the volume on every pod start; you
+   can set `fixVolumeOwnership=false` once the upgrade is done. A namespace that enforces the
+   `restricted` Pod Security Standard rejects it: set `false` and chown the three volumes to
+   1000:1000 yourself before upgrading.
+3. **Client credentials change at once.** The upgrade turns on NATS auth and Redis
+   requirepass and switches clients to the scoped MinIO user. Old pods without the new
+   credentials are refused until they roll. The checksum annotation rolls every pod in the same
+   upgrade, so expect a short gap in dispatch. The minio-setup hook runs after the new pods are
+   created, so workers can crash-loop briefly until the `helix-app` user exists. The Secret's
+   `NATS_URL` key is gone, replaced by `NATS_ORCHESTRATOR_URL` and `NATS_WORKER_URL`: an old
+   orchestrator or worker pod that restarts or is re-created mid-rollout (eviction, HPA) stays
+   in `CreateContainerConfigError` until the rollout replaces it. Anything else of yours that
+   reads `NATS_URL` from the Secret has to switch.
+4. **NATS state.** The `HELIX_TASKS` stream and its consumers survive. The orchestrator user may
+   only create or update that one stream, and workers cannot create other streams.
+5. **NetworkPolicies.** If anything outside the chart reaches a datastore or the orchestrator
+   (a dashboard in another namespace, backups, metrics scraping on NATS 8222 or ClickHouse),
+   add a policy for it, or set `networkPolicy.enabled=false` while you do.
+6. **MinIO image.** `minio/minio` and `minio/mc` are no longer on Docker Hub. The chart
+   defaults to Chainguard's `minio` and `minio-client` images, pinned by digest (`minio.image`,
+   `minio.mcImage`). Override both to use another registry or your own mirror.
+7. **Worker data.** Set `worker.data.existingClaim`. `HELIX_MODELS_DIR` stays `/models` for the
+   finetune pool and is new for the research pool.
+
+### Rolling back past the hardened chart
+
+`helm rollback` restores the old manifests, and they name `minio/minio:latest`, which Docker Hub
+no longer serves (a node that still has it cached keeps working). Point MinIO at the pinned
+image and keep it on a uid that owns the data, then replace the stuck pod:
+
+```bash
+helm rollback helix <revision> -n helix
+kubectl set image -n helix statefulset/helix-minio minio=<minio.image from values.yaml>
+kubectl patch -n helix statefulset/helix-minio --type=merge \
+  -p '{"spec":{"template":{"spec":{"securityContext":{"runAsUser":1000,"runAsGroup":1000}}}}}'
+kubectl delete pod -n helix helix-minio-0
+```
+
+The old chart's NATS and Qdrant run as root again and read the data as it is, and the Secret
+gets `NATS_URL` back. NATS auth, Redis requirepass and the NetworkPolicies are gone after a
+rollback. Upgrading again repairs the ownership of anything written in between.
+If the old revision's worker image predates S5.1, follow
+[Rolling back the workers](#rolling-back-the-workers) first.
 
 ## Rolling back the workers
 
@@ -141,10 +286,20 @@ kubectl delete pvc -n helix -l app.kubernetes.io/instance=helix
 
 | Key | Default | Description |
 |-----|---------|-------------|
+| `secrets.rejectDevDefaults` | `false` (`true` in `values-prod.yaml`) | Fail the render on empty or default credentials |
+| `fixVolumeOwnership` | `true` | Root init container that chowns the NATS, Qdrant and MinIO volumes |
+| `worker.tmpSizeLimit` | `10Gi` | Cap on each worker's `/tmp` (span log, model caches); over it the pod is evicted |
 | `secrets.apiToken` | `dev-token` | HELIX_API_TOKEN (required) |
 | `secrets.grpcToken` | `dev-grpc-token` | HELIX_GRPC_TOKEN shared by orchestrator and workers (required; override in production) |
 | `secrets.postgresPassword` | `helix` | PostgreSQL password |
-| `secrets.minioRootPassword` | `helixhelix` | MinIO root password |
+| `secrets.minioRootPassword` | `helixhelix` | MinIO root password (server and setup Job only) |
+| `secrets.natsOrchestratorPassword` / `natsWorkerPassword` | generated | NATS role passwords |
+| `secrets.redisPassword` | generated | Redis `requirepass` |
+| `secrets.minioAppPassword` | generated | Scoped MinIO app user (`minio.appUser`) password |
+| `networkPolicy.enabled` | `true` | Ingress allow-lists and datastore egress (DNS only) |
+| `worker.data.existingClaim` | `""` | PVC with the worker data (`HELIX_DATA_DIR`) |
+| `worker.finetune.models.existingClaim` | `""` | PVC for the finetune pool's `/models` |
+| `orchestrator.enabled` / `collector.enabled` / `worker.enabled` | `true` | Render the app Deployments |
 | `orchestrator.replicaCount` | `1` | Orchestrator pod count |
 | `worker.replicaCount` | `1` | Research worker pod count |
 | `worker.finetune.replicaCount` | `1` | Finetune worker pod count |

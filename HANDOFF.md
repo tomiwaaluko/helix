@@ -5,6 +5,47 @@
 
 ---
 
+## 2026-12-25 — Claude Code → next session (PR #37: NATS permissions for the pull consumer)
+
+**Last commit / working tree:** this commit, on top of `6d75503`, on `infra/helm-auth-hardening`; tree clean after it.
+
+**Shipped:** the Codex P1 on `6d75503`: NATS permissions for #34's pull consumer in the chart and compose configs, and a smoke test that runs the worker's own consumer setup. Run against `nats:2.10-alpine` with the compose config, it fails before the change (pull times out) and passes after.
+
+**Next:** CI, Codex and independent review on the new head. The MinIO image choice is still the owner's.
+
+---
+
+## 2026-12-25 01:16 EST — Claude Code → next session (PR #37: review findings fixed)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+ed62319 Merge origin/master (#31) into infra/helm-auth-hardening
+```
+
+```
+HEAD detached from 8234c7d
+nothing to commit, working tree clean
+```
+
+**Current task:** fix the independent review findings on PR #37 (branch
+`infra/helm-auth-hardening`), keep CI green, request `@codex review`. Not to be merged by the agent.
+
+**Shipped:**
+- Upgrade crash loop: reproduced in CI for NATS, Qdrant and MinIO (not MinIO only), fixed with a
+  root `fix-ownership` init container; compose has `minio-permissions`.
+- `values-prod.yaml` refuses empty or default credentials; upgrade command passes all of them;
+  rollback documented and exercised by `helm-kind-upgrade`; worker `/tmp` capped.
+- ClickHouse/Qdrant auth is logged as an open issue in `ISSUES.md`, not fixed.
+
+**Next:** confirm CI on the pushed head (the fixes had not run when this was written), then review.
+
+**Open questions (owner):** keep the Chainguard MinIO images or choose another source.
+
+**Gotchas:** `helm lint` ignores `fail`. No Helm or Docker on this machine: chart and compose are
+verified only on GitHub runners. The chart's app pods are disabled in the kind jobs, so they have
+not run against the #31 worker image (its image user is 10001; the chart sets 1000).
+
 ## 2026-12-25 — Claude Code → next session (graceful restart lost the shutdown redelivery)
 
 **Timestamp:** 2026-12-25 02:26 EST
@@ -256,6 +297,37 @@ tests and the holdout integrity script.
 
 **Branch note:** pushed from a detached HEAD; the local `t3/worker-image` in another worktree is
 behind `origin` and needs a fast-forward.
+
+## 2026-12-24 — Claude Code → next session (PR #37: Helm hardening, kind smoke fix)
+
+**Timestamp:** 2026-12-24 20:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+3b4a899 Merge origin/master (#35) and let the orchestrator list consumers
+```
+```
+HEAD detached from origin/infra/helm-auth-hardening
+nothing to commit, working tree clean
+```
+
+**Current task:** finish PR #37 (branch `infra/helm-auth-hardening`): green CI, then mark it ready.
+Not to be merged by the agent.
+
+**What shipped:**
+- Kind smoke: `nats-server` resets a refused connection, which killed `kubectl port-forward`.
+  `kind-smoke.sh` now restarts its forwards, and the refusal checks pass only on the server's
+  authorization error.
+- Both MinIO images are pinned by digest in the chart and compose; `lint` checks the two agree.
+- Merged `master` through #35. The orchestrator NATS user may now list `HELIX_TASKS` consumers,
+  which the new queue gauges need.
+
+**What's next:** check CI on the pushed head, update the PR body, mark ready, independent review.
+
+**Open questions / gotchas:**
+- Owner decision: `cgr.dev/chainguard/*` replaced `minio/*`, which left Docker Hub. To change it,
+  edit `minio.image`/`minio.mcImage` in `values.yaml` and the two images in compose.
+- The kind smoke leaves the orchestrator, collector and worker Deployments disabled.
 
 ## 2026-12-24 18:00 -05:00 — Devin (T3 Code) → next session (S1.7 images: PR #29 + stacked PR #33)
 

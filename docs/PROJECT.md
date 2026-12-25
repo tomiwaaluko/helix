@@ -866,10 +866,11 @@ qdrant.
 helm install helix infra/helm/helix -n helix --create-namespace \
   --set secrets.apiToken=<token>
 
-# Production (HPA 2–6 + PDB enabled in values-prod.yaml)
+# Production (HPA 2–6 + PDB enabled in values-prod.yaml; refuses dev default credentials)
 helm install helix infra/helm/helix -n helix --create-namespace \
   -f infra/helm/helix/values-prod.yaml \
   --set secrets.apiToken=<token> \
+  --set secrets.grpcToken=<token> \
   --set secrets.postgresPassword=<pw> \
   --set secrets.minioRootPassword=<pw>
 ```

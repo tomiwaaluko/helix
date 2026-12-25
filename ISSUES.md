@@ -23,6 +23,100 @@
 
 ---
 
+## Helm chart
+
+### Finetune training failed on the read-only root filesystem
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** `OSError: [Errno 30] Read-only file system: 'checkpoints'` from `model.fit`; `finetune_job` is at-most-once, so it is not retried.
+- **Root cause:** `sentence-transformers` creates a relative `checkpoints/`, and the image's `WORKDIR` is read-only under `readOnlyRootFilesystem`.
+- **Fix:** `workingDir: /tmp` on the `worker-finetune` container.
+- **Guard:** the `helm-lint` job checks the rendered `workingDir`. No job trains inside the chart.
+- **Watch for:** the kind jobs disable the app pods, so a green run says nothing about what the workers can write.
+
+### Open: REST runs go to a pool the chart's worker does not listen on
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** a `deep_research` run created over REST stays pending.
+- **Root cause:** `internal/api/handler.go` publishes to a pool named after the workflow (`deep_research`); the chart and `make worker` run pool `research`. It predates this chart.
+- **Fix:** not fixed yet.
+
+### A ":" in the MinIO root password broke the setup Job
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from a Codex review of PR #37
+- **Symptom:** the `minio-setup` hook times out waiting for MinIO, so install or upgrade fails, although the server accepted the password.
+- **Root cause:** the Job built `MC_HOST_helix=http://user:password@host`. `mc` reads a third `:` field as a session token.
+- **Fix:** pass the root keys to `mc alias set` on stdin (`minio-setup-job.yaml`), which also keeps them out of the process arguments.
+- **Guard:** `infra/helm/ci/values-kind.yaml` installs with a root password containing `:` and `@` (`helm-kind` job).
+- **Watch for:** credentials pasted into a URL. The compose `minio-init` uses `MC_HOST_` with a fixed password.
+
+### NATS allow-list refused the pull consumer, and CI did not see it
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** with the hardened chart or compose stack, a current worker cannot fetch tasks: the pull times out and the server logs a permissions violation on `$JS.API.CONSUMER.MSG.NEXT`.
+- **Root cause:** the permissions were written for the push consumer while PR #34 moved the worker to a pull consumer on `master`. The two merged cleanly. The kind jobs disable the app pods, and `smoke_clients.py` imitated the old push subscription instead of calling worker code.
+- **Fix:** grant `CONSUMER.MSG.NEXT` and deletion of the two legacy consumers in `_helpers.tpl` and `infra/compose/nats.conf`.
+- **Guard:** `smoke_clients.py` now creates and pulls the consumer through `RemoteEngine` (`helm-kind` job). It does not check `infra/compose/nats.conf`.
+- **Watch for:** a test that imitates a client's calls keeps passing after the client changes.
+
+### Upgrading to non-root pods crash-looped NATS, Qdrant and MinIO
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** After `helm upgrade` from the old chart: MinIO `Unable to write to the backend`,
+  NATS `Can't start JetStream: storage directory is not writable`, Qdrant panic with `Wal error`.
+  In compose, with the old `minio_data` volume, `minio-init` hung until the job timed out: `mc
+  ready` did not return, so the script's 60-try limit never ended it.
+- **Root cause:** those three ran as root and wrote root-owned files. `fsGroup` changes only the
+  group, and hostPath-style volumes (kind's local-path) ignore it. Postgres, Redis and ClickHouse
+  were unaffected: their entrypoints already dropped to the uid the new chart uses. A fresh
+  install never shows this, so the first kind smoke test passed.
+- **Fix:** `helix.fixOwnership` root init container (`templates/_helpers.tpl`), compose
+  `minio-permissions` service. That service first failed in CI with `find:
+  /data/.minio.sys/tmp-old: No such file or directory`: `docker compose up minio-init` runs it a
+  second time beside a live server, so it now checks for leftovers instead of trusting `find`'s
+  exit status.
+- **Guard:** CI `helm-kind-upgrade` (`infra/helm/ci/kind-upgrade.sh`) and the seeded root-owned
+  volume in `compose-auth`; the upgrade job failed and the compose job hung on `2f5886b`, before
+  the fix.
+- **Watch for:** any change to `runAsUser` or an image's default uid. Under the `restricted` Pod
+  Security level a root init container is rejected: set `fixVolumeOwnership: false` and chown by
+  hand.
+
+### A production render accepted the public dev credentials
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** `helm template -f values-prod.yaml` rendered `dev-token`, `dev-grpc-token`,
+  Postgres `helix` and MinIO `helixhelix`. The README upgrade command set only the two tokens, so
+  it also reset changed database passwords in the Secret to the defaults.
+- **Root cause:** `values.yaml` carries working dev defaults and `values-prod.yaml` overrode none.
+- **Fix:** `secrets.rejectDevDefaults` (on in `values-prod.yaml`); upgrade command reads the live
+  Secret.
+- **Guard:** helm-lint "Assert production values refuse dev credentials". `helm lint` ignores
+  `fail`, so only `helm template` can test this.
+- **Watch for:** a new secret with a default must be added to `helix.rejectDevSecrets`.
+
+### Open: ClickHouse and Qdrant have no authentication
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from review of the hardening change
+- **Symptom:** the ClickHouse admin user has an empty password by default
+  (`secrets.clickhousePassword: ""`) and Qdrant has no API key.
+- **Root cause:** the hardening covered NATS, Redis and MinIO; these two predate it.
+- **Fix:** not fixed. Follow-up: set a ClickHouse password and a Qdrant API key, and pass both to
+  their clients.
+- **Guard:** none. Only the NetworkPolicies restrict who can reach them, and they do nothing on a
+  CNI that does not enforce them.
+- **Watch for:** any install with `networkPolicy.enabled: false`, or a port exposed outside the
+  cluster.
+
+### Worker spans could not be written on a read-only root filesystem
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** With `readOnlyRootFilesystem: true`, closing any retrieval or LLM span in a worker pod would raise and fail the task.
+- **Root cause:** `SpanLogger` appends to the relative path `data/spans.jsonl`; neither worker deployment mounts anything writable there. The kind smoke test does not run worker pods, so it could not show this.
+- **Fix:** `HELIX_SPANS_PATH` overrides the default; the chart sets it to `/tmp/spans.jsonl` in both pools.
+- **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
+- **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
+
 ## Worker
 
 ### A graceful restart redelivered the shutdown nak to the exiting worker
@@ -537,6 +631,61 @@
 
 ## Environment & tooling
 
+### MinIO images are gone from Docker Hub
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `docker compose up` and the kind install fail with `pull access denied for
+  minio/minio, repository does not exist`. The chart's `minio/minio:latest` and compose's pinned
+  `minio/minio:RELEASE.2024-06-13T22-53-53Z` both stopped pulling. `minio/mc` is gone too.
+- **Root cause:** MinIO no longer publishes community images on Docker Hub. Anonymous pulls from
+  quay.io also failed when probed.
+- **Fix:** chart and compose use `cgr.dev/chainguard/minio` and
+  `cgr.dev/chainguard/minio-client:latest-dev`, pinned by index digest. The `-dev` variant has a
+  shell, which the setup scripts need. Chainguard's free tier only has moving tags. The plain
+  image has no `mc` either, so compose dropped the MinIO healthcheck: `minio-init` waits with
+  `mc ready` instead. Whether to keep Chainguard is still an owner decision.
+- **Guard:** the helm-lint `lint` job requires the chart and compose refs to match and carry a
+  digest; `compose-auth` and `helm-kind` pull both images.
+- **Watch for:** the free registry dropping an old digest (bump both files together), or changed
+  behaviour after a bump (e.g. `mc admin` syntax). For production, mirror the images.
+
+### `kubectl port-forward` exits when the server resets a connection
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** the `helm-kind` client checks failed with `nats checks raised TimeoutError` right
+  after the Go wrong-password test, while Redis and MinIO passed. The port-forward log ended in
+  `connection reset by peer` and `error: lost connection to pod`.
+- **Root cause:** nats-server resets a connection it refuses, which makes `kubectl port-forward`
+  exit, so later checks dialled a closed port. nats-py keeps retrying a closed port for about
+  120s even with `allow_reconnect=False`, which hid the cause behind a timeout.
+- **Fix:** `infra/helm/ci/kind-smoke.sh` restarts each forward when it exits. The refusal checks
+  retry transport errors and pass only on the server's authorization error (`NoServersError`
+  used to count as a refusal).
+- **Guard:** the `helm-kind` job. A negative test must tell "refused" apart from "unreachable".
+
+### `mc admin user info | grep <policy>` always matches
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the scoped MinIO user existed but every call returned `AccessDenied`, even
+  ListBuckets.
+- **Root cause:** the setup scripts attached the policy only when `mc admin user info` did not
+  mention `helix-app`. The user is also named `helix-app`, so the grep always matched and the
+  attach never ran.
+- **Fix:** always run `mc admin policy attach`. It fails when the policy is already attached, so
+  that case falls back to checking `"policyName": "helix-app"` in the `--json` output.
+- **Guard:** `infra/helm/ci/smoke_clients.py` (helm-kind) and `mc ls app/helix-blobs`
+  (compose-auth).
+
+### `! cmd` never fails a GitHub Actions step
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** a negative check written as `! cmd` passed even when `cmd` succeeded.
+- **Root cause:** `bash -e` does not exit on a pipeline negated with `!`, so only a final `! cmd`
+  can fail the step.
+- **Fix:** CI uses `must_fail() { if "$@"; then exit 1; fi; }`, or `if ...; then exit 1; fi` for
+  pipelines.
+- **Watch for:** any new `! ...` line in workflow `run:` blocks.
+
 ### Host machine with a group-writable `/opt`: the image marker probe must not turn absence into an error
 
 - **Date / session:** 2026-12-20, Devin (S1.7 phase A review)
@@ -765,6 +914,20 @@
 ---
 
 ## Pipeline / design traps
+
+### Queue metrics and the NATS allow list broke each other with no merge conflict
+
+- **Date / session:** 2026-12-24, Claude Code (PR #37)
+- **Symptom:** with the S4.2 NATS users and the S5.6 queue gauges together, the server logs
+  `Publish Violation - User "orchestrator", Subject "$JS.API.CONSUMER.LIST.HELIX_TASKS"` on every
+  scrape, `TaskQueueStats` times out after 2s and `helix_tasks_queue_scrape_ok` stays 0.
+- **Root cause:** S5.6 added `ListConsumers` while the allow list, written on another branch,
+  covered only the calls that existed then. Each branch passed CI on its own.
+- **Fix:** allow that subject for the orchestrator in `infra/helm/helix/templates/_helpers.tpl`
+  and `infra/compose/nats.conf`.
+- **Guard:** `TestKind_OrchestratorReadsQueueStats` (`internal/dispatch/nats_kind_test.go`).
+- **Watch for:** any new NATS or JetStream call in `internal/dispatch` or the worker needs its
+  subject in both allow lists; a denied request shows up as a timeout, not as an auth error.
 
 ### A finished finetune task was matched to its embedding job by a worker-supplied ID and could half-apply
 
