@@ -5,6 +5,15 @@
 
 ---
 
+## 2026-12-25 00:10 -05:00 — Claude Code (T3 sub-agent) → next session (#36 now holds #28's fixes)
+
+Merged #28 (`55448b1`) into `t3/sbx04-canary` as `52f159c`; only CHANGELOG/HANDOFF conflicted. #36 adds no
+`oci` CLI call, so the `--region` fix needs nothing extra there. `git status` was clean after the merge.
+Local: sandbox 1042 passed, 2 skipped; `verify.py static` 32/0; OCI 34; `infra/docker` static 114; canary 9,
+ruff and mypy clean. **Next:** hosted CI and `sandbox-rehearsal` on both heads. Merge #28 with a merge commit.
+
+---
+
 ## 2026-12-25 00:00 -05:00 — Claude Code (T3 sub-agent) → next session (SBX PR #28/#36: master merge, review fixes)
 
 **Shipped (#28, unmerged):** merged master through #33; orchestrator metrics listener off in the sandbox
