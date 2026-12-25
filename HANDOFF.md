@@ -5,6 +5,43 @@
 
 ---
 
+## 2026-12-24 — Claude Code → next session (PR #31: input limit restored in image mode)
+
+**Timestamp:** 2026-12-24 23:44 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+1ab6c42 ci: move the worker image's latest tag only for the highest vX.Y.Z
+```
+
+```
+HEAD detached from origin/t3/worker-image
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged the updated `t3/worker-model-policy` (#27, which now carries `origin/master`
+`ccd7663`) into this branch; only `HANDOFF.md` conflicted and both sides are kept. Fixed the Codex
+P2: `apply_embedder_checkpoint` now restores `model_max_length` from the validated
+`tokenizer_config.json`, only ever lowering the baked limit. The image's `latest` tag now moves only
+for the highest `vX.Y.Z` tag.
+
+**Verified:** `ruff check`, `ruff format --check`, `mypy --strict helix/` clean; `pytest tests/
+--ignore=tests/integration` 418 passed, 104 skipped, 3 failed (the same three that fail on plain
+master on this Windows host). One earlier run also failed
+`test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]`; it passed on rerun (timing).
+The new parity test failed before the fix (vectors differed by up to 0.048). The workflow's tag step
+was run against a fake tag list.
+
+**Not run here:** the Docker image build, the real-Nomic round trip in
+`infra/worker/ci/checkpoint_roundtrip.py`, the startup check (all in `worker-image` CI), integration
+tests and the holdout integrity script.
+
+**Next:** check `ci` and `worker-image` on the pushed head; address the Codex re-review.
+
+**Branch note:** pushed from a detached HEAD; the local `t3/worker-image` in another worktree is
+behind `origin` and needs a fast-forward.
+
 ## 2026-12-24 — Claude Code → next session (PR #27: master merged)
 
 **Timestamp:** 2026-12-24 23:20 EST
