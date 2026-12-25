@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 )
@@ -18,6 +19,20 @@ type Config struct {
 	APIToken      string
 	ClickHouseURL string // optional; enables GET /api/v1/runs/{id}/trace when set
 	MetricsAddr   string // Prometheus listen address; "off" disables
+
+	GRPCToken           string // shared worker token; empty disables gRPC auth (loopback only)
+	GRPCTLSCertFile     string // optional; set together with GRPCTLSKeyFile
+	GRPCTLSKeyFile      string
+	GRPCMaxRecvMsgBytes int
+}
+
+// BindsLoopback reports whether BindAddr is only reachable from this host.
+func (c Config) BindsLoopback() bool {
+	if c.BindAddr == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(c.BindAddr)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Load reads configuration from environment variables and returns a validated Config.
@@ -29,6 +44,10 @@ type Config struct {
 //   - HTTP_PORT     (default: 8080)
 //   - HELIX_API_TOKEN (required)
 //   - HELIX_METRICS_ADDR (default: 127.0.0.1:9464; "off" disables; unauthenticated)
+//   - HELIX_GRPC_TOKEN (required unless BIND_ADDR is a loopback address)
+//   - HELIX_GRPC_TLS_CERT_FILE, HELIX_GRPC_TLS_KEY_FILE (optional; set both or neither)
+//   - HELIX_GRPC_MAX_RECV_MSG_BYTES (default: 4194304)
+//   - CLICKHOUSE_URL (optional)
 func Load() (Config, error) {
 	cfg := Config{
 		DatabaseURL: envOrDefault("DATABASE_URL", "postgres://helix:helix@localhost:5432/helix?sslmode=disable"),
@@ -37,6 +56,8 @@ func Load() (Config, error) {
 		GRPCPort:    50051,
 		HTTPPort:    8080,
 		MetricsAddr: envOrDefault("HELIX_METRICS_ADDR", "127.0.0.1:9464"),
+
+		GRPCMaxRecvMsgBytes: 4 << 20,
 	}
 
 	if raw := os.Getenv("GRPC_PORT"); raw != "" {
@@ -61,6 +82,28 @@ func Load() (Config, error) {
 	}
 
 	cfg.ClickHouseURL = os.Getenv("CLICKHOUSE_URL")
+
+	cfg.GRPCTLSCertFile = os.Getenv("HELIX_GRPC_TLS_CERT_FILE")
+	cfg.GRPCTLSKeyFile = os.Getenv("HELIX_GRPC_TLS_KEY_FILE")
+	if (cfg.GRPCTLSCertFile == "") != (cfg.GRPCTLSKeyFile == "") {
+		return Config{}, errors.New("config: HELIX_GRPC_TLS_CERT_FILE and HELIX_GRPC_TLS_KEY_FILE must be set together")
+	}
+
+	cfg.GRPCToken = os.Getenv("HELIX_GRPC_TOKEN")
+	if cfg.GRPCToken == "" && !cfg.BindsLoopback() {
+		return Config{}, errors.New("config: HELIX_GRPC_TOKEN is required when BIND_ADDR is not a loopback address")
+	}
+
+	if raw := os.Getenv("HELIX_GRPC_MAX_RECV_MSG_BYTES"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid HELIX_GRPC_MAX_RECV_MSG_BYTES %q: %w", raw, err)
+		}
+		if n <= 0 {
+			return Config{}, fmt.Errorf("config: invalid HELIX_GRPC_MAX_RECV_MSG_BYTES %q: must be > 0", raw)
+		}
+		cfg.GRPCMaxRecvMsgBytes = n
+	}
 
 	return cfg, nil
 }
