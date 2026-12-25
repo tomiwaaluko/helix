@@ -1,5 +1,6 @@
 import base64
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -61,13 +62,13 @@ def test_bad_config_is_refused(over: dict[str, str]) -> None:
 @pytest.mark.parametrize(
     ("over", "usage", "needle"),
     [
-        ({"SBX_OCPUS": "5"}, FREE, "SBX_OCPUS"),
-        ({"SBX_MEMORY_GB": "25"}, FREE, "SBX_MEMORY_GB"),
+        ({"SBX_OCPUS": "3"}, FREE, "SBX_OCPUS"),
+        ({"SBX_MEMORY_GB": "13"}, FREE, "SBX_MEMORY_GB"),
         ({"SBX_BOOT_GB": "201"}, FREE, "SBX_BOOT_GB"),
         ({"SBX_BOOT_GB": "20"}, FREE, "SBX_BOOT_GB"),
         ({}, ocisbx.Usage("us-phoenix-1", 0, 0, 0), "home region"),
-        ({}, ocisbx.Usage("us-ashburn-1", 3, 0, 0), "OCPUs would total 5"),
-        ({}, ocisbx.Usage("us-ashburn-1", 0, 13, 0), "memory would total 25"),
+        ({}, ocisbx.Usage("us-ashburn-1", 1, 0, 0), "OCPUs would total 3"),
+        ({}, ocisbx.Usage("us-ashburn-1", 0, 1, 0), "memory would total 13"),
         ({}, ocisbx.Usage("us-ashburn-1", 0, 0, 150), "would total 250"),
     ],
 )
@@ -79,7 +80,7 @@ def test_anything_beyond_always_free_is_refused(
 
 
 def test_full_allowance_is_still_free() -> None:
-    c = cfg(SBX_OCPUS="4", SBX_MEMORY_GB="24", SBX_BOOT_GB="200")
+    c = cfg(SBX_OCPUS="2", SBX_MEMORY_GB="12", SBX_BOOT_GB="200")
     assert ocisbx.free_only_errors(c, FREE) == []
 
 
@@ -108,28 +109,60 @@ def test_cloud_init_is_key_only_and_firewalled() -> None:
     assert "GatewayPorts no" in text
 
 
+def test_host_firewall_is_not_ufw_and_survives_a_reboot() -> None:
+    text = ocisbx.cloud_init(cfg())
+    code = "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))
+    assert "ufw" not in code.lower()
+    assert "-s 203.0.113.7/32 --dport 22 -j ACCEPT" in code
+    assert "-A HELIX-INPUT -j DROP" in code
+    assert "[systemctl, enable, --now, helix-firewall]" in code
+    # The image's own rules (iSCSI boot volume among them) are never flushed or replaced.
+    assert "iptables -F\n" not in code and "iptables-restore" not in code
+    assert 'if [ "0" = 1 ]' in code
+    assert 'if [ "1" = 1 ]' in ocisbx.cloud_init(cfg(SBX_PUBLIC_WEB="1"))
+
+
+def test_ipv6_operator_address_is_refused() -> None:
+    with pytest.raises(ocisbx.PlanError, match="IPv4"):
+        cfg(SBX_OPERATOR_CIDR="2001:db8::1/128")
+
+
 class FakeOci:
     """Records every oci call and answers from canned listings."""
 
     def __init__(
-        self, listings: dict[str, list[dict[str, object]]] | None = None
+        self,
+        listings: dict[str, list[dict[str, object]]] | None = None,
+        region: str = "us-ashburn-1",
     ) -> None:
-        self.calls: list[list[str]] = []
+        self.calls: list[list[str]] = []  # without the --region prefix
         self.listings = listings or {}
+        self.region = region
 
     def __call__(self, cmd: list[str]) -> object:
+        # Every call, from every command, must name the validated region.
+        assert cmd[:2] == ["--region", self.region], cmd
+        cmd = cmd[2:]
         self.calls.append(list(cmd))
         key = " ".join(cmd[:3])
         if key == "iam region-subscription list":
-            return {"data": [{"region-name": "us-ashburn-1", "is-home-region": True}]}
+            return {"data": [{"region-name": self.region, "is-home-region": True}]}
         if key == "iam availability-domain list":
             return {"data": [{"name": "AD-1"}, {"name": "AD-2"}]}
         if cmd[-1] == "--all" or "list" in cmd[:3]:
             return {"data": self.listings.get(" ".join(cmd[:2]), [])}
+        made: dict[str, object] = {"id": f"id-{len(self.calls)}"}
         if key.endswith("vcn create"):
-            return {"data": {"id": "vcn1", "default-route-table-id": "rt1",
-                             "default-security-list-id": "sl1"}}  # fmt: skip
-        return {"data": {"id": f"id-{len(self.calls)}"}}
+            made = {"id": "vcn1", "default-route-table-id": "rt1",
+                    "default-security-list-id": "sl1"}  # fmt: skip
+        if cmd[0] == "network" and cmd[2] == "create":
+            made |= {
+                "display-name": cmd[cmd.index("--display-name") + 1],
+                "freeform-tags": json.loads(cmd[cmd.index("--freeform-tags") + 1]),
+                "lifecycle-state": "AVAILABLE",
+            }
+            self.listings.setdefault(" ".join(cmd[:2]), []).append(made)
+        return {"data": made}
 
 
 def test_usage_counts_existing_a1_and_volumes_across_compartments() -> None:
@@ -145,7 +178,7 @@ def test_usage_counts_existing_a1_and_volumes_across_compartments() -> None:
             "bv boot-volume": [{"size-in-gbs": 50, "lifecycle-state": "AVAILABLE"}],
         }
     )  # fmt: skip
-    u = ocisbx.measure_usage(cfg(), fake)
+    u = ocisbx.measure_usage(cfg(), ocisbx.in_region("us-ashburn-1", fake))
     # two compartments (root + one) each see the same canned listing
     assert (u.a1_ocpus, u.a1_memory_gb, u.storage_gb) == (2, 12, 200)
     assert all(c[0] in ("iam", "compute", "bv") and "list" in c for c in fake.calls)
@@ -157,7 +190,7 @@ def test_preflight_and_dry_run_never_create(tmp_path: Path) -> None:
     for command in (["preflight"], ["apply"], ["destroy"], ["plan"]):
         fake = FakeOci()
         assert ocisbx.main([*command, "--config", str(conf)], run=fake) == 0
-        verbs = {c[2] if c[0] != "network" else c[3] for c in fake.calls if len(c) > 2}
+        verbs = {c[2] for c in fake.calls}
         assert not verbs & {"create", "launch", "update", "delete", "terminate"}, (
             fake.calls
         )
@@ -165,9 +198,7 @@ def test_preflight_and_dry_run_never_create(tmp_path: Path) -> None:
 
 def test_preflight_refuses_over_allowance(tmp_path: Path) -> None:
     conf = tmp_path / "c.env"
-    conf.write_text(
-        "\n".join(f"{k}={v}" for k, v in {**GOOD, "SBX_OCPUS": "4"}.items())
-    )
+    conf.write_text("\n".join(f"{k}={v}" for k, v in GOOD.items()))
     fake = FakeOci(
         {
             "compute instance": [
@@ -220,6 +251,70 @@ def test_apply_tries_the_next_ad_only_on_capacity_errors(tmp_path: Path) -> None
 
     assert ocisbx.main(["apply", "--config", str(conf), "--apply"], run=run) == 0
     assert seen == ["AD-1", "AD-2"]
+
+
+def test_retry_after_no_capacity_reuses_the_network(tmp_path: Path) -> None:
+    conf = tmp_path / "c.env"
+    conf.write_text("\n".join(f"{k}={v}" for k, v in GOOD.items()))
+    fake = FakeOci({"compute image": [{"id": "img1"}]})
+    full = True
+
+    def run(cmd: list[str]) -> object:
+        if "launch" in cmd and full:
+            raise ocisbx.PlanError("Out of host capacity.")
+        return fake(cmd)
+
+    argv = ["apply", "--config", str(conf), "--apply"]
+    assert ocisbx.main(argv, run=run) == 2
+    assert ocisbx.main(argv, run=run) == 2
+    full = False
+    assert ocisbx.main(argv, run=run) == 0
+    assert [c[1] for c in fake.calls if "create" in c] == [
+        "vcn",
+        "internet-gateway",
+        "subnet",
+    ]
+    launch = next(c for c in fake.calls if "launch" in c)
+    subnet = fake.listings["network subnet"][0]["id"]
+    assert launch[launch.index("--subnet-id") + 1] == subnet
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["preflight"], ["apply", "--apply"], ["status"], ["destroy", "--apply"]],
+)
+def test_every_oci_call_names_the_validated_region(
+    tmp_path: Path, argv: list[str]
+) -> None:
+    conf = tmp_path / "c.env"
+    env = {**GOOD, "OCI_REGION": "eu-frankfurt-1"}
+    conf.write_text("\n".join(f"{k}={v}" for k, v in env.items()))
+    mine = {"freeform-tags": {"helix-sandbox": "demo"}, "lifecycle-state": "RUNNING",
+            "display-name": "helix-sbx-demo-x"}  # fmt: skip
+    listings: dict[str, list[dict[str, object]]] = {"compute image": [{"id": "img1"}]}
+    if argv[0] in ("status", "destroy"):
+        listings["compute instance"] = [{**mine, "id": "i1"}]
+        listings["network vcn"] = [
+            {**mine, "id": "v1", "default-route-table-id": "rt1"}
+        ]
+    # FakeOci fails any call that does not start with --region eu-frankfurt-1.
+    fake = FakeOci(listings, region="eu-frankfurt-1")
+    assert ocisbx.main([*argv, "--config", str(conf)], run=fake) == 0
+    assert fake.calls
+
+
+def test_runner_drops_the_endpoint_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen.update(args=args, env=kw["env"])
+        return subprocess.CompletedProcess(args, 0, "{}", "")
+
+    monkeypatch.setenv("OCI_CLI_ENDPOINT", "https://elsewhere.invalid")
+    monkeypatch.setattr(ocisbx.subprocess, "run", fake_run)
+    assert ocisbx.oci_runner(["--region", "us-ashburn-1", "iam"]) == {}
+    assert seen["args"] == ["oci", "--region", "us-ashburn-1", "iam"]
+    assert "OCI_CLI_ENDPOINT" not in seen["env"]  # type: ignore[operator]
 
 
 def test_destroy_touches_only_tagged_resources_with_the_prefix(tmp_path: Path) -> None:

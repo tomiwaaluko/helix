@@ -7,6 +7,14 @@
   read-only edge, and leave `llm_calls` unchanged. Its image holds only the 16 runtime files it
   needs; `rehearse.sh --canary` runs it on smoke stacks only. Hourly systemd templates for the VM
   are in `infra/oci/systemd/` (not installed). No API, schema or proto change.
+- **Sandbox review fixes (PR #28).** `ocisbx.py` now enforces 2 OCPU and 12 GB, the current
+  Always Free A1 allowance (it allowed 4 and 24, which can bill), passes `--region` with the
+  validated home region on every `oci` call and drops `OCI_CLI_ENDPOINT`, and reuses the tagged
+  VCN, gateway and subnet when `apply` is retried. The VM's firewall is an `iptables` chain
+  instead of UFW, which Oracle says can stop an Ubuntu instance booting; the operator CIDR must
+  be IPv4. A `sandbox-pin` CI job checks that `PACK_COMMIT` is still reachable, so the branch
+  holding it must be merged with a merge commit. The sandbox turns the orchestrator's metrics
+  listener off. Nothing was provisioned.
 
 - **Sandbox rehearsal on hosted runners, Arm64 fit and free-only OCI tooling (SBX-01/03/05).**
   `.github/workflows/sandbox-rehearsal.yml` runs the smoke rehearsal and two clean `demo-v1`
@@ -87,6 +95,84 @@
   meant to be run with operator approval. Infra and docs only; no app, proto or migration
   change, and no CI job yet.
 
+- **Add: `images` workflow (S1.7).** Builds orchestrator, collector and dashboard images on native linux/amd64 and
+  linux/arm64 runners, runs the offline image smoke and a connected startup test against Postgres 15, ClickHouse 24.3
+  and NATS 2.10 that sends one OTLP span through the collector and finds its ClickHouse row, and publishes the tested
+  images to `ghcr.io/tomiwaaluko/helix-*` as multi-arch manifests only on pushes to `master` and `v*` tags.
+- Omit ClickHouse connection URLs from startup logs and mask credentials in tested database and NATS startup errors.
+  Redaction also covers each entry of a comma-separated `NATS_URL`, percent-decoded passwords, credential-like query
+  values and `S3_ENDPOINT` in MinIO client errors.
+- Rename `infra/docker/Dockerfile.go` to `Dockerfile.golang` so `go build ./...`, `go vet ./...` and golangci-lint stop
+  parsing it as Go source.
+
+- **Add: local container images for the orchestrator, collector and dashboard (S1.7, Go and web part).**
+  `infra/docker/Dockerfile.golang` (targets `orchestrator`, `collector`) and `Dockerfile.web` build static Go
+  binaries and a pruned `next start` runtime from digest-pinned official bases (`golang:1.25-alpine3.24`,
+  `alpine:3.24`, `node:22-alpine3.24`). Each runs as numeric `10001:10001` with an exec-form entrypoint
+  (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`); the orchestrator image carries
+  `/app/migrations` with `WORKDIR /app`. Per-Dockerfile allow-list ignore files keep `data/`, `evals/`, `worker/` and
+  credentials out of the build contexts, and builds run through `scripts/image_build.sh`, which resolves HEAD once
+  and builds from `git archive` of that commit (roots plus the Dockerfile and its ignore file), verifying regular
+  blobs, safe archive members, exact directories and exact blob IDs before docker runs, with BuildKit forced; uncommitted and
+  untracked files cannot reach a build. New `make images`, `image-orchestrator|collector|web`, `image-check`
+  (static and offline, no daemon) and `image-smoke` (`scripts/image_smoke.sh`: the real entrypoints fail fast
+  without services, loopback-only web publish, ordinary Host checks; positive-integer deadlines, per-run
+  ownership labels, verified and retried removals, bounded retried discovery of lost creates by run label, unrecovered or
+  unconfirmed containers reported with a non-zero exit). On
+  Windows use Git Bash (`IMAGE_BASH` selects it per command; the tests find it themselves). Local tags only: no
+  registry login, push, Helm or app/API/dependency changes, and the worker image
+  is not part of this change. See `infra/docker/README.md`.
+- **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
+  `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
+  task publishes and completions, task queue depth per consumer, and collector rows written,
+  dropped, failed flushes and buffer depth. New dependency `prometheus/client_golang` v1.24.1.
+  Workers, Helm and dashboards are not covered.
+
+- **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
+  `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
+  (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, `grpcs://` plus `HELIX_GRPC_TLS_CA_FILE` on the worker).
+  Behaviour change: the orchestrator no longer starts on a non-loopback `BIND_ADDR` without the
+  token, and workers need it to reach a non-loopback orchestrator, so set it on both sides before
+  upgrading (Helm: `secrets.grpcToken`). Received messages are capped at
+  `HELIX_GRPC_MAX_RECV_MSG_BYTES` (4 MiB), and `CompleteTask` accepts only `succeeded` or `failed`.
+- **Fix: a finished finetune task is finalized from its stored linkage, in one transaction (S1.5).**
+  After `CompleteTask` accepts a result, `FinalizeFinetuneJob` resolves the finetune job through
+  task -> run -> `finetune_jobs.run_id` and the embedding job through
+  `embedding_jobs.finetune_job_id`, and writes both in one short transaction (run, task, finetune
+  job, embedding job lock order, as in S1.4). Before, the embedding job was found through
+  `output_json.job_id`, which the worker controls, and the two writes were separate statements
+  that could half-apply. Valid outcomes keep their finetune status and raw `outcome`
+  (`promoted`, `archived`, `no_failures`, `no_triplets`); the embedding job becomes `promoted` for
+  `promoted` and `archived` for the other three, with the worker's metrics plus the raw `outcome`.
+  An accepted `succeeded` result that is not a usable outcome (no output, valid JSON that is not
+  an output object or has a field of the wrong type, a `failures` or `triplets` outside the
+  Postgres `INTEGER` range 0..2147483647, a missing or empty outcome, or an unsupported one,
+  including the former default `done`) no longer leaves either job pending: both become `failed`
+  (no new status), the embedding job's `metrics.reason` is a store-owned code
+  (`missing_output`, `malformed_output`, `missing_outcome`, `unsupported_outcome`), the finetune
+  job's `error` is `incomplete result: <code>`, and a readable raw outcome is kept. Worker metrics
+  are kept only when the whole output is well-typed, and then a `reason` the worker sent moves to
+  `metrics.worker_reason`. An explicit `null` `before_recall` or `after_recall` is malformed, not
+  zero. The outcome is read once, from
+  the exact `outcome` key (case-variant keys such as `Outcome` are ignored), and sets the
+  status, raw outcome, metrics and promotion together. `config`, `gate`, `paired` and `deltas` stay
+  opaque: any valid JSON is stored as sent, except that a `null` or absent `config` is stored as
+  `{}`. Invalid JSON is rejected by the JSONB `tasks.output`
+  column before the completion is accepted (the worker gets an error and may retry), so it never
+  reaches the finalizer. Behaviour change: an empty
+  outcome used to finish as `done`, and an unrecognised one was stored as the finetune status.
+  Every failed embedding job (failed task or incomplete result) records
+  `metrics.reached_evaluating`, true when its stored phase before the write was `evaluating`. The
+  canary count counts a failed job whose embedding job is `failed` with
+  `reached_evaluating = true`, alongside the legacy `evaluating` shape, so existing rows count as
+  before. A repeat or late finalization changes nothing, a cancelled job is still refused, and a
+  result with no linked finetune job is a no-op. The write is still after the completion commits,
+  so if it fails the task stays complete and the jobs stay in flight (logged); durable
+  reconciliation is S5.2. It runs on its own 10-second context, so a worker that disconnects
+  after the commit cannot cancel it. A checkpoint sets an embedding job's status only to `mining`,
+  `training` or `evaluating`. The orchestrator now exits at startup if it cannot open the finetune
+  job store, instead of running without finalization. No migration, proto, REST or worker
+  change.
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

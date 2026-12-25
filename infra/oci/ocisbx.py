@@ -23,6 +23,7 @@ import argparse
 import base64
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -34,10 +35,12 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 
 # The Always Free Ampere A1 allowance (per tenancy, home region only) and the free block
-# storage total (boot and block volumes together). Source: Oracle Cloud Free Tier docs.
+# storage total (boot and block volumes together). Source, read 2026-12-24:
+# https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
+# (1,500 OCPU hours and 9,000 GB hours a month, which Oracle states as 2 OCPUs and 12 GB).
 FREE_SHAPE = "VM.Standard.A1.Flex"
-FREE_A1_OCPUS = 4
-FREE_A1_MEMORY_GB = 24
+FREE_A1_OCPUS = 2
+FREE_A1_MEMORY_GB = 12
 FREE_STORAGE_GB = 200
 MIN_BOOT_GB = 50
 # The only resource types this tool ever creates. All are free in any tenancy.
@@ -129,7 +132,9 @@ def load_config(env: Mapping[str, str]) -> Config:
         )
     try:
         net = ipaddress.ip_network(env["SBX_OPERATOR_CIDR"], strict=True)
-        if net.prefixlen < (24 if net.version == 4 else 48):
+        if net.version != 4:
+            errors.append("SBX_OPERATOR_CIDR must be IPv4; the VCN has no IPv6")
+        elif net.prefixlen < 24:
             errors.append("SBX_OPERATOR_CIDR is too wide; SSH is for the operator only")
     except ValueError:
         errors.append("SBX_OPERATOR_CIDR is not a CIDR")
@@ -178,8 +183,6 @@ def free_only_errors(cfg: Config, usage: Usage) -> list[str]:
         errors.append(f"SBX_OCPUS must be 1..{FREE_A1_OCPUS}")
     if not 1 <= cfg.memory_gb <= FREE_A1_MEMORY_GB:
         errors.append(f"SBX_MEMORY_GB must be 1..{FREE_A1_MEMORY_GB}")
-    if cfg.memory_gb > cfg.ocpus * 64:
-        errors.append("A1.Flex allows at most 64 GB per OCPU")
     if not MIN_BOOT_GB <= cfg.boot_gb <= FREE_STORAGE_GB:
         errors.append(f"SBX_BOOT_GB must be {MIN_BOOT_GB}..{FREE_STORAGE_GB}")
     if usage.a1_ocpus + cfg.ocpus > FREE_A1_OCPUS:
@@ -247,10 +250,19 @@ def plan_lines(cfg: Config) -> list[str]:
 
 
 def oci_runner(cmd: Sequence[str]) -> Any:
-    proc = subprocess.run(["oci", *cmd], capture_output=True, text=True, check=False)
+    # OCI_CLI_ENDPOINT would send calls to that URL whatever --region says.
+    env = {k: v for k, v in os.environ.items() if k != "OCI_CLI_ENDPOINT"}
+    proc = subprocess.run(
+        ["oci", *cmd], capture_output=True, text=True, check=False, env=env
+    )
     if proc.returncode != 0:
-        raise PlanError(f"oci {' '.join(cmd[:3])} failed: {proc.stderr.strip()[:400]}")
+        raise PlanError(f"oci {' '.join(cmd[:5])} failed: {proc.stderr.strip()[:400]}")
     return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+
+def in_region(region: str, run: Runner) -> Runner:
+    """Every call targets the validated config region, never the CLI profile's."""
+    return lambda cmd: run(["--region", region, *cmd])
 
 
 def data(resp: Any) -> Any:
@@ -332,28 +344,34 @@ def find_tagged(
     ]
 
 
+def ensure(
+    cfg: Config, run: Runner, kind: str, name: str, scope: list[str], create: list[str]
+) -> dict[str, Any]:
+    """The tagged resource an unfinished `apply` left behind, or else a new one."""
+    found = find_tagged(cfg, run, ["network", kind], scope)
+    if found:
+        return found[0]
+    return data(
+        run(
+            [
+                "network", kind, "create", "-c", cfg.compartment, *scope, *create,
+                "--display-name", f"{cfg.prefix}-{name}", "--freeform-tags", cfg.tags,
+                "--wait-for-state", "AVAILABLE",
+            ]
+        )
+    )  # fmt: skip
+
+
 def apply(cfg: Config, run: Runner) -> dict[str, str]:
-    tags = ["--freeform-tags", cfg.tags]
     if find_tagged(cfg, run, ["compute", "instance"], []):
         raise PlanError(f"an instance tagged {TAG}={cfg.name} already exists; refusing")
-    vcn = data(
-        run(
-            [
-                "network", "vcn", "create", "-c", cfg.compartment, "--cidr-blocks",
-                json.dumps([VCN_CIDR]), "--display-name", f"{cfg.prefix}-vcn",
-                "--dns-label", "helixsbx", *tags, "--wait-for-state", "AVAILABLE",
-            ]
-        )
+    # A retry (A1 capacity is often exhausted) must not leave another network behind.
+    vcn = ensure(
+        cfg, run, "vcn", "vcn", [],
+        ["--cidr-blocks", json.dumps([VCN_CIDR]), "--dns-label", "helixsbx"],
     )  # fmt: skip
-    igw = data(
-        run(
-            [
-                "network", "internet-gateway", "create", "-c", cfg.compartment,
-                "--vcn-id", vcn["id"], "--is-enabled", "true",
-                "--display-name", f"{cfg.prefix}-igw", *tags, "--wait-for-state", "AVAILABLE",
-            ]
-        )
-    )  # fmt: skip
+    in_vcn = ["--vcn-id", vcn["id"]]
+    igw = ensure(cfg, run, "internet-gateway", "igw", in_vcn, ["--is-enabled", "true"])
     run(
         [
             "network", "route-table", "update", "--rt-id", vcn["default-route-table-id"],
@@ -372,14 +390,9 @@ def apply(cfg: Config, run: Runner) -> dict[str, str]:
         ]
     )  # fmt: skip
     ads = data(run(["iam", "availability-domain", "list", "-c", cfg.tenancy]))
-    subnet = data(
-        run(
-            [
-                "network", "subnet", "create", "-c", cfg.compartment, "--vcn-id", vcn["id"],
-                "--cidr-block", SUBNET_CIDR, "--display-name", f"{cfg.prefix}-subnet",
-                "--dns-label", "sbx", *tags, "--wait-for-state", "AVAILABLE",
-            ]
-        )
+    subnet = ensure(
+        cfg, run, "subnet", "subnet", in_vcn,
+        ["--cidr-block", SUBNET_CIDR, "--dns-label", "sbx"],
     )  # fmt: skip
     images = data(
         run(
@@ -394,6 +407,7 @@ def apply(cfg: Config, run: Runner) -> dict[str, str]:
     if not images:
         raise PlanError("no Ubuntu 24.04 image for A1.Flex in this region")
     user_data = base64.b64encode(cloud_init(cfg).encode()).decode()
+    tags = ["--freeform-tags", cfg.tags]
     last: PlanError | None = None
     for ad in ads:  # A1 capacity is often exhausted in one AD; try each in turn.
         try:
@@ -464,6 +478,7 @@ def main(argv: Sequence[str] | None = None, run: Runner = oci_runner) -> int:
     a = ap.parse_args(argv)
     try:
         cfg = load_config(parse_env(a.config.read_text()))
+        run = in_region(cfg.region, run)
         if a.command == "plan":
             print("\n".join(plan_lines(cfg)))
             return 0

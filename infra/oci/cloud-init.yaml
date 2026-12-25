@@ -10,7 +10,6 @@ packages:
   - docker-compose-v2
   - python3.12
   - git
-  - ufw
   - unattended-upgrades
 write_files:
   - path: /etc/ssh/sshd_config.d/10-helix-sandbox.conf
@@ -27,17 +26,49 @@ write_files:
       # The operator path (SBX-04) needs local forwards to the sandbox namespace only.
       AllowTcpForwarding local
       GatewayPorts no
+  # Host firewall, a second layer behind the VCN security list. Not UFW: Oracle warns that
+  # editing rules with it on an Ubuntu platform image can stop the instance booting
+  # (https://docs.oracle.com/en-us/iaas/Content/Compute/References/bestpracticescompute.htm).
+  # This puts one chain in front of INPUT and leaves the image's own rules, including the
+  # OUTPUT rules that protect the iSCSI boot volume, as they are. Ports that Docker publishes
+  # do not pass INPUT; the sandbox publishes none.
+  - path: /usr/local/sbin/helix-firewall
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      iptables -N HELIX-INPUT 2>/dev/null || iptables -F HELIX-INPUT
+      iptables -A HELIX-INPUT -i lo -j ACCEPT
+      iptables -A HELIX-INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      iptables -A HELIX-INPUT -p icmp -j ACCEPT
+      iptables -A HELIX-INPUT -p udp --sport 67 --dport 68 -j ACCEPT
+      iptables -A HELIX-INPUT -p tcp -s __OPERATOR_CIDR__ --dport 22 -j ACCEPT
+      if [ "__PUBLIC_WEB__" = 1 ]; then
+        iptables -A HELIX-INPUT -p tcp --dport 80 -j ACCEPT
+        iptables -A HELIX-INPUT -p tcp --dport 443 -j ACCEPT
+      fi
+      iptables -A HELIX-INPUT -j DROP
+      iptables -C INPUT -j HELIX-INPUT 2>/dev/null || iptables -I INPUT 1 -j HELIX-INPUT
+  - path: /etc/systemd/system/helix-firewall.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Helix sandbox host firewall (SSH from the operator only)
+      After=netfilter-persistent.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/helix-firewall
+      [Install]
+      WantedBy=multi-user.target
   - path: /etc/docker/daemon.json
     permissions: "0644"
     content: |
       {"log-driver": "local", "log-opts": {"max-size": "20m", "max-file": "3"}, "live-restore": true}
 runcmd:
   - [systemctl, restart, ssh]
-  - [ufw, default, deny, incoming]
-  - [ufw, default, allow, outgoing]
-  - [ufw, allow, from, "__OPERATOR_CIDR__", to, any, port, "22", proto, tcp]
-  - [sh, -c, 'if [ "__PUBLIC_WEB__" = 1 ]; then ufw allow 80/tcp; ufw allow 443/tcp; fi']
-  - [ufw, --force, enable]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, helix-firewall]
   - [usermod, -aG, docker, ubuntu]
   - [systemctl, enable, --now, docker]
   - [systemctl, enable, --now, unattended-upgrades]

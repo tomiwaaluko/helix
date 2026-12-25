@@ -9,6 +9,8 @@ import (
 
 	clickhousego "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/tomiwaaluko/helix/internal/redact"
 )
 
 // SpanRow is a single row written to the spans table.
@@ -36,7 +38,7 @@ type SpanRow struct {
 func Open(ctx context.Context, dsn string) (driver.Conn, error) {
 	opts, err := clickhousego.ParseDSN(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("parse clickhouse DSN: %w", err)
+		return nil, fmt.Errorf("parse clickhouse DSN: %w", redact.URLError(err, dsn))
 	}
 
 	// Enable async inserts for the spans table at the connection level.
@@ -48,12 +50,12 @@ func Open(ctx context.Context, dsn string) (driver.Conn, error) {
 
 	conn, err := clickhousego.Open(opts)
 	if err != nil {
-		return nil, fmt.Errorf("open clickhouse connection: %w", err)
+		return nil, fmt.Errorf("open clickhouse connection: %w", redact.URLError(err, dsn))
 	}
 
 	if err := conn.Ping(ctx); err != nil {
 		conn.Close() //nolint:errcheck
-		return nil, fmt.Errorf("clickhouse ping: %w", err)
+		return nil, fmt.Errorf("clickhouse ping: %w", redact.URLError(err, dsn))
 	}
 
 	return conn, nil
@@ -65,6 +67,8 @@ type BatchWriter struct {
 	conn   driver.Conn
 	logger *slog.Logger
 	done   chan struct{}
+
+	counters writerCounters
 }
 
 // NewBatchWriter creates a BatchWriter backed by conn.
@@ -141,15 +145,17 @@ func (b *BatchWriter) Write(row SpanRow) {
 	select {
 	case b.rows <- row:
 	default:
+		b.counters.dropped.Add(1)
 		b.logger.Warn("clickhouse batch writer buffer full, dropping span", "span_id", row.SpanID)
 	}
 }
 
 // flush writes a batch of rows to ClickHouse using a prepared batch insert.
-func (b *BatchWriter) flush(batch []SpanRow) error {
+func (b *BatchWriter) flush(batch []SpanRow) (err error) {
 	if len(batch) == 0 {
 		return nil
 	}
+	defer b.counters.flushed(len(batch), &err)
 
 	ctx := context.Background()
 	pb, err := b.conn.PrepareBatch(ctx, "INSERT INTO spans")

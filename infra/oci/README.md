@@ -44,9 +44,15 @@ Image availability for `linux/arm64` (native pulls, architecture checked after t
   replacement image is an owner decision.
 
 Verdict: the lean sandbox fits an Always Free A1 VM with a wide margin. Under 0.5 GB of container
-memory and about 2.6 GB of images against 24 GB and 200 GB free. The defaults in
-`sandbox.oci.env.example` use half the allowance (2 OCPU, 12 GB, 50 GB boot), leaving the rest
-free.
+memory, about 2.2 GB of host memory in use at peak on the runner and about 2.6 GB of images,
+against 12 GB of memory and 200 GB of storage free. Oracle's
+[Always Free page](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
+(read 2026-12-24) gives 2 OCPU and 12 GB of A1; the defaults in `sandbox.oci.env.example` use all
+of it, with a 50 GB boot volume.
+
+The same page says Oracle may reclaim an idle Always Free VM: over 7 days, CPU (95th percentile),
+network and, on A1, memory use all under 20%. The runner's peak of 2,174 MiB is about 18% of 12 GB,
+so a quiet demo could be reclaimed.
 
 Not measured: the full stack with the Python worker and embedding models, sustained public
 traffic, the hourly canary over days, and an actual A1 VM (the runner is a GitHub-hosted Arm64
@@ -59,10 +65,13 @@ gateway, a subnet and one A1 instance with its boot volume and an ephemeral publ
 all tagged `helix-sandbox=<name>`. Every command is a dry run without `--apply`.
 
 Guards, checked before anything is created (`free_only_errors`, tested in `test_ocisbx.py`):
-shape `VM.Standard.A1.Flex` only; region must be the home region; 1..4 OCPU, 1..24 GB, boot
+shape `VM.Standard.A1.Flex` only; region must be the home region; 1..2 OCPU, 1..12 GB, boot
 50..200 GB; the tenancy-wide A1 OCPU and memory already in use (all compartments) plus this VM
-must stay within 4 OCPU and 24 GB; all boot and block volumes plus this boot volume within 200 GB.
-SSH is opened only to `SBX_OPERATOR_CIDR` (at most a /24), key only. Ports 80 and 443 stay closed
+must stay within 2 OCPU and 12 GB; all boot and block volumes plus this boot volume within 200 GB.
+Every `oci` call passes `--region` with that validated region, and `OCI_CLI_ENDPOINT` is removed
+from the CLI's environment, so a profile or shell that points elsewhere has no effect. (An
+`endpoint` set in `~/.oci/oci_cli_rc` would still override it; do not set one.)
+SSH is opened only to `SBX_OPERATOR_CIDR` (IPv4, at most a /24), key only. Ports 80 and 443 stay closed
 unless `SBX_PUBLIC_WEB=1` (SBX-06). `destroy` deletes only resources with the exact tag and the
 `helix-sbx-<name>` name prefix.
 
@@ -85,10 +94,14 @@ python infra/oci/ocisbx.py status    --config infra/oci/sandbox.oci.env
 ```
 
 `apply` tries each availability domain in turn when A1 capacity is exhausted ("Out of host
-capacity" is common for A1; rerun later). Cloud-init (`cloud-init.yaml`) installs Docker and
+capacity" is common for A1; rerun later, and it reuses the tagged VCN, gateway and subnet rather
+than making new ones). Cloud-init (`cloud-init.yaml`) installs Docker and
 Compose v2 from the Ubuntu archive, Python 3.12, git and unattended upgrades, disables password and
-root SSH, allows only local TCP forwarding, and enables `ufw` with the same rules as the security
-list. It starts no Helix service. `rehearse.sh` checks that the archive's Compose is at least
+root SSH, allows only local TCP forwarding, and installs `helix-firewall.service`: an `iptables`
+chain with the same ingress rules as the security list, in front of the image's own rules. It does
+not use `ufw`, which Oracle
+[warns](https://docs.oracle.com/en-us/iaas/Content/Compute/References/bestpracticescompute.htm)
+can stop an Ubuntu instance booting. It starts no Helix service. `rehearse.sh` checks that the archive's Compose is at least
 2.24.4 before it starts anything.
 
 On the VM, the private check is the same as on the runners:
@@ -102,8 +115,9 @@ Remove everything: `python infra/oci/ocisbx.py destroy --config infra/oci/sandbo
 
 ## SBX-06: public read-only edge (needs explicit launch approval)
 
-Not started. Set `SBX_PUBLIC_WEB=1` and re-run `apply` on a fresh name, or add the two rules to
-the existing security list by hand. Then follow `infra/sandbox/README.md`, "Not done here": real
+Not started. Set `SBX_PUBLIC_WEB=1`, then `destroy` and `apply` again (a second VM does not fit
+the free allowance), or add the two rules to the security list and to
+`/usr/local/sbin/helix-firewall` by hand and restart `helix-firewall`. Then follow `infra/sandbox/README.md`, "Not done here": real
 DNS, ACME certificates mounted at `/etc/helix-tls`, the listen address and origin in the env file.
 The hourly synthetic canary (SBX-04, PR #36) installs from its `systemd/` templates as part of
 that launch.

@@ -25,6 +25,38 @@
 
 ## Local sandbox
 
+### A squash merge would orphan the pinned demo pack
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. Restores pass on the PR, and would be refused on master after a squash
+  merge with `is not an ancestor of HEAD`.
+- **Root cause:** `packtrust.reviewed_tree` requires `PACK_COMMIT` to be an ancestor of HEAD, and
+  the pin is a commit on the PR branch. Squash and rebase merges do not keep branch commits.
+  `sandbox-rehearsal.yml` also does not run on master pushes, so nothing would have said so.
+- **Fix:** merge with a merge commit. The trust check is unchanged.
+- **Guard:** `infra/sandbox/test_pack_pin.py`, run by the `sandbox-pin` job in `ci.yml`.
+- **Watch for:** any change to the pack moves the pin, with the same merge requirement.
+
+### A new default listener in the orchestrator broke the sandbox's port audit
+
+- **Date / session:** 2026-12-24, Claude Code (merging master into PR #28)
+- **Symptom:** caught by reading before a rehearsal: master (#35) serves Prometheus on
+  `127.0.0.1:9464` by default, and the sandbox requires exactly five listeners in the namespace.
+- **Root cause:** a default-on service added on one branch, an exact allowlist on another.
+- **Fix:** `HELIX_METRICS_ADDR: "off"` in `compose.sandbox.yml`.
+- **Guard:** `verify.py static` checks the setting; the rehearsal checks the listeners.
+
+### The OCI CLI could act outside the validated region
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. A CLI profile or `OCI_CLI_REGION` naming another region would have been
+  used for every call, while the free-only guard checked `OCI_REGION` from the sandbox config.
+- **Root cause:** the region was validated but never passed to the CLI. `--region` alone is not
+  enough either: `OCI_CLI_ENDPOINT` replaces the URL the region implies.
+- **Fix:** `--region` on every call and `OCI_CLI_ENDPOINT` removed from the CLI's environment.
+  An `endpoint` in `~/.oci/oci_cli_rc` still overrides; the README says not to set one.
+- **Guard:** `infra/oci/test_ocisbx.py` fails any call without the region prefix.
+
 ### A pack restore that only Docker Desktop could read: 0700 staging vs a capability-less verifier
 
 - **Date / session:** 2026-12-24, Devin (SBX-03 hosted-runner rehearsal)
@@ -337,6 +369,127 @@
 - **Watch for:** do not run `make lint`, `make eval-final` or the holdout checker when a task
   forbids opening the holdout; run the component linters directly.
 
+## Container images
+
+### `infra/docker/Dockerfile.go` was parsed as Go source
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** Root `go build ./...`, `go vet ./...`, `go test ./...` and golangci-lint failed on `infra/docker/Dockerfile.go`; CI's go job runs the first two and the linter.
+- **Root cause:** Go tooling treats any `*.go` file in the module as source, whatever its content.
+- **Fix:** Renamed to `infra/docker/Dockerfile.golang` (and its `.dockerignore`); updated Makefile, scripts, README and tests.
+- **Guard:** `test_no_go_suffixed_files_in_infra_docker` in `infra/docker/test_dockerfiles.py`; CI `go build ./...`.
+- **Watch for:** any new helper file under the module tree ending in `.go`.
+
+### Redaction missed credentials in NATS server lists
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `NATS_URL=nats://u:PW@h1:1,nats://u:PW@h2:notaport` produced `parse "nats://u:PW@h2:notaport": invalid port` with the password intact.
+- **Root cause:** `redact.URLError` masked the whole value and one userinfo found by the last `@`, but nats.go quotes the single list entry that failed to parse.
+- **Fix:** `internal/redact` now masks each comma-separated entry, the userinfo within the authority only, raw and percent-decoded passwords, and credential-like query values. `minio.FromEnv` also redacts `S3_ENDPOINT` from client-init errors.
+- **Guard:** `internal/redact/redact_test.go`, `internal/dispatch/redaction_test.go`, `internal/minio/redaction_test.go`.
+- **Watch for:** new error paths that wrap a connection string without `redact.URLError`.
+
+### Go services log ClickHouse URL credentials at startup
+
+- **Date / session:** 2026-12-20, Devin and Codex (T3 Code)
+- **Symptom:** A dummy ClickHouse password appeared once in each service's Docker logs.
+- **Root cause:** Collector and orchestrator pass the ClickHouse connection URL directly to startup logging.
+- **Fix:** Fixed locally in 2040496. Removed startup URL fields and verified zero dummy marker hits in the rebuilt images.
+- **Guard:** The connected startup rehearsal reproduced the issue using only dummy credentials.
+
+### Git Bash image smoke received 403 but could not read the response body
+
+- **Date / session:** 2026-12-20, Codex (T3 Code)
+- **Symptom:** The dashboard returned HTTP 403 for an untrusted Host, but the smoke script could not find the expected Host-guard message in its temporary output file.
+- **Root cause:** The split capture depended on passing a shell-created temporary path to curl. The status reached stdout while the Bash-side file lacked the required response. The exact path translation was not isolated.
+- **Fix:** Capture the response body and three-digit HTTP status through one stdout stream. The script still asserts both the rejection status and the response message.
+- **Guard:** Daemon-free curl fixture plus a loopback Docker smoke run under Git Bash.
+
+### Untracked files could reach an image build (context guard not wired in; then working-tree reads)
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first version passed the live checkout to BuildKit, and the directory allow-lists in
+  `Dockerfile.*.dockerignore` admit untracked files under allowed paths. The second version took pathnames from the
+  git index but read bytes from the working tree, so a tracked file replaced by a directory (or reached through a
+  symlinked parent) pulled untracked files into the snapshot.
+- **Root cause:** a `.dockerignore` filters a directory; it cannot know what git tracks, and index paths do not
+  describe working-tree bytes. The legacy builder also ignores `<Dockerfile>.dockerignore` entirely.
+  `core.autocrlf=true` (the Windows default) also makes `git archive` emit CRLF, which no longer matches the blobs.
+- **Fix:** `make image-*` call `scripts/image_build.sh`, which resolves HEAD once and builds from
+  `git archive <commit> -- <paths>` (roots plus the Dockerfile and its ignore file) with `DOCKER_BUILDKIT=1`
+  and `core.autocrlf=false`. Before docker runs it requires every tree entry to be a regular blob (symlinks and
+  submodules refused), every archive member to be a regular file or directory with a safe name, the extracted
+  directories to be exactly the parents of the commit's files, and the extracted files to match the commit's blob
+  IDs. Uncommitted edits are not built; the script says so.
+- **Guard:** `infra/docker/test_build.py` runs the real wrapper against a fake `docker` in throwaway repos and on
+  this checkout: no untracked or ignored files, a tracked path replaced by a directory, a symlinked parent,
+  staged-only and working-tree edits, `core.autocrlf=true`, symlink and submodule entries in the commit, and forged
+  archives (extra member, symlink, hardlink, traversal names, altered bytes, extra or empty directories) injected through a `GIT` shim, all
+  refused before docker is called. `test_dockerfiles.py` asserts the Makefile never calls `docker build` directly.
+- **Watch for:** a direct `docker build` on the checkout, a Makefile target that bypasses the wrapper, or a
+  wrapper edit that reads the working tree again.
+
+### Smoke containers could outlive the run
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first `scripts/image_smoke.sh` ran Go containers unbounded without `timeout`, sent only
+  TERM when it existed, and removed the web container by name. The second version bounded calls and removed
+  recorded IDs, but a failed or timed-out `rm` dropped the ID so the exit trap could not retry; a `create` that timed
+  out after the daemon made the container left an ID the client never saw; `SMOKE_TIMEOUT=0` or `KILL_GRACE=0`
+  silently disabled GNU timeout's deadline or kill.
+- **Root cause:** killing the `docker run` client does not stop the container, a name is not an identity, and
+  forgetting an ID is not the same as removing the container.
+- **Fix:** GNU `timeout -k` is required and bounds every docker call; the four timing overrides must be positive
+  integers. Each run labels its containers `io.helix.image-smoke=<random id>`; a removal first checks the label
+  (a mismatch is refused, never removed), a failed removal keeps the ID for 3 bounded rounds at exit, a lost
+  `create` reply is recovered by listing the run label, and any survivor is printed as `UNRECOVERED` with a
+  non-zero exit even when every check passed. Recovery used to suppress listing failures and scan once, so a
+  transient daemon error or a late-visible container left a container behind unreported; discovery now shares
+  the 3-round cleanup budget (failed listings are counted and retried, an ambiguous create keeps polling until
+  the container appears) and anything unconfirmed is printed as `UNCONFIRMED` with the run-label `docker ps`
+  command and a non-zero exit.
+- **Guard:** `infra/docker/test_smoke.py` (fake docker): hung container deadline, failed-then-succeeding removal,
+  permanently failing removal (reported, bounded, non-zero), label mismatch (no `rm`), ambiguous create recovered,
+  transient, persistent and delayed-visibility listing failures, zero and malformed deadlines rejected before any
+  docker call, ownership check precedes every removal, a
+  non-GNU `timeout` stops the run, and no `build`, `pull`, `push`, `login`, `run` or name-based `rm` is issued.
+- **Watch for:** a `docker run`, a `--name`, or a bare `rm -f` in the script.
+
+### Test fixtures inherited `DOCKER` and `CURL` from the caller; bare `bash` is the WSL shim on Windows
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in reviews of S1.7
+- **Symptom:** (design trap) the smoke test put fakes first on `PATH` but the script honours `DOCKER` and `CURL`, so a
+  caller with either set would run the real tools from the "offline" test; a proxy variable or `~/.curlrc` could
+  redirect the real loopback check. Separately, on Windows `bash` resolved to `C:\Windows\System32\bash.exe` (the
+  WSL launcher), which cannot run the scripts or the tests that spawn them. A `git` shim on `PATH` is also not
+  found first from Git Bash, which prepends its own directories, so a fake `timeout` on `PATH` was never
+  selected (one test failed on the captain's Git Bash run) until the script gained `TIMEOUT_CMD`.
+- **Root cause:** overrides were not pinned in the fixture, curl ran with its ambient configuration, and the harness
+  trusted a bare executable name.
+- **Fix:** the fixture sets `DOCKER`, `CURL`, `TIMEOUT_CMD` and (for the build wrapper) `GIT` to the fakes explicitly; the script
+  calls `curl -q -s --noproxy '*'` against `127.0.0.1` only and creates containers with `--pull never`.
+  `infra/docker/gitbash.py` selects Git Bash for the harness (`HELIX_GIT_BASH`, the `bash` next to `git`, standard
+  install paths; each probed with `uname -s`) and never the WSL launcher; the Makefile uses `$(IMAGE_BASH)`
+  (default `bash`; pass `IMAGE_BASH="C:/Program Files/Git/bin/bash.exe"`). No global setting changes.
+- **Guard:** `test_ambient_docker_and_curl_variables_cannot_replace_the_fakes`, a test that every curl call starts
+  with `-q`, carries `--noproxy *`, targets loopback and sends only a `Host` header, and `test_gitbash.py`.
+- **Watch for:** new fixtures that rely on `PATH` alone, or a skipped test suite on Windows (the skip reason names
+  `HELIX_GIT_BASH`).
+
+### A published port cannot reach `next start -H 127.0.0.1`
+
+- **Date / session:** 2026-12-20, Devin (T3 Code)
+- **Symptom:** (design trap) `web/package.json` `start` binds `127.0.0.1`; inside a container that is the
+  container's own loopback, so `docker run -p ...` yields a connection reset.
+- **Root cause:** Docker forwards published ports to the container interface, not its loopback.
+- **Fix:** the web image's entrypoint runs `next start -H 0.0.0.0 -p 3000` directly (no app change); exposure is
+  limited on the host side with `-p 127.0.0.1:3000:3000`, with the Host-header guard in `web/middleware.ts` as
+  the second line. The Go services keep their `127.0.0.1` default and need `BIND_ADDR=0.0.0.0` in a container
+  (as Helm already sets).
+- **Guard:** `infra/docker/test_dockerfiles.py` pins the entrypoint flags; `scripts/image_smoke.sh` (run by the
+  captain, needs a daemon) checks `docker port` is loopback only and that untrusted `Host` values get 403.
+- **Watch for:** `-p 3000:3000` (all interfaces) in docs or compose files, or `--network host`.
+
 ---
 
 ## Dashboard
@@ -400,9 +553,10 @@
   intended: the operator curates a new canary split. Jobs that never finalize (a cancelled run, a
   failed dispatch, a dead worker) stay `pending` and keep counting. The CLI counts only jobs that
   recorded a `canary_sha256`, so its count starts at 1 on an existing `--db`.
-- **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
-  phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
-  (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
+- **Where the count runs low:** a `failed` job counts only when its linked embedding job had
+  reached `evaluating`: still `evaluating` (the shape a failure left before S1.5) or `failed` with
+  `metrics.reached_evaluating = true` (written by `FinalizeFinetuneJob` since S1.5), so a failure
+  after the gate (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
   creation is best-effort). A redelivered task that judges twice counts once. (Earlier, two jobs
   created at the same instant could share a count; S1.4 follow-up serialized creation per eval
   split with `pg_advisory_xact_lock`, see "Before deploying S1.4".)
@@ -613,10 +767,19 @@
   Windows path (`file://C:\...`), which is not a valid URL.
 - **Fix:** the store test helper uses the relative source `file://../../migrations` (the same
   form `cmd/orchestrator/main.go` uses), which works on every OS. For the policy block: retry the
-  package until it runs. `go build` and `go vet` were not blocked in this session.
+  package until it runs. `go build` and `go vet` were not blocked in this session. In S1.5 the
+  store package's test binary was blocked on 15+ consecutive plain retries of the same source
+  (PowerShell hit the same block, and the Postgres-tagged binary was blocked every time), while
+  other packages ran. That is evidence, not a fix: do not work around the policy (no rebuilding
+  to change the executable, no moving it). Treat a package whose tests will not run here as
+  unverified and verify it on the approved Linux runner: the CI `go` job (`go test ./cmd/...
+  ./internal/...`) and the `store` job (`make test-store` against a Postgres 15 service), both in
+  `.github/workflows/ci.yml`. `go build` and `go vet` (with and without `-tags integration`)
+  are not blocked and still type-check the tagged tests locally.
 - **Guard:** none; the relative URL is covered by every store integration test.
-- **Watch for:** a test run that fails with `Application Control` is not a test failure. Rerun it
-  before reading anything into it.
+- **Watch for:** a test run that fails with `Application Control` is not a test failure, and a
+  plain rerun sometimes passes. If it keeps failing, say so in the handoff and leave verification
+  of that package to the approved Linux runner.
 
 ### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
 
@@ -779,6 +942,64 @@
 ---
 
 ## Pipeline / design traps
+
+### A finished finetune task was matched to its embedding job by a worker-supplied ID and could half-apply
+
+- **Date / session:** 2026-12-19, Devin (S1.5)
+- **Symptom:** `CompleteTask` finalized the finetune job through the task's run, but the embedding
+  job through `output_json.job_id`, a value the worker writes. An output naming another job (or
+  none) updated the wrong embedding row or none, and the two updates were separate statements, so
+  a failure between them left a finalized finetune job with an in-flight embedding job. An
+  outcome the `embedding_job_status` enum does not have failed the cast and was only logged,
+  stranding the embedding job in flight, and an empty outcome was finalized as `done`. A failed
+  task left the embedding job in its last phase, and the canary count relied on that phase being
+  `evaluating`.
+- **Root cause:** finalization read its target from the payload instead of the stored linkage,
+  and wrote the two rows in two independent statements outside any transaction.
+- **Fix:** `internal/store/finalize.go`, `finetune.go`, `internal/grpc/server.go`.
+  `FinalizeFinetuneJob` runs once after an accepted completion and does everything in one short
+  transaction: lock run, task, finetune job, embedding job (the S1.4 order), find both jobs through
+  task -> run -> `finetune_jobs.run_id` -> `embedding_jobs.finetune_job_id`, then write them.
+  Valid outcomes keep their finetune status and raw `outcome`; the embedding job is `promoted` for
+  `promoted` and `archived` for `archived`, `no_failures` and `no_triplets`, with the worker's
+  metrics plus the raw `outcome`. Treatment of incomplete or unrecognized returns (no new
+  statuses): an accepted `succeeded` result that is not a usable outcome fails both jobs, so none is
+  left pending. The embedding job's `metrics.reason` is `missing_output` (no bytes or JSON
+  `null`), `malformed_output` (valid JSON that is not an object, a field of the wrong type, or a
+  `failures` or `triplets` outside 0..2147483647, the range of the Postgres `INTEGER` columns, so
+  the projection cannot fail on range after the completion was accepted),
+  `missing_outcome` (absent, null or empty) or `unsupported_outcome` (anything but the four
+  outcomes, including `done`); the finetune job's `error` is `incomplete result: <code>`. The
+  outcome is decoded once, from the exact `outcome` key (Go's decoder is case-insensitive, so a
+  `Outcome` key used to be able to set the status and promotion while another value was stored as
+  the raw outcome); case-variant keys are ignored. The raw outcome is kept wherever it can be read
+  (`finetune_jobs.outcome`, `metrics.outcome`), worker numbers and metrics are kept only when the
+  whole output parsed, and a worker `reason` moves to `metrics.worker_reason`. `config`, `gate`,
+  `paired` and `deltas` are opaque by design: any valid JSON is stored as sent, and a wrong-shaped
+  one is not a malformed output. Invalid JSON and whitespace-only bytes never reach the finalizer
+  through a completion: `tasks.output` is JSONB, so `CompleteTask` fails before accepting, the
+  worker gets an error and may retry, and nothing is written (the finalizer still handles such
+  bytes if a caller passes them directly). A failed task, or a failed embedding job from an
+  incomplete result, records `metrics.reached_evaluating` from the embedding job's stored phase
+  before the write. The canary count counts that marker alongside the legacy `evaluating` shape.
+  The gRPC server no longer parses the output or writes embedding outcomes itself.
+  `UpdateEmbeddingJobOutcome` stays on the store but is no longer called by the server.
+- **Guard:** `internal/store/finalize_test.go` (planning, enum mapping, count range, exact-key
+  outcome, opaque metrics; no database) and `internal/store/finalize_integration_test.go` (linkage,
+  every outcome, unusable results through the real completion path including out-of-range counts and
+  case-variant keys, invalid JSON rejected before acceptance, failed-task marker, canary counts,
+  transaction rollback, duplicate and concurrent completion, cancel, unlinked tasks, lock order
+  against cancel and phase updates), plus the server tests in `internal/grpc`.
+- **Watch for:** the write is still a second transaction after `CompleteTask` commits. If it
+  fails (logged as `FinalizeFinetuneJob failed (non-fatal)`) the task is complete and its jobs stay
+  in flight; nothing retries it. A superseded or duplicate completion never finalizes. Durable
+  reconciliation (lease, sweeper, outbox) is S5.2. A status other than `succeeded` or `failed`
+  (a task still running) is not a completion and changes no job. Canary accounting for an
+  incomplete result follows the failed-job rule (it counts only if the embedding job had reached
+  `evaluating`), where the former `done` always counted. Finalization writes a finetune job only
+  while its status is `pending`, `mining`, `training` or `promoting`, so every status it writes
+  is final. Rows written before S1.5 can still hold `done` or an unrecognised status, and embedding
+  rows `no_failures`, `no_triplets` or `done`.
 
 ### Before deploying S1.4 (cancel correctness): rollout checklist
 
