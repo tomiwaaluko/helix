@@ -5,6 +5,37 @@
 
 ---
 
+## 2026-12-25 05:40 EST — Claude Code (T3 sub-agent) → next session (MinIO mirror, chart image tags, REST pool)
+
+**Last commit:** `e1bd90b`. **Task position:** the three follow-ups after #36 are on branch
+`t3/mirror-minio-followups`, PR to master opened after this entry; not merged.
+
+**Shipped:** both pinned MinIO digests are in `ghcr.io/tomiwaaluko/helix-minio` and
+`helix-minio-client`, public, pushed by `mirror-images.yml` (run 51769916770, from a branch push
+trigger that the next commit removed); chart, compose and rehearsal pull from there. Chart app
+images default to the `sha-*` tags of `078b003`. Default worker pool is `deep_research`.
+
+**Next:** CI (helm and kind could not run locally: no helm, kind or Docker daemon), Codex review,
+merge. Then push a `vX.Y.Z` tag and move the chart's three tags to it.
+
+**Open questions / TODO (Tomiwa):** cut the first release tag. Decide whether to keep a copy of
+the MinIO source: the notice links upstream, and the AGPL duty stays if upstream removes it.
+Before upgrading a live cluster, decide whether to purge queued REST runs
+(`infra/helm/README.md`, "Upgrading from the `research` worker pool").
+
+**Gotcha:** on Windows three worker tests fail on unmodified `078b003` too
+(`test_cli_finetune_full_loop`, two `test_main_*` path tests in `test_finetune_worker.py`).
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+e1bd90b fix(infra): mirrored MinIO pins, pullable chart defaults, deep_research pool
+On branch t3/mirror-minio-followups
+Your branch is up to date with 'origin/t3/mirror-minio-followups'.
+
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 04:39 EST — Claude Code → next session (#36 retargeted to master)
 
 **Last commit:** `b80b017`. **Task position:** #26 to #38 are on master except #36 (SBX-04, this branch) and #30 (S5 plan, waiting for Tomiwa's approval).
