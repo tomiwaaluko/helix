@@ -33,6 +33,27 @@ func TestLoadBindAddr(t *testing.T) {
 	})
 }
 
+// The metrics endpoint is unauthenticated, so its default must stay loopback.
+func TestLoadMetricsAddr(t *testing.T) {
+	t.Setenv("HELIX_API_TOKEN", "test-token")
+
+	tests := []struct{ env, want string }{
+		{"", "127.0.0.1:9464"},
+		{"0.0.0.0:9464", "0.0.0.0:9464"},
+		{"off", "off"},
+	}
+	for _, tt := range tests {
+		t.Setenv("HELIX_METRICS_ADDR", tt.env)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.MetricsAddr != tt.want {
+			t.Errorf("HELIX_METRICS_ADDR=%q: MetricsAddr = %q, want %q", tt.env, cfg.MetricsAddr, tt.want)
+		}
+	}
+}
+
 func setBaseEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("HELIX_API_TOKEN", "test-token")
