@@ -5,6 +5,37 @@
 
 ---
 
+## 2026-12-24 — Claude Code → next session (PR #37: Helm hardening, kind smoke fix)
+
+**Timestamp:** 2026-12-24 20:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+3b4a899 Merge origin/master (#35) and let the orchestrator list consumers
+```
+```
+HEAD detached from origin/infra/helm-auth-hardening
+nothing to commit, working tree clean
+```
+
+**Current task:** finish PR #37 (branch `infra/helm-auth-hardening`): green CI, then mark it ready.
+Not to be merged by the agent.
+
+**What shipped:**
+- Kind smoke: `nats-server` resets a refused connection, which killed `kubectl port-forward`.
+  `kind-smoke.sh` now restarts its forwards, and the refusal checks pass only on the server's
+  authorization error.
+- Both MinIO images are pinned by digest in the chart and compose; `lint` checks the two agree.
+- Merged `master` through #35. The orchestrator NATS user may now list `HELIX_TASKS` consumers,
+  which the new queue gauges need.
+
+**What's next:** check CI on the pushed head, update the PR body, mark ready, independent review.
+
+**Open questions / gotchas:**
+- Owner decision: `cgr.dev/chainguard/*` replaced `minio/*`, which left Docker Hub. To change it,
+  edit `minio.image`/`minio.mcImage` in `values.yaml` and the two images in compose.
+- The kind smoke leaves the orchestrator, collector and worker Deployments disabled.
+
 ## 2026-12-24 — Devin (T3 Code) → next session (S5.6 Prometheus metrics, PR 35)
 
 **Timestamp:** 2026-12-24 18:10 EST
