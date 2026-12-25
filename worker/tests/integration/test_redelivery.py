@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -201,6 +202,51 @@ async def test_at_most_once_task_of_a_killed_worker_is_not_redelivered(
         await _until(lambda: bool(orchestrator.results), limit_s=60)
         await _assert_drained(js, pool)
         assert [r.task_id for r in orchestrator.results] == [sentinel]
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+        for log in logs:
+            if log.exists():
+                sys.stdout.write(log.read_text(errors="replace"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a real SIGTERM")
+async def test_graceful_restart_with_a_free_slot_redelivers_at_once(
+    orchestrator: FakeOrchestrator, js: Any, pool: str, tmp_path: Path
+) -> None:
+    """SIGTERM while the worker's own fetch is waiting: its nak must not feed that fetch."""
+    consumer = f"worker-{pool}-pull"
+    procs: list[subprocess.Popen[bytes]] = []
+    logs: list[Path] = []
+
+    def start(mode: str) -> subprocess.Popen[bytes]:
+        logs.append(tmp_path / f"{len(logs)}.log")
+        # ack_wait is far above every limit here, so only the shutdown nak can redeliver in time.
+        procs.append(_spawn(orchestrator.url, pool, mode, logs[-1], "", "30"))
+        return procs[-1]
+
+    async def deliveries() -> int:
+        info = await js.consumer_info(STREAM, consumer)
+        return int(info.delivered.consumer_seq)
+
+    try:
+        proc = start("slow")
+        task_id = await _publish(js, pool)
+        for restart in (1, 2, 3):  # one delivery each leaves two of the five
+            await _until(lambda n=restart: len(orchestrator.checkpoints) == n, limit_s=20)
+            await asyncio.sleep(0.5)  # the free slots are fetching again
+            assert (await js.consumer_info(STREAM, consumer)).num_waiting >= 1
+            proc.send_signal(signal.SIGTERM)
+            await _until(lambda p=proc: p.poll() is not None)
+            await asyncio.sleep(0.5)  # the server has handled the nak
+            assert await deliveries() == restart, "redelivered to the worker that was exiting"
+            proc = start("slow" if restart < 3 else "fast")
+
+        await _until(lambda: bool(orchestrator.results), limit_s=20)
+        await _assert_drained(js, pool)
+        assert await deliveries() == 4
+        assert [(r.task_id, r.status) for r in orchestrator.results] == [(task_id, "succeeded")]
     finally:
         for proc in procs:
             proc.kill()

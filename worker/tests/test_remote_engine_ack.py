@@ -12,6 +12,7 @@ from nats.js.api import DeliverPolicy
 from nats.js.errors import NotFoundError
 from test_idempotency import FakeRedis
 
+from helix.runtime.idempotency import Idempotency
 from helix.runtime.remote_engine import RemoteEngine
 from helix.v1 import orchestrator_pb2, types_pb2
 
@@ -494,6 +495,7 @@ class _ConsumerJS:
         self.batches: list[int] = []
         self.deleted: list[str] = []
         self.delete_error: Exception | None = None
+        self.events: list[str] = []
 
     async def delete_consumer(self, stream: str, name: str) -> bool:
         if self.delete_error:
@@ -515,6 +517,9 @@ class _ConsumerJS:
 
     async def pull_subscribe_bind(self, **_: Any) -> _ConsumerJS:
         return self
+
+    async def unsubscribe(self) -> None:
+        self.events.append("unsubscribe")
 
     async def fetch(self, batch: int, **_: Any) -> list[FakeMsg]:
         self.batches.append(batch)
@@ -556,6 +561,101 @@ async def test_run_bounds_concurrency_reports_in_flight_and_naks_on_exit() -> No
     assert h.events.count("nak") == 2
     assert "reported" not in h.events
     assert h.engine._heartbeat_request().in_flight == 0
+
+
+class _SlowToCancelJS(_ConsumerJS):
+    """A fetch that takes several loop steps to unwind, so ``run`` reaches its finally late."""
+
+    async def fetch(self, batch: int, **_: Any) -> list[FakeMsg]:
+        if self.msgs:
+            return [self.msgs.pop(0)]
+        try:
+            await asyncio.Event().wait()
+        finally:
+            for _ in range(20):
+                await asyncio.sleep(0)
+        raise AssertionError("unreachable")
+
+
+async def test_a_shutdown_nak_follows_the_unsubscribe_even_if_run_is_slow_to_cancel() -> None:
+    started = asyncio.Event()
+
+    async def forever() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    h = Harness(forever)
+    js = _SlowToCancelJS({"worker-research-pull": _existing()}, [h.msg()])
+    js.events = h.events
+    h.engine._js = js  # type: ignore[assignment]
+    run = asyncio.create_task(h.engine.run())
+    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.sleep(0.05)
+    # asyncio.run's teardown, which SIGTERM takes, cancels every task before any of them runs.
+    (delivery,) = h.engine._inflight
+    delivery.cancel()
+    run.cancel()
+    await asyncio.gather(run, delivery, return_exceptions=True)
+    assert h.events == ["handler", "unsubscribe", "nak"]
+
+
+async def test_a_handler_that_raises_cancelled_does_not_stop_the_worker_pulling() -> None:
+    async def cancelled() -> None:
+        raise asyncio.CancelledError
+
+    h = Harness(cancelled)
+    js = _ConsumerJS({"worker-research-pull": _existing()}, [h.msg()])
+    js.events = h.events
+    h.engine._js = js  # type: ignore[assignment]
+    run = asyncio.create_task(h.engine.run())
+    await asyncio.sleep(0.1)
+    assert h.events == ["handler", "nak"]
+    run.cancel()
+    await asyncio.gather(run, return_exceptions=True)
+    assert h.events == ["handler", "nak", "unsubscribe"]
+
+
+async def test_a_fetch_timing_out_as_a_handler_raises_cancelled_does_not_stop_pulling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    releasing, resume, timed_out = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class TimingOutJS(_ConsumerJS):
+        async def fetch(self, batch: int, **_: Any) -> list[FakeMsg]:
+            if self.msgs:
+                return [self.msgs.pop(0)]
+            if not timed_out.is_set():
+                await releasing.wait()
+                try:
+                    # Python 3.12's wait_for times out like this: it cancels run()'s own task.
+                    async with asyncio.timeout(None) as limit:
+                        limit.reschedule(asyncio.get_running_loop().time())  # cancel first,
+                        resume.set()  # then the delivery, before run() handles the cancel
+                        await asyncio.sleep(10)
+                finally:
+                    timed_out.set()
+            await asyncio.sleep(10)
+            raise TimeoutError
+
+    async def cancelled() -> None:
+        raise asyncio.CancelledError
+
+    async def release(*_: Any) -> None:
+        releasing.set()
+        await resume.wait()
+
+    # On the class: run() rebuilds the instance when it adopts the consumer's settings.
+    monkeypatch.setattr(Idempotency, "release", release)
+    h = Harness(cancelled)
+    js = TimingOutJS({"worker-research-pull": _existing()}, [h.msg()])
+    js.events = h.events
+    h.engine._js = js  # type: ignore[assignment]
+    run = asyncio.create_task(h.engine.run())
+    await asyncio.wait_for(timed_out.wait(), 5)
+    await asyncio.sleep(0.05)
+    assert h.events == ["handler", "nak"]
+    run.cancel()
+    await asyncio.gather(run, return_exceptions=True)
 
 
 @pytest.mark.parametrize(

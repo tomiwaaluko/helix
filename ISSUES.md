@@ -119,6 +119,29 @@
 
 ## Worker
 
+### A graceful restart redelivered the shutdown nak to the exiting worker
+
+- **Date / session:** 2026-12-25, Claude Code (review of PR 34)
+- **Symptom:** with a free slot at SIGTERM, each graceful restart used two deliveries and the task
+  waited `ack_wait` (30s). With `max_deliver` 5, three restarts used deliveries 1, 3 and 5 and the
+  task was never delivered again.
+- **Root cause:** cancelling `fetch` does not withdraw its pull request from the server. `asyncio.run`
+  cancels the deliveries and `run()` together, so a delivery sent `-NAK` while the request's inbox
+  was still subscribed (`UNSUB` only came from `nc.drain()`). The server redelivered to that
+  request, and nothing read the message.
+- **Fix:** `RemoteEngine._stop_pulling` drops the pull subscription before the nak: at the top of
+  `run()`'s `finally`, and from a delivery that was itself cancelled. The second is needed because
+  a delivery can nak before `run()` reaches its `finally`. Do not test `run()`'s task for this:
+  Python 3.12's `wait_for` cancels that task on every fetch timeout, so its `cancelling()` is
+  briefly non-zero on an idle worker.
+- **Guard:** `test_graceful_restart_with_a_free_slot_redelivers_at_once` (real NATS and SIGTERM, so
+  Linux only), `test_a_shutdown_nak_follows_the_unsubscribe_even_if_run_is_slow_to_cancel` and
+  `test_a_fetch_timing_out_as_a_handler_raises_cancelled_does_not_stop_pulling`.
+- **Watch for:** `consumer_info` showing two new deliveries per worker restart, or a task idle for
+  `ack_wait` after a rollout. Not covered, from reading the code only: SIGTERM landing inside a
+  handler's synchronous code naks with an `ack_wait` delay, and a message delivered in the same
+  instant as the SIGTERM still waits out `ack_wait`.
+
 ### A stalled Redis stopped the NATS keepalive
 
 - **Date / session:** 2026-12-24, Claude Code (Codex P1 on PR 34)
