@@ -9,6 +9,33 @@
 
 - **Worker model policy for the image (S1.7 phase A).** New `helix/tools/model_policy.py`; `Embedder`, `Reranker` and the trainer's base-model load now go through `load_model`. The strict policy is selected only by the fixed image marker `/opt/helix/policy/strict` (no environment variable selects or relaxes it): opened descriptor-relative with no-follow from `/`, every directory and the file owned by uid 0 and closed to group/other writers, a regular single-link file with exactly `image-strict-v1\n`, and the worker must not run as uid 0. A missing path component means host behavior even under a writable or foreign-owned ancestor (constructor calls unchanged); a marker that exists but fails any check raises. In image mode the constructor gets only a fixed baked location plus `trust_remote_code` from the baked spec and `local_files_only=True`, and `HF_HUB_OFFLINE=1` and an absolute `HELIX_MODELS_DIR` are required. A checkpoint is validated as fixed-schema data before any constructor (no-follow reads from `HELIX_MODELS_DIR`, regular single-link files, each read request bounded by the remaining per-file and total budgets, finite JSON numbers only, unknown entries rejected) and is never reopened by the loader. The golden checkpoint schema and a checkpoint applier do not exist yet, so every checkpoint load is refused in image mode. No Dockerfile, Makefile or dependency change.
 
+- **Add: `images` workflow (S1.7).** Builds orchestrator, collector and dashboard images on native linux/amd64 and
+  linux/arm64 runners, runs the offline image smoke and a connected startup test against Postgres 15, ClickHouse 24.3
+  and NATS 2.10 that sends one OTLP span through the collector and finds its ClickHouse row, and publishes the tested
+  images to `ghcr.io/tomiwaaluko/helix-*` as multi-arch manifests only on pushes to `master` and `v*` tags.
+- Omit ClickHouse connection URLs from startup logs and mask credentials in tested database and NATS startup errors.
+  Redaction also covers each entry of a comma-separated `NATS_URL`, percent-decoded passwords, credential-like query
+  values and `S3_ENDPOINT` in MinIO client errors.
+- Rename `infra/docker/Dockerfile.go` to `Dockerfile.golang` so `go build ./...`, `go vet ./...` and golangci-lint stop
+  parsing it as Go source.
+
+- **Add: local container images for the orchestrator, collector and dashboard (S1.7, Go and web part).**
+  `infra/docker/Dockerfile.golang` (targets `orchestrator`, `collector`) and `Dockerfile.web` build static Go
+  binaries and a pruned `next start` runtime from digest-pinned official bases (`golang:1.25-alpine3.24`,
+  `alpine:3.24`, `node:22-alpine3.24`). Each runs as numeric `10001:10001` with an exec-form entrypoint
+  (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`); the orchestrator image carries
+  `/app/migrations` with `WORKDIR /app`. Per-Dockerfile allow-list ignore files keep `data/`, `evals/`, `worker/` and
+  credentials out of the build contexts, and builds run through `scripts/image_build.sh`, which resolves HEAD once
+  and builds from `git archive` of that commit (roots plus the Dockerfile and its ignore file), verifying regular
+  blobs, safe archive members, exact directories and exact blob IDs before docker runs, with BuildKit forced; uncommitted and
+  untracked files cannot reach a build. New `make images`, `image-orchestrator|collector|web`, `image-check`
+  (static and offline, no daemon) and `image-smoke` (`scripts/image_smoke.sh`: the real entrypoints fail fast
+  without services, loopback-only web publish, ordinary Host checks; positive-integer deadlines, per-run
+  ownership labels, verified and retried removals, bounded retried discovery of lost creates by run label, unrecovered or
+  unconfirmed containers reported with a non-zero exit). On
+  Windows use Git Bash (`IMAGE_BASH` selects it per command; the tests find it themselves). Local tags only: no
+  registry login, push, Helm or app/API/dependency changes, and the worker image
+  is not part of this change. See `infra/docker/README.md`.
 - **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
   `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
   task publishes and completions, task queue depth per consumer, and collector rows written,
