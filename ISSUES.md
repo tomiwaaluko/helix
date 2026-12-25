@@ -23,6 +23,17 @@
 
 ---
 
+## Helm chart
+
+### Worker spans could not be written on a read-only root filesystem
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** With `readOnlyRootFilesystem: true`, closing any retrieval or LLM span in a worker pod would raise and fail the task.
+- **Root cause:** `SpanLogger` appends to the relative path `data/spans.jsonl`; neither worker deployment mounts anything writable there. The kind smoke test does not run worker pods, so it could not show this.
+- **Fix:** `HELIX_SPANS_PATH` overrides the default; the chart sets it to `/tmp/spans.jsonl` in both pools.
+- **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
+- **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
+
 ## Container images
 
 ### `infra/docker/Dockerfile.go` was parsed as Go source

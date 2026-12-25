@@ -41,6 +41,9 @@ spec:
               value: "production"
             - name: HOME
               value: /tmp
+            # The root filesystem is read-only, so spans cannot go to the default data/ path.
+            - name: HELIX_SPANS_PATH
+              value: /tmp/spans.jsonl
             {{- if .Values.worker.data.existingClaim }}
             - name: HELIX_DATA_DIR
               value: {{ .Values.worker.data.mountPath | quote }}
@@ -175,6 +178,9 @@ spec:
               value: "production"
             - name: HOME
               value: /tmp
+            # The root filesystem is read-only, so spans cannot go to the default data/ path.
+            - name: HELIX_SPANS_PATH
+              value: /tmp/spans.jsonl
             {{- if .Values.worker.data.existingClaim }}
             - name: HELIX_DATA_DIR
               value: {{ .Values.worker.data.mountPath | quote }}

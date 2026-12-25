@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import os
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -57,10 +58,14 @@ def trace(trace_id: str | None = None) -> Iterator[str]:
 
 
 class SpanLogger:
-    """Appends spans as JSON lines to a file (default ``data/spans.jsonl``)."""
+    """Appends spans as JSON lines to a file.
 
-    def __init__(self, path: str | PathLike[str] = DEFAULT_SPANS_PATH) -> None:
-        self._path = Path(path)
+    The default is ``data/spans.jsonl``; ``HELIX_SPANS_PATH`` overrides it where the working
+    directory is read-only (the Helm chart's worker pods).
+    """
+
+    def __init__(self, path: str | PathLike[str] | None = None) -> None:
+        self._path = Path(path or os.environ.get("HELIX_SPANS_PATH") or DEFAULT_SPANS_PATH)
 
     def _write(self, record: dict[str, Any]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
