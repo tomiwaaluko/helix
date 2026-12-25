@@ -5,6 +5,39 @@
 
 ---
 
+## 2026-12-25 01:16 EST — Claude Code → next session (PR #37: review findings fixed)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+ed62319 Merge origin/master (#31) into infra/helm-auth-hardening
+```
+
+```
+HEAD detached from 8234c7d
+nothing to commit, working tree clean
+```
+
+**Current task:** fix the independent review findings on PR #37 (branch
+`infra/helm-auth-hardening`), keep CI green, request `@codex review`. Not to be merged by the agent.
+
+**Shipped:**
+- Upgrade crash loop: reproduced in CI for NATS, Qdrant and MinIO (not MinIO only), fixed with a
+  root `fix-ownership` init container; compose has `minio-permissions`.
+- `values-prod.yaml` refuses empty or default credentials; upgrade command passes all of them;
+  rollback documented and exercised by `helm-kind-upgrade`; worker `/tmp` capped.
+- ClickHouse/Qdrant auth is logged as an open issue in `ISSUES.md`, not fixed.
+
+**Next:** confirm CI on the pushed head (the fixes had not run when this was written), then review.
+
+**Open questions (owner):** keep the Chainguard MinIO images or choose another source.
+
+**Gotchas:** `helm lint` ignores `fail`. No Helm or Docker on this machine: chart and compose are
+verified only on GitHub runners. The chart's app pods are disabled in the kind jobs, so they have
+not run against the #31 worker image (its image user is 10001; the chart sets 1000).
+
+---
+
 ## 2026-12-25 00:12 EST — Claude Code → next session (PR #31: merged the updated PR #27 branch)
 
 **Last commit / working tree** (verbatim, taken right before this entry was committed; detached HEAD
