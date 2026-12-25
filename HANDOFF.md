@@ -5,6 +5,37 @@
 
 ---
 
+## 2026-12-25 — Claude Code → next session (PR 34: Redis stall, outage-loses-result, master merges)
+
+**Timestamp:** 2026-12-25 00:01 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; the local
+branch `t3/nats-ack-redis-timeout` is pushed to `s5.1-nats-ack-after-report`):
+```
+9004937 Merge origin/master (PRs #29 and #33, container images)
+```
+```
+On branch t3/nats-ack-redis-timeout
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings on PR 34 addressed, `@codex review` requested, PR open (not merged).
+
+**What shipped:** master merged three times (#32, #35, #29/#33); every Redis call for a delivery has
+an `ack_wait/6` deadline; `CompleteTask` store errors are `NOT_FOUND` / `INVALID_ARGUMENT` /
+`UNAVAILABLE` instead of `INTERNAL`, and the worker retries outage codes without limit; rollback
+runbook in `infra/helm/README.md`.
+
+**What's next / open:** unreported results live only in worker memory (S5.2). A deterministic store
+error outside SQLSTATE class 22 now retries for good and holds a slot. The worker's heartbeat loop
+ends for good if the Heartbeat stream errors (already so on master, not touched).
+
+**Gotchas:** `pyproject.toml` silences mypy for `remote_engine` and `worker/__main__`. Store
+integration tests (`-tags integration`) do not run in CI and caught three stale expectations here;
+run them against a local Postgres when touching `CompleteTask`.
+
+---
+
 ## 2026-12-24 — Devin (T3 Code) → next session (S5.1 second review rework, PR 34)
 
 **Timestamp:** 2026-12-24 18:37 EST
