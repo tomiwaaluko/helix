@@ -1,6 +1,7 @@
 .PHONY: seed eval eval-full eval-final finetune test test-eval-smoke lint fmt dev dev-down \
         seed-bright check-bright proto build orchestrator collector worker test-integration test-store \
         web web-install web-build web-lint web-test web-gate \
+        sandbox-check sandbox-pack sandbox-pack-check sandbox-replay-check sandbox-rehearse sandbox-down \
         images image-orchestrator image-collector image-web image-check image-smoke
 
 # Boot Qdrant + Postgres + NATS (M1 stack)
@@ -122,6 +123,35 @@ test-integration:
 test-store:
 	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
 	  go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 120s -v
+
+# ── Local sandbox rehearsal (SBX-02/SBX-03; see infra/sandbox/README.md) ────────
+# sandbox-check is daemon-free: it needs Python (pytest) and the docker CLI (compose config
+# renders only), never a Docker daemon. The worker-dependent generator tests skip there.
+# sandbox-pack, sandbox-pack-check and sandbox-replay-check run in a network-denied process
+# (Linux or WSL, see netless.sh) with the staged worker environment and never touch Docker.
+# sandbox-rehearse starts Docker containers: run it only with operator approval.
+#   make sandbox-rehearse                                   smoke rehearsal (SBX-02)
+#   make sandbox-rehearse LOCAL_IMAGES=1                    ... with no build and no pull
+#   make sandbox-rehearse PACK=demo-v1 PACK_COMMIT=<sha>    restore the reviewed demo pack
+sandbox-check:
+	python3.12 -m pytest infra/sandbox -q
+	python3.12 infra/sandbox/verify.py static
+
+sandbox-pack:
+	bash infra/sandbox/netless.sh packgen.py generate --out infra/sandbox/packs/demo-v1
+
+sandbox-pack-check:
+	HELIX_PACKGEN_REQUIRED=1 bash infra/sandbox/netless.sh pytest infra/sandbox/test_packgen.py infra/sandbox/test_replay.py -q
+	bash infra/sandbox/netless.sh packgen.py check --pack infra/sandbox/packs/demo-v1
+
+sandbox-replay-check:
+	bash infra/sandbox/netless.sh packgen.py replay --pack infra/sandbox/packs/demo-v1
+
+sandbox-rehearse:
+	bash infra/sandbox/rehearse.sh $(if $(LOCAL_IMAGES),--local-images) $(if $(PACK),--pack $(PACK) --pack-commit $(PACK_COMMIT))
+
+sandbox-down:
+	bash infra/sandbox/rehearse.sh --down
 
 # ── Dashboard (web/) ──────────────────────────────────────────────────────────
 # Kept out of the node-free `make test`/`make lint` gate; run `make web-gate`

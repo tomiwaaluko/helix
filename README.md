@@ -144,6 +144,10 @@ Opens the Next.js dashboard at `http://localhost:3000`. Pages: runs, traces, eva
 > user-facing auth, so non-local exposure is unsupported even with a trusted
 > name; OIDC and ingress basic auth are deferred until remote user access is
 > needed.
+>
+> A local-only rehearsal of a read-only demo edge (TLS, `GET`/`HEAD` only, Host and
+> rate limits, no published ports) lives in [`infra/sandbox/`](infra/sandbox/README.md).
+> It is a rehearsal, not a supported way to expose Helix.
 
 ---
 

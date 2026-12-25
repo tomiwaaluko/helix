@@ -1,0 +1,230 @@
+{
+  "pack": "sbx02-smoke",
+  "synthetic": true,
+  "run_ids": [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222"
+  ],
+  "trace_run_id": "11111111-1111-4111-8111-111111111111",
+  "mutation_run_id": "22222222-2222-4222-8222-222222222222",
+  "eval_ids": [
+    "sbx02-smoke-eval"
+  ],
+  "finetune_job_ids": [
+    "f1111111-1111-4111-8111-111111111111"
+  ],
+  "embedding_job_ids": [
+    "e1111111-1111-4111-8111-111111111111"
+  ],
+  "expect": {
+    "postgres_counts": {
+      "workflows": 1,
+      "runs": 2,
+      "tasks": 3,
+      "finetune_jobs": 1,
+      "embedding_jobs": 1
+    },
+    "clickhouse_counts": {
+      "spans": 2,
+      "retrievals": 1,
+      "llm_calls": 1,
+      "eval_events": 2
+    },
+    "runs": {
+      "11111111-1111-4111-8111-111111111111": {
+        "id": "11111111-1111-4111-8111-111111111111",
+        "workflow_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "status": "succeeded",
+        "submitted_by": "sbx02-seed",
+        "trace_id": "0123456789abcdef0123456789abcdef"
+      },
+      "22222222-2222-4222-8222-222222222222": {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "workflow_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "status": "running",
+        "submitted_by": "sbx02-seed",
+        "trace_id": "fedcba9876543210fedcba9876543210"
+      }
+    },
+    "run_detail": {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "workflow_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "status": "succeeded",
+      "trace_id": "0123456789abcdef0123456789abcdef",
+      "task_ids": [
+        "a1111111-1111-4111-8111-111111111111",
+        "a2222222-2222-4222-8222-222222222222"
+      ],
+      "tasks": [
+        {
+          "id": "a1111111-1111-4111-8111-111111111111",
+          "run_id": "11111111-1111-4111-8111-111111111111",
+          "node_id": "root",
+          "status": "succeeded",
+          "attempts": 1
+        },
+        {
+          "id": "a2222222-2222-4222-8222-222222222222",
+          "run_id": "11111111-1111-4111-8111-111111111111",
+          "node_id": "retrieve",
+          "status": "succeeded",
+          "attempts": 1
+        }
+      ]
+    },
+    "run_output": {
+      "answer": "synthetic smoke answer"
+    },
+    "mutation_run_detail": {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "status": "running",
+      "task_ids": [
+        "b1111111-1111-4111-8111-111111111111"
+      ],
+      "tasks": [
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "run_id": "22222222-2222-4222-8222-222222222222",
+          "node_id": "root",
+          "status": "running",
+          "attempts": 1
+        }
+      ]
+    },
+    "trace": {
+      "trace_id": "0123456789abcdef0123456789abcdef",
+      "spans": [
+        {
+          "span_id": "00000000000000a1",
+          "run_id": "11111111-1111-4111-8111-111111111111",
+          "task_id": "a1111111-1111-4111-8111-111111111111",
+          "attempt_number": 1,
+          "name": "sbx02.workflow",
+          "kind": "workflow",
+          "duration_ms": 60000,
+          "status": "ok",
+          "service_name": "sbx02-seed",
+          "attributes": {
+            "synthetic": "true"
+          }
+        },
+        {
+          "span_id": "00000000000000a2",
+          "parent_span_id": "00000000000000a1",
+          "run_id": "11111111-1111-4111-8111-111111111111",
+          "task_id": "a2222222-2222-4222-8222-222222222222",
+          "attempt_number": 1,
+          "name": "sbx02.retrieve",
+          "kind": "retrieval",
+          "duration_ms": 30000,
+          "status": "ok",
+          "service_name": "sbx02-seed",
+          "attributes": {
+            "synthetic": "true"
+          }
+        }
+      ]
+    },
+    "eval_summary": {
+      "eval_id": "sbx02-smoke-eval",
+      "examples": 2,
+      "scorers": [
+        {
+          "scorer": "answer_f1",
+          "mean": 0.5,
+          "n": 2
+        }
+      ]
+    },
+    "eval_events": [
+      {
+        "eval_id": "sbx02-smoke-eval",
+        "example_id": "ex-1",
+        "run_id": "11111111-1111-4111-8111-111111111111",
+        "scorer": "answer_f1",
+        "score": 0.75,
+        "passed": true,
+        "details": "{\"note\":\"synthetic\"}"
+      },
+      {
+        "eval_id": "sbx02-smoke-eval",
+        "example_id": "ex-2",
+        "run_id": "11111111-1111-4111-8111-111111111111",
+        "scorer": "answer_f1",
+        "score": 0.25,
+        "passed": false,
+        "details": "{}"
+      }
+    ],
+    "retrievals": [
+      {
+        "trace_id": "0123456789abcdef0123456789abcdef",
+        "span_id": "00000000000000b1",
+        "run_id": "11111111-1111-4111-8111-111111111111",
+        "query": "synthetic retrieval query",
+        "retriever": "synthetic-bm25",
+        "top_k": 10,
+        "recall_at_k": 1,
+        "duration_ms": 40
+      }
+    ],
+    "llm_calls": [
+      {
+        "trace_id": "0123456789abcdef0123456789abcdef",
+        "span_id": "00000000000000c1",
+        "run_id": "11111111-1111-4111-8111-111111111111",
+        "provider": "synthetic",
+        "model": "synthetic-model-0",
+        "prompt_tokens": 11,
+        "completion_tokens": 7,
+        "total_tokens": 18,
+        "cost_usd": 0,
+        "duration_ms": 120,
+        "status": "ok"
+      }
+    ],
+    "finetune_job": {
+      "id": "f1111111-1111-4111-8111-111111111111",
+      "run_id": "11111111-1111-4111-8111-111111111111",
+      "status": "done",
+      "train_split": "synthetic_train",
+      "eval_split": "synthetic_eval",
+      "corpus_alias": "corpus.active",
+      "failures": 4,
+      "triplets": 12,
+      "before_recall": 0.5,
+      "after_recall": 0.75,
+      "outcome": "promoted"
+    },
+    "embedding_job": {
+      "id": "e1111111-1111-4111-8111-111111111111",
+      "finetune_job_id": "f1111111-1111-4111-8111-111111111111",
+      "base_model": "synthetic-embedder",
+      "status": "promoted",
+      "triplets_count": 12,
+      "config": {
+        "epochs": 1
+      },
+      "metrics": {
+        "recall_at_10": 0.75
+      }
+    },
+    "clickhouse_llm_call_types": {
+      "prompt_tokens": "UInt32",
+      "completion_tokens": "UInt32",
+      "total_tokens": "UInt32",
+      "cost_usd": "Decimal(10, 6)",
+      "start_time": "DateTime64(9, 'UTC')",
+      "duration_ms": "UInt32",
+      "status": "LowCardinality(String)"
+    },
+    "clickhouse_llm_call_row": {
+      "prompt_tokens": 11,
+      "completion_tokens": 7,
+      "total_tokens": 18,
+      "cost_usd": 0,
+      "duration_ms": 120,
+      "status": "ok"
+    }
+  }
+}

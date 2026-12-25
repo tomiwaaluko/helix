@@ -1,0 +1,199 @@
+name: sandbox-rehearsal
+
+# SBX-02/03 private rehearsal on a throwaway GitHub-hosted runner, and the SBX-01 native Arm64
+# fit measurement. Each job pulls every compose image for its own architecture, builds the
+# three rehearsal images, then runs (local images only, nothing published, nothing external):
+#   1. rehearse.sh --local-images                      the SBX-02 smoke regression
+#   2. rehearse.sh --pack demo-v1 --pack-commit <sha>  two clean, one-shot restores
+# and records host memory, per-service memory and disk while they run. No secret is used:
+# every credential is generated per run by verify.py and destroyed with the run.
+
+on:
+  pull_request:
+    paths:
+      - "infra/sandbox/**"
+      - "infra/compose/**"
+      - "migrations/**"
+      - "infra/oci/**"
+      - "scripts/sandbox_footprint.py"
+      - ".github/workflows/sandbox-rehearsal.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The reviewed commit whose tree holds the demo-v1 pack (see HANDOFF.md, SBX-03). It must
+  # stay an ancestor of HEAD: merge the branch that holds it with a merge commit, never squash
+  # or rebase (infra/sandbox/README.md; checked by infra/sandbox/test_pack_pin.py).
+  PACK_COMMIT: 8b7022dd4b27395bb9a1ab4aa3ef1227aada0b07
+  PYTHON: python3.12
+
+jobs:
+  rehearse:
+    name: rehearse (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The pack is trusted only from a commit reachable from HEAD.
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Host
+        run: |
+          mkdir -p out
+          {
+            echo "uname: $(uname -srm)"
+            echo "nproc: $(nproc)"
+            grep -E 'MemTotal|MemAvailable' /proc/meminfo
+            df -h /
+            docker version --format 'docker server {{.Server.Version}} {{.Server.Arch}}'
+            docker compose version --short
+            $PYTHON --version
+          } | tee out/host.txt
+
+      - name: Daemon-free sandbox checks
+        run: |
+          $PYTHON -m pip install --quiet pytest
+          $PYTHON -m pytest infra/sandbox -q
+          $PYTHON infra/sandbox/verify.py static
+          $PYTHON -m pytest infra/oci -q
+
+      - name: Image availability (${{ matrix.arch }})
+        run: |
+          # Every image of both compose files (all profiles) and the build bases. The ones the
+          # lean sandbox starts, and the build bases, must exist for this arch. qdrant, redis
+          # and MinIO are profile-gated off in the sandbox: they are recorded, not required.
+          # MinIO is also tried from quay.io because the Docker Hub repository is gone.
+          required="postgres:15 nats:2.10-alpine clickhouse/clickhouse-server:24.3 alpine:3.22
+            nginx:1.30-alpine alpine/openssl:3.5.4 golang:1.25-alpine3.22 node:20-alpine3.22
+            python:3.12-slim-bookworm"
+          optional="qdrant/qdrant:v1.12.0 redis:7 minio/minio:RELEASE.2024-06-13T22-53-53Z
+            quay.io/minio/minio:RELEASE.2024-06-13T22-53-53Z"
+          missing=0
+          echo "[" > out/images.json
+          first=1
+          pull_one() {
+            local img="$1" need="$2" arch size status
+            if docker pull --quiet --platform "linux/${{ matrix.arch }}" "$img" >/dev/null 2>out/pull.err; then
+              arch="$(docker image inspect --format '{{.Architecture}}' "$img")"
+              size="$(docker image inspect --format '{{.Size}}' "$img")"
+              status=ok
+              [ "$arch" = "${{ matrix.arch }}" ] || status="wrong-arch:$arch"
+            else
+              arch=none; size=0; status="pull-failed:$(head -c 160 out/pull.err | tr '\n"' '  ')"
+            fi
+            if [ "$status" != ok ] && [ "$need" = required ]; then missing=1; fi
+            [ "$first" = 1 ] || echo "," >> out/images.json
+            first=0
+            printf '{"image":"%s","need":"%s","arch":"%s","size":%s,"status":"%s"}\n' \
+              "$img" "$need" "$arch" "$size" "$status" >> out/images.json
+            printf '%-50s %-8s %-6s %6s MiB %s\n' "$img" "$need" "$arch" "$((size / 1048576))" "$status" \
+              | tee -a out/images.txt
+          }
+          for img in $required; do pull_one "$img" required; done
+          for img in $optional; do pull_one "$img" optional; done
+          echo "]" >> out/images.json
+          exit "$missing"
+
+      - name: Build rehearsal images
+        run: |
+          start=$(date +%s)
+          for target in orchestrator web verifier; do
+            docker build --quiet -f infra/sandbox/Dockerfile --target "$target" \
+              -t "helix-sandbox/$target:rehearsal" . >/dev/null
+          done
+          echo "build_seconds=$(( $(date +%s) - start ))" | tee -a out/host.txt
+          for target in orchestrator web verifier; do
+            img="helix-sandbox/$target:rehearsal"
+            arch="$(docker image inspect --format '{{.Architecture}}' "$img")"
+            size="$(docker image inspect --format '{{.Size}}' "$img")"
+            printf '%-45s %-6s %6s MiB built\n' "$img" "$arch" "$((size / 1048576))" | tee -a out/images.txt
+            $PYTHON - "$img" "$arch" "$size" <<'EOF'
+          import json, sys
+          rows = json.load(open("out/images.json"))
+          rows.append({"image": sys.argv[1], "need": "required", "arch": sys.argv[2], "size": int(sys.argv[3]), "status": "built"})
+          json.dump(rows, open("out/images.json", "w"), indent=1)
+          EOF
+          done
+          docker system df | tee out/system-df.txt
+
+      - name: Smoke rehearsal and two clean pack restores (local images only)
+        run: |
+          rm -f out/stop.flag
+          $PYTHON scripts/sandbox_footprint.py sample --out out/samples.jsonl --stop out/stop.flag 2> out/sampler.err &
+          sampler=$!
+          set +e
+          bash infra/sandbox/rehearse.sh --local-images 2>&1 | tee out/smoke.log
+          smoke=${PIPESTATUS[0]}
+          bash infra/sandbox/rehearse.sh --pack demo-v1 --pack-commit "$PACK_COMMIT" 2>&1 | tee out/restore-1.log
+          r1=${PIPESTATUS[0]}
+          bash infra/sandbox/rehearse.sh --pack demo-v1 --pack-commit "$PACK_COMMIT" 2>&1 | tee out/restore-2.log
+          r2=${PIPESTATUS[0]}
+          set -e
+          touch out/stop.flag
+          wait "$sampler" || true
+          echo "exit codes: smoke=$smoke restore1=$r1 restore2=$r2" | tee out/result.txt
+          [ "$smoke" = 0 ] && [ "$r1" = 0 ] && [ "$r2" = 0 ]
+
+      - name: Restore evidence is identical across both restores
+        run: |
+          for f in out/restore-1.log out/restore-2.log; do
+            grep -E '^RESTORE pg_rows=[0-9]+ ch_rows=[0-9]+ anchor_ok$' "$f"
+            grep -oE 'restore_expect sha256=[0-9a-f]{64}' "$f" | sort -u > "$f.sha"
+            test "$(wc -l < "$f.sha")" = 1
+          done
+          diff out/restore-1.log.sha out/restore-2.log.sha
+          cat out/restore-1.log.sha | tee -a out/result.txt
+          for f in out/smoke.log out/restore-1.log out/restore-2.log; do
+            echo "$f: $(grep -E -c '^PASS ' "$f" || true) PASS, $(grep -E -c '^FAIL ' "$f" || true) FAIL" | tee -a out/result.txt
+          done
+
+      - name: No labelled leftovers
+        if: ${{ !cancelled() }}
+        run: |
+          left="$(docker ps -a -q --filter label=io.helix.sandbox.run; docker volume ls -q --filter label=io.helix.sandbox.run; docker network ls -q --filter label=io.helix.sandbox.run)"
+          echo "leftovers: ${left:-none}" | tee -a out/result.txt
+          test -z "$left"
+          test ! -e infra/sandbox/.local/rehearsal.lock
+
+      - name: Footprint
+        if: ${{ !cancelled() }}
+        run: |
+          [ -s out/samples.jsonl ] || { echo "no footprint samples (the rehearsal step did not run)"; exit 0; }
+          $PYTHON scripts/sandbox_footprint.py summary --samples out/samples.jsonl \
+            --images out/images.json --out out/footprint.json
+          {
+            echo "### Sandbox rehearsal on ${{ matrix.runner }} (${{ matrix.arch }})"
+            echo '```'
+            cat out/host.txt out/images.txt out/result.txt
+            echo '```'
+            echo '```json'
+            cat out/footprint.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandbox-rehearsal-${{ matrix.arch }}
+          path: |
+            out/
+            infra/sandbox/.local/logs/
+          retention-days: 14

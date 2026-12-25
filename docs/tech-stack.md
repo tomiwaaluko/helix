@@ -171,6 +171,18 @@ Every choice below is justified against the alternatives we considered. Where th
 
 **Why:** One command from clone to running. Lowers the barrier for contributors and reviewers.
 
+### nginx for the local sandbox edge
+
+**Pick:** `nginx:1.30-alpine` (pinned tag) in `infra/sandbox/`, rendered from a template with `envsubst` limited to `SANDBOX_*`.
+
+**Why:** The read-only demo rehearsal needs a TLS edge with SNI-based handshake rejection, a Host gate, per-IP rate limiting and sanitized upstream errors, all declaratively. nginx does each natively. It runs only inside the sandbox compose project, bound to loopback in a private network namespace; it is not part of the dev stack or the Helm chart.
+
+### OCI CLI and Always Free Ampere for the public sandbox VM
+
+**Pick:** the official `oci` CLI, driven by `infra/oci/ocisbx.py` (stdlib), to create one `VM.Standard.A1.Flex` VM in the tenancy's home region.
+
+**Why:** the lean sandbox measured under 0.5 GB of container memory and about 2.6 GB of images on a native Arm64 runner (`infra/oci/README.md`), far inside the Always Free Ampere allowance (2 OCPU, 12 GB, 200 GB storage), so a demo host costs nothing. The CLI is an operator tool only: no Helix component depends on it, and the script refuses any shape, region or size outside the free allowance before it creates anything.
+
 ### Kubernetes + Helm for production
 
 **Pick:** Helm chart that deploys all components, with values for SaaS providers (Anthropic API key, OpenAI API key) and resource sizing.
@@ -199,6 +211,7 @@ Every choice below is justified against the alternatives we considered. Where th
 | ClickHouse | 24 | Helm chart values |
 | Qdrant | 1.10+ | Helm chart values |
 | NATS | 2.10+ | Helm chart values |
+| nginx (sandbox edge) | 1.30-alpine | `infra/sandbox/compose.sandbox.yml` image tag |
 | Redis | 7 | Helm chart values |
 | MinIO | RELEASE.2024-* | Helm chart values |
 | Nomic Embed | v1.5 | HuggingFace revision hash |

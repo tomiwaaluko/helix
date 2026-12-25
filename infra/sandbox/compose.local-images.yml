@@ -1,0 +1,26 @@
+# Local-images-only overlay (SBX-03). verify.py adds this file to every compose call of a run
+# whose env file says SANDBOX_LOCAL_IMAGES=1 (every pack run does), so that `up` and one-off
+# `run` calls alike can neither pull from a registry nor build: a missing image is an error.
+# `build: !reset null` removes the build sections (and with them any base-image pull).
+
+services:
+  qdrant: {pull_policy: never}
+  redis: {pull_policy: never}
+  minio: {pull_policy: never}
+  minio-permissions: {pull_policy: never}
+  minio-init: {pull_policy: never}
+  postgres: {pull_policy: never}
+  clickhouse: {pull_policy: never}
+  nats: {pull_policy: never}
+  ns: {pull_policy: never}
+  edge: {pull_policy: never}
+  tlsgen: {pull_policy: never}
+  orchestrator:
+    pull_policy: never
+    build: !reset null
+  web:
+    pull_policy: never
+    build: !reset null
+  verifier:
+    pull_policy: never
+    build: !reset null

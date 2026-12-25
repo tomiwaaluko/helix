@@ -23,6 +23,360 @@
 
 ---
 
+## Local sandbox
+
+### New base compose services broke the sandbox overlay without a git conflict
+
+- **Date / session:** 2026-12-25, Claude Code (merging master into PR #28)
+- **Symptom:** `service "minio-init" depends on undefined service "minio": invalid compose project`.
+- **Root cause:** #37 added `minio-permissions` and `minio-init` to the base compose file; the sandbox overlay profile-gates `minio` but knew neither.
+- **Fix:** the overlay profile-gates and labels both; `audit.ALL_SERVICES` and the local-images overlay list them.
+- **Guard:** `test_the_expected_service_map_is_every_service_of_both_compose_files`, which now matches hyphenated names, and the `sandbox-rehearsal` job.
+- **Watch for:** any service added to `infra/compose/docker-compose.yml` needs a matching entry in `compose.sandbox.yml`.
+
+### A squash merge would orphan the pinned demo pack
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. Restores pass on the PR, and would be refused on master after a squash
+  merge with `is not an ancestor of HEAD`.
+- **Root cause:** `packtrust.reviewed_tree` requires `PACK_COMMIT` to be an ancestor of HEAD, and
+  the pin is a commit on the PR branch. Squash and rebase merges do not keep branch commits.
+  `sandbox-rehearsal.yml` also does not run on master pushes, so nothing would have said so.
+- **Fix:** merge with a merge commit. The trust check is unchanged.
+- **Guard:** `infra/sandbox/test_pack_pin.py`, run by the `sandbox-pin` job in `ci.yml`.
+- **Watch for:** any change to the pack moves the pin, with the same merge requirement.
+
+### A new default listener in the orchestrator broke the sandbox's port audit
+
+- **Date / session:** 2026-12-24, Claude Code (merging master into PR #28)
+- **Symptom:** caught by reading before a rehearsal: master (#35) serves Prometheus on
+  `127.0.0.1:9464` by default, and the sandbox requires exactly five listeners in the namespace.
+- **Root cause:** a default-on service added on one branch, an exact allowlist on another.
+- **Fix:** `HELIX_METRICS_ADDR: "off"` in `compose.sandbox.yml`.
+- **Guard:** `verify.py static` checks the setting; the rehearsal checks the listeners.
+
+### The OCI CLI could act outside the validated region
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. A CLI profile or `OCI_CLI_REGION` naming another region would have been
+  used for every call, while the free-only guard checked `OCI_REGION` from the sandbox config.
+- **Root cause:** the region was validated but never passed to the CLI. `--region` alone is not
+  enough either: `OCI_CLI_ENDPOINT` replaces the URL the region implies.
+- **Fix:** `--region` on every call and `OCI_CLI_ENDPOINT` removed from the CLI's environment.
+  An `endpoint` in `~/.oci/oci_cli_rc` still overrides; the README says not to set one.
+- **Guard:** `infra/oci/test_ocisbx.py` fails any call without the region prefix.
+
+### A pack restore that only Docker Desktop could read: 0700 staging vs a capability-less verifier
+
+- **Date / session:** 2026-12-24, Devin (SBX-03 hosted-runner rehearsal)
+- **Symptom:** on Linux runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, Docker 28.0.4) both demo
+  restores failed the first seed check with `/sandbox/seed: cannot list (PermissionError)`; the
+  smoke rehearsal passed. Cleanup still left no labelled resources.
+- **Root cause:** `stage_pack` wrote the run's copy as a 0700 directory with 0400 files owned by
+  the operator. The verifier runs as container root with `cap_drop: [ALL]`, so it has no
+  `CAP_DAC_OVERRIDE` and cannot read files it does not own. Docker Desktop's file sharing ignores
+  those modes, which is why it never showed up on Windows.
+- **Fix:** stage as a 0755 directory with 0444 files (`infra/sandbox/packtrust.py`). The pack is
+  public synthetic data from a reviewed commit; the run's secrets stay in the 0600 env file.
+- **Guard:** `test_stage_copy_is_read_only_container_readable_and_digest_bound` pins the modes;
+  the `sandbox-rehearsal` workflow restores the pack twice on Linux amd64 and arm64.
+- **Watch for:** any new bind mount into the verifier, edge or app containers that is created with
+  owner-only modes on the host.
+- **Also seen on the runners:** compose 2.38 renders `create_host_path: false` as `bind: {}` (the
+  render tests accept both), and `minio/minio` no longer exists on Docker Hub (pull denied, Hub
+  API 404); the lean sandbox does not start MinIO.
+
+### A guard that audits nothing passes: failed or empty render, and an unbound marker path
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 guard fixes)
+- **Symptom:** `effective_local_images_errors` ignored the compose exit code and the audit looped
+  over `cfg.get("services", {})`, so a failed render with parseable stdout, or a successful render
+  of `{}`, produced no violations and authorised `up`/`run`. Separately the seed marker was
+  created beside whatever env file was supplied, with only an adjacent `owner.json` checked, so
+  a copy of the run's files elsewhere got its own seed.
+- **Root cause:** both guards failed open on missing evidence: no service map counted as no
+  violations, and an unbound path counted as the run.
+- **Fix:** require exit 0, a non-empty `services` mapping and the complete expected set
+  (`audit.ALL_SERVICES`, `IMAGE_CHECK_SERVICES` for `image-check`); `runstate.bind_run_dir` ties
+  the env path, `SANDBOX_RUN_ID`, the lock and the active ownership record to one canonical run
+  directory before `claim_seed` creates anything.
+- **Guard:** `test_compose_shapes.py` (exit codes, ten malformed renders, every missing service,
+  an intruder, copies and symlinks, lock and owner mismatches) plus 16 killed mutants.
+- **Watch for:** an audit loop whose empty input is indistinguishable from a clean pass.
+
+### The mounted manifest decided whether the pack was verified at all
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review fixes)
+- **Symptom:** `seed` and `live` read the mounted `manifest.json` and entered the pack path only
+  if it said `pack_format: 2`. A missing, malformed or format-1 manifest in a pack run therefore
+  fell through to the smoke seed (or to a pack phase reported as `n/a`).
+- **Root cause:** the artifact being verified chose whether to be verified.
+- **Fix:** `verify.run_mode` takes the run's mode and digest from the environment the host
+  wrote (`SANDBOX_PACK_MODE`, `SANDBOX_PACK_DIGEST`); a pack run verifies the mount first and
+  parses only the verified bytes; a smoke run refuses a pack manifest; `phase_pack` fails when
+  a pack run has no restore expectation.
+- **Guard:** `test_fail_closed.py` (eight bad manifests through `cmd_seed` and `cmd_live`, the
+  smoke path spied on, the env contract).
+- **Watch for:** any decision about trust that is read from the thing being trusted.
+
+### ClickHouse schema verification depended on tuple serialisation
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review fixes)
+- **Symptom:** the schema query aggregated `tuple(name, type)` and unpacked each element
+  positionally; a server that returns named tuples as objects makes Python read the keys.
+- **Fix:** the query selects flat `table, position, name, type` rows and `ch_actual_schema`
+  groups them by position (positions may be ints or strings; a missing field or a repeated
+  position is an error).
+- **Guard:** `test_restore_gate.py` flat-row tests, including reversed arrival order.
+- **Watch for:** relying on how any server renders compound values over JSON.
+
+### `/sys/class/net` inside `unshare --net` still lists the host's interfaces
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** The first isolation check in the generator ran in a fresh network namespace
+  and still reported `interface eth0 is present`.
+- **Root cause:** sysfs shows the network namespace it was mounted in, not the reader's.
+  `/proc/net/*` follows the reading process (`/proc/self/net`), so it is the right witness.
+- **Fix:** `packenv.netless_problems` reads `/proc/net/dev`, `route` and `ipv6_route`; no
+  packet is ever sent to test isolation (a misconfigured namespace would otherwise be where
+  the probe leaks).
+- **Guard:** `test_packenv.py` (fake proc trees) and the real `netless.sh` run
+  (`packgen.py netcheck`: `NETLESS ok` inside, refusal outside).
+- **Watch for:** any new isolation check based on `/sys/class/net`.
+
+### `retrieval_recall@10` read 0.5 for every question: top_k=10 per subquery truncates the union
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** The first generated eval had `retrieval_recall@10 = 0.5` on all 21 questions.
+- **Root cause:** `deep_research` retrieves `top_k=10` per subquery and the scorer takes the
+  first 10 ids of the union. With two subqueries the second hop's documents always fall
+  beyond position 10, so the metric is capped by construction.
+- **Fix:** the pack uses `top_k=5` per subquery (union of at most 10), so the scorer sees every
+  retrieved document and recall reflects retrieval (0.5 or 1.0). The app is unchanged.
+- **Guard:** `test_pack_committed.py` checks result lengths (at most 5) and the real harness
+  scores (`test_eval_harness_faithful`); replay recomputes every score.
+- **Watch for:** a new workflow with fan-out whose union is longer than the scorer's k.
+
+### Windows `scandir` entries carry no hard-link count
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** every pack file was reported as having 0 hard links on Windows.
+- **Root cause:** `DirEntry.stat()` on Windows fills `st_nlink` with 0; only `os.lstat` does
+  not.
+- **Fix:** `packtrust.check_entries` calls `os.lstat(entry.path)` (still without following
+  links) for the link count and size.
+- **Guard:** `test_pack_trust.py` (`test_stage_rejects_hardlink` and the happy path run on
+  Windows and Linux).
+- **Watch for:** any `st_nlink` check built on `scandir` stats.
+
+### Container names use hyphens, volume and network names underscores
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review)
+- **Symptom:** a freshness gate that matched `helix-sbx-<run>_` would never see a container,
+  because Compose names containers `<project>-<service>-<n>`.
+- **Fix:** `fresh_target_errors` matches containers by `<project>-`, volumes and networks by
+  `<project>_`, and by both ownership labels, and also looks for containers mounting a project
+  volume.
+- **Guard:** `test_restore_gate.py` (`test_fresh_target_names_containers_with_a_hyphen...`).
+- **Watch for:** reusing `runstate._named` (volumes and networks only) for containers.
+### nats-server intermittently failed to start: a digit-first token parsed as a number
+
+- **Date / session:** 2026-12-19, Devin (SBX-02)
+- **Symptom:** Live run 23affeadf6ca: nats-server exited because it could not parse the value of
+  `$NATS_TOKEN` at `nats.conf` line 4. A retry (a2bfe5683618) passed 102+4. About one run in
+  fourteen.
+- **Root cause:** nats-server does not treat the value of a `$VAR` reference as a plain string. It
+  parses it as a config value, so a token starting with digits can be read as a number or
+  exponent. `audit.py` generated bare hex, which starts with a digit 10 times in 16. Measured
+  with the real parser (nats-server v2.10.29 `conf`, 300000 synthetic random 48-hex tokens):
+  20743 failed to parse, every one digit-first (mostly `12e5...` and `7eb9...` shapes, plus
+  all-digit tokens), and none of the letter-first tokens failed. Not every digit-first token
+  fails (`1abc...` parses), which is why it looked random. A further 300000 letter-first
+  alphanumeric tokens (length 32 to 71, mixed case) all parsed.
+- **Fix:** `audit.new_secret` generates `[a-f][0-9a-f]{47}` for every secret (47 hex characters
+  of entropy kept). `validate_env` refuses a `HELIX_NATS_TOKEN` that does not start with a
+  letter, naming the reason, so a hand-edited env file fails before compose. `nats.conf`
+  documents the rule. `infra/sandbox/tools/natsconf` reproduces the measurement.
+- **Guard:** `infra/sandbox/test_natstoken.py`: the observed failing shapes are rejected, the
+  generator is letter-first even when the RNG returns digit-first hex, and a run acquired under
+  such an RNG still validates. Five mutants (generator, rule, config quoting) were caught.
+- **Watch for:** nats-server exiting at startup with "variable reference ... could not be
+  parsed", or any new config value fed to nats-server through `$VAR`.
+
+### A compose overlay inherited every dev port, and shell variables beat `--env-file`
+
+- **Date / session:** 2026-12-19, Devin (SBX-02)
+- **Symptom:** Rendering the dev compose file plus the overlay still published the inherited
+  `127.0.0.1` ports of qdrant, redis and minio after a first attempt that shared one anchor.
+  A stale `HELIX_PG_PASSWORD` in the shell would also have replaced the generated one (not
+  observed, but it is documented Compose precedence and is guarded below).
+- **Root cause:** Compose merges `ports` lists, so an overlay cannot remove inherited
+  publications without `ports: !reset []`. Compose also gives shell environment variables
+  precedence over `--env-file` values. A YAML anchor shared by several services did not keep
+  the `!reset` tag on the aliased copies (Compose 5.1.3): qdrant, redis and minio kept their
+  ports until each service got its own `ports: !reset []`.
+- **Fix:** `infra/sandbox/compose.sandbox.yml` resets `ports` per service and profile-gates the
+  unused ones. `verify.py compose` is the only way the scripts call compose: it fixes the
+  project, files and env file and scrubs `COMPOSE_*`, `SANDBOX_*` and secret variables.
+- **Guard:** `verify.py static` renders the config with every profile enabled and fails on any
+  `ports` entry, dev default, non-`service:ns` edge or non-internal datastore network. Unit
+  tests render the base compose alone and assert the same audit fails on it, and that scripts
+  calling `docker compose` directly are rejected.
+- **Watch for:** a new service added to the overlay or base file; the static audit covers it,
+  but only if it runs against a compose version that supports `!reset` and `!override` (>= 2.24.4; the first draft said 2.24).
+
+### One fixed project name let a second run or `--down` delete the first run's stack
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** (design review, not observed) `rehearse.sh --down` and the exit trap ran `compose
+  down -v` on the fixed project `helix-sandbox`, with `|| true` hiding failures, so a second
+  invocation or a stale trap could remove a live run's volumes and cleanup failures were silent.
+- **Root cause:** ownership was implied by a shared project name instead of being held and proven.
+- **Fix:** `runstate.py`: exclusive `O_EXCL` lock, per-run env file, unique project
+  `helix-sbx-<run id>`, `io.helix.sandbox.run` labels, token-gated cleanup that refuses foreign
+  resources, verifies nothing is left and keeps the lock on failure. The Docker endpoint is
+  resolved once, required to be local, and pinned for every later call.
+- **Guard:** `test_runstate.py` (concurrent acquire, wrong token, foreign resources, failed down,
+  leftovers, retry, endpoint precedence and rejection before any daemon call) and the
+  `rehearse.sh` audit in `verify.py static`.
+- **Watch for:** any new script that calls docker or compose directly instead of through
+  `verify.py compose` and `run-cleanup`.
+
+### `compose down -v` deletes volumes by name, a pid above 2**32 wraps, and Link targets and DSNs were read loosely
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 final review, live 101+4)
+- **Symptom:** (review, not observed live) `down -v` removes any volume at a name the project
+  declares, even one with neither ownership label; an owner pid such as 4294967407 would wrap to
+  111 in a Windows DWORD and name a live process; a `Link` target ending in `)` or containing a
+  nested parenthesis was cut by the general regex; the error-path label claimed it checked for a
+  DSN but only looked for secrets and stack traces, so `nats://nats:4222` would pass.
+- **Fix:** `run-cleanup` takes the project down without `-v` and deletes volumes itself, one by one,
+  only after listings by run label and by project label both contain them; it refuses to run next
+  to a volume or network at a configured name lacking either label and reports one that appears
+  later. `valid_pid` and `probe_process` bound the pid to 1..0xFFFFFFFF before anything probes it.
+  `link_targets` cuts exact `<...>` targets (quoted parameters respected) before the fragment is
+  removed. `find_dsns` detects datastore schemes and internal host:port endpoints with or without
+  credentials and is used by the disclosure and error-path phases; labels say what they check.
+- **Guard:** `test_runstate.py` (an unlabelled volume at a configured name is never deleted, also
+  when it appears during cleanup; the fake daemon asserts `-v` is never passed),
+  `test_links_dsn.py` (Link targets, DSN table, error-path and disclosure wiring, oversized pids),
+  and the script audit now rejects `down -v` and `volume rm|prune` outside the cleanup code.
+
+### First live rehearsal: foreign Host got 404, and cleanup left the `tls_ca` volume
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 live-run fix)
+- **Symptom:** after a valid TLS handshake, `Host: evil.example`, `evil.example:8443`,
+  `<name>.evil.example`, `127.0.0.1:8443` and `localhost` returned 404 instead of 421 (96 other
+  main checks passed); after cleanup exactly one volume, `tls_ca`, remained.
+- **Root cause:** nginx chooses each request's server from the Host header, not from the SNI,
+  so those requests went to the HTTPS `default_server`, whose only content was
+  `ssl_reject_handshake on` and so served nginx's default 404. Separately, `compose down -v`
+  only removes volumes of services in the active profiles, and `tls_ca` is referenced only by
+  the profile-gated `tlsgen` and `verifier`.
+- **Fix:** the default server now also has `return 421`; `ssl_reject_handshake on` stays for
+  unknown or missing SNI. `run-cleanup` runs `compose --profile '*' down -v` and then removes any
+  volume or network that still carries both this run's label and its project label, by exact
+  id, before the leftover check. Anything with only one of the labels is never removed, and
+  the pre-`down` foreign-resource guard is unchanged.
+- **Guard:** `audit_template` parses the server blocks and requires the `ssl default_server`
+  block to keep `ssl_reject_handshake`, return 421 and never proxy; `test_runstate.py` uses a
+  stateful fake daemon for owned, project-only, run-only and unremovable leftovers; a compose
+  render test pins the set of profile-only volumes.
+
+### Parentheses ended quoted asset URLs, and a failed winpid lookup fell back to the MSYS pid
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 final review)
+- **Symptom:** (review, not observed live) `main.js?v=(blue)` was fetched as `main.js?v=` because
+  `)` was outside the query character set; `rehearse.sh` used `cat /proc/$$/winpid || echo $$`,
+  so an unreadable file on Git Bash silently recorded a pid Windows cannot look up; and recovery
+  coerced a matching non-string `owner_start` (for example the number 100) with `str()`.
+- **Fix:** quoted URLs are taken whole up to the closing quote (so even unbalanced parentheses
+  survive) and masked before the unquoted pass, which keeps balanced parentheses and ends at an
+  unbalanced `)`; CSS `url('...')` and `url("...")` take everything inside the quotes.
+  `ownerpid.sh` maps the pid or fails closed (rehearse.sh exits 5), `--pid-kind` is required and
+  Python rejects a kind that does not fit the OS; each owner record is validated alone (positive
+  int pid, short printable string start token) before records are compared.
+- **Guard:** `test_audit.py` (parentheses in markup, CSS, JSON-escaped quotes, exact fetched URL),
+  `test_ownerpid.py` (real bash with fake uname and winpid files), `test_runstate.py` (malformed
+  pid and token tables, matching records, one-sided records).
+
+### The verifier container could not import the modules `verify.py` had grown to need
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** (found by a new offline test, before any live run) the compose overlay mounted
+  only `verify.py`, `audit.py` and `wire.py` into the verifier, but the previous round added
+  `import runstate` and `import ignore` to `verify.py`, so `verify.py seed` and `live` would have
+  died with `ModuleNotFoundError` inside the container.
+- **Fix:** mount `ignore.py`, `runstate.py` and `procinfo.py` too.
+- **Guard:** `test_every_module_verify_py_needs_is_mounted_into_the_verifier_container` walks the
+  transitive local imports of `verify.py` and requires a mount for each; it fails on the
+  previous compose file.
+
+### An endpoint "allow-list" by string prefix accepted a pipe on another machine
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** `startswith("npipe://")` would have accepted `npipe://server/pipe/docker_engine`
+  and `unix://` on Windows, and a pipe name with `..`.
+- **Fix:** `runstate.validate_endpoint` parses the URL: on Windows only
+  `npipe:////./pipe/<name>` (empty netloc, no query or fragment, name without separators);
+  elsewhere only an absolute `unix:///path`. `pinned_env` and `acquire` validate again, and
+  `DOCKER_HOST` is validated before any command. Precedence was re-verified against Docker CLI
+  29.4.3: `DOCKER_HOST` > `DOCKER_CONTEXT` > configured current context
+  (`docker context show` prints `default` when `DOCKER_HOST` is set).
+- **Guard:** `test_runstate.py` (accept and reject tables for both platforms, no-call-before-
+  validation, and a test that compares resolution with the installed CLI's own answers).
+
+### Owner liveness was asserted by the shell, with the wrong pid, and `os.kill(pid, 0)` kills on Windows
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** `--down` trusted `kill -0 "$pid"` in bash. On Git Bash `$$` is an MSYS pid that is
+  not the Windows pid (observed: bash `$$` 1071, winpid 30524, Python's parent pid something
+  else again), and a Python port using `os.kill(pid, 0)` would call `TerminateProcess` on Windows.
+- **Fix:** `procinfo.probe_process` (Windows `OpenProcess`/`GetExitCodeProcess`/`GetProcessTimes`
+  through ctypes, POSIX `/proc` or `ps`) returns missing, present with a start token, or unknown.
+  `run-acquire` records pid plus start time (rehearse.sh passes `/proc/$$/winpid`) and refuses an
+  owner it cannot identify. `cleanup_run(recover=True)` proceeds only on a definitive "dead"
+  (missing, or same pid with a different start time) and refuses alive, unknown, tampered or
+  disagreeing records. Token cleanup never consults liveness. All cleanups share one OS file lock.
+- **Guard:** `test_runstate.py` (liveness table, racing recoveries run `compose down` once,
+  cross-process lock) and `test_procinfo.py` (real local processes).
+
+### Asset discovery missed `.otf` and dropped query strings
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** the extractor listed a fixed set of extensions without `.otf` and, for stylesheet
+  references, fetched `path` instead of `path?query`, so a versioned asset could be skipped or
+  fetched as a different URL.
+- **Fix:** one regex for markup, bare flight-data paths, `Link` headers and CSS `url()` and
+  `@import`; wider extension list; entities and JSON escapes decoded first; the exact query is
+  fetched and only the fragment is removed.
+- **Guard:** per-extension tests, query and fragment tests, and a fake-edge test of
+  `phase_disclosure`.
+
+### An allow-listed build context still shipped untracked dotenv files
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** `Dockerfile.dockerignore` re-included all of `web/`, so an untracked `web/.env.local`
+  or `.npmrc` would have been sent to the daemon and copied into the dashboard build stage.
+- **Fix:** explicit denials for `.env*`, `.npmrc`, keys, certificates and credential names, plus
+  `ignore.context_leaks`, which fails `static` and `preflight` if any untracked path would still
+  enter the context.
+- **Guard:** `test_context.py` models the ignore rules and builds a throwaway git repo with stray
+  files; the rules are an offline model of Docker's matcher, not Docker itself.
+
+### Aggregate lint opens the holdout file
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** while verifying sandbox work I ran `scripts/check_holdout_integrity.py` (the
+  holdout step of `make lint`), which reads and hashes the sequestered holdout file, against an
+  explicit no-holdout brief.
+- **Root cause:** `make lint` bundles the holdout checksum with unrelated linters, so "run lint"
+  is not safe under a no-holdout constraint.
+- **Fix:** none needed in code. Sandbox work is checked with `pytest`, `ruff` and `mypy` on
+  `infra/sandbox` only; nothing in `infra/sandbox` reads or hashes the holdout (it only refuses
+  `HELIX_HOLDOUT_UNLOCK` and rejects packs that mention it).
+- **Watch for:** do not run `make lint`, `make eval-final` or the holdout checker when a task
+  forbids opening the holdout; run the component linters directly.
 ## Helm chart
 
 ### Finetune training failed on the read-only root filesystem

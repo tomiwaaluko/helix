@@ -1,5 +1,93 @@
 ## Unreleased
 
+- **Sandbox review fixes (PR #28).** `ocisbx.py` now enforces 2 OCPU and 12 GB, the current
+  Always Free A1 allowance (it allowed 4 and 24, which can bill), passes `--region` with the
+  validated home region on every `oci` call and drops `OCI_CLI_ENDPOINT`, and reuses the tagged
+  VCN, gateway and subnet when `apply` is retried. The VM's firewall is an `iptables` chain
+  instead of UFW, which Oracle says can stop an Ubuntu instance booting; the operator CIDR must
+  be IPv4. A `sandbox-pin` CI job checks that `PACK_COMMIT` is still reachable, so the branch
+  holding it must be merged with a merge commit. The sandbox turns the orchestrator's metrics
+  listener off. Nothing was provisioned.
+
+- **Sandbox rehearsal on hosted runners, Arm64 fit and free-only OCI tooling (SBX-01/03/05).**
+  `.github/workflows/sandbox-rehearsal.yml` runs the smoke rehearsal and two clean `demo-v1`
+  restores, local images only, on `ubuntu-24.04` and `ubuntu-24.04-arm` and records image
+  availability, memory and disk (`scripts/sandbox_footprint.py`). Fix: the staged pack is now
+  0755/0444 so the capability-less verifier can read it on a Linux daemon (it failed with
+  `PermissionError` on both runners). Results and the provisioning runbook are in
+  `infra/oci/README.md`; `infra/oci/ocisbx.py` provisions one Always Free A1 VM and refuses
+  anything outside the free allowance. Nothing was provisioned.
+
+- **Sandbox authorization guards (SBX-03).** The effective no-pull check now needs a render that
+  exits 0 and holds the complete service map (all 12 services; an empty or partial map is an
+  error, not an empty set of violations), and the one-seed-per-run claim first binds the supplied
+  env path to the acquired run: canonical `.local/runs/<id>/sandbox.env`, the active lock and an
+  active matching ownership record. The pack bytes and the smoke default are unchanged.
+
+- **Sandbox pack review fixes (SBX-03).** A pack run now selects its path from its own env
+  (`SANDBOX_PACK_MODE` and the digest), never from the mounted manifest, so a missing, malformed
+  or other-format manifest fails closed instead of falling back to the smoke seed or reporting
+  `n/a`. The ClickHouse schema check reads flat `system.columns` rows (no tuple serialisation).
+  Local-image runs accept only the supported compose command shapes and re-render the effective
+  config before `up` and `run`; the one-seed-per-run marker moved into `verify.py compose`. The
+  exact comparison treats a missing column as a mismatch, compares `cost_usd` as an exact
+  decimal and rechecks the six unwritten Postgres tables empty. The running authored run has no
+  telemetry (its root was never claimed): 44 restored model calls, 45 cache entries.
+
+- **Sandbox demo data pack `demo-v1` (SBX-03).** `infra/sandbox/packs/demo-v1/` (about 1 MB):
+  420 fictional documents, 24 two-hop questions, 21 `deep_research` runs replayed offline with a
+  scripted model through the real workflow, retriever, disk LLM cache and eval harness, three
+  authored run states (failed, cancelled, running), a 63-event baseline eval, a finetune and an
+  embedding job, the LLM cache and full Postgres and ClickHouse rows. Generation and replay run
+  in a network-denied process (`netless.sh`); replay is 45 cache hits, 0 misses and 0 model or
+  cost calls. `rehearse.sh --pack NAME --pack-commit SHA` restores it once into a provably
+  fresh stack from bytes equal to the pinned reviewed commit's tree, local images only for every
+  compose call, and the verifier's new `pack` phase checks every restored row, one timestamp
+  anchor and exactly zero uncached spend. The smoke seed and its default path are unchanged.
+  New targets: `sandbox-pack`, `sandbox-pack-check`, `sandbox-replay-check`.
+
+- **Sandbox NATS token contract (SBX-02).** Generated secrets now always start with a letter and
+  `validate_env` refuses a digit-first `HELIX_NATS_TOKEN`. nats-server parses `$NATS_TOKEN` as a
+  config value, so about 7% of random hex tokens (`12e5...`, `7eb9...`) made it exit at startup,
+  an intermittent failure. `infra/sandbox/tools/natsconf` reproduces it with the real parser.
+
+- **Local sandbox rehearsal (SBX-02).** New `infra/sandbox/`: a compose overlay, nginx edge
+  template, synthetic smoke seed and a stdlib verifier that rehearse a read-only public
+  demo entirely on one machine, with no deployment config. Docker Desktop Linux containers
+  only: Postgres, ClickHouse and NATS sit on a private internal bridge, and the edge, the
+  dashboard, the orchestrator and the verifier share one network namespace, so the app and
+  the edge bind loopback and **no port is published and no host networking is used**. The
+  overlay requires every credential from a generated, gitignored env file (compose renders
+  fail without them; placeholders, dev defaults and weak values are refused everywhere),
+  enables NATS auth, and disables Qdrant, Redis and MinIO. Each rehearsal takes an exclusive
+  lock and gets its own env file, compose project and ownership labels, resolves and pins
+  one local Docker endpoint (only a local Windows named pipe on Windows) before any daemon
+  call, and cleans up only its own resources: the owner cleans up with its token, while
+  `--down` recovers a run only if Python itself finds the recorded owner process gone, and
+  all cleanups are serialized by an OS lock (a cleanup failure is reported and keeps the
+  lock). The image build context is an allow-list that denies dotenv, key and
+  credential files. The verifier uses the stock `psql` client instead of a hand-written
+  Postgres client and scans every asset referenced by every exercised page (including `.otf`, `Link`
+  preloads and exact query strings, with parentheses kept inside quoted URLs). On Git Bash
+  the owner pid is mapped through `/proc/$$/winpid` and the rehearsal refuses to start if it
+  cannot be, and recovery rejects a malformed owner start token even when both records match. The HTTPS default server answers 421 for a foreign Host (nginx routes by Host after the
+  handshake) while still refusing unknown SNI, and cleanup takes the project down with every
+  profile enabled but without `-v`, then deletes volumes and networks itself by exact name only
+  when both its run and project labels match, refusing to touch a volume or network at a
+  configured name that lacks either label. Owner pids are bounded to a Windows DWORD, `Link`
+  preload targets are parsed exactly, and datastore DSNs are detected even without credentials. Compose
+  >= 2.24.4 is required. The edge refuses unknown or
+  missing SNI at the TLS layer, answers 421 for any Host other than the canonical
+  authority, redirects HTTP to a fixed origin, allows only `GET`/`HEAD`, overwrites
+  forwarding headers, strips client auth, rate-limits per IP with a static-asset
+  exemption, and replaces upstream 5xx bodies with a fixed 503. `make sandbox-check` runs
+  unit tests plus a static audit of the rendered compose config (no Docker daemon);
+  `make sandbox-rehearse` runs the live verifier (authenticated datastore probes, listener
+  and publication audit, exact-field fixture reads, a typed ClickHouse read, mutation
+  refusal with unchanged state, disclosure scan, rate-limit and error-path checks) and is
+  meant to be run with operator approval. Infra and docs only; no app, proto or migration
+  change, and no CI job yet.
+
 - **Helm and compose upgrade fixes from review of the hardening change.** Upgrading an existing
   install crash-looped NATS, Qdrant and MinIO, because their volumes were written by root and the
   new pods run as uid 1000. A root `fix-ownership` init container (`CHOWN` and `DAC_OVERRIDE` only,
