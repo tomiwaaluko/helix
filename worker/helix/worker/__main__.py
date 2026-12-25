@@ -421,6 +421,12 @@ async def _run_finetune_job(
 @click.option("--top-k", default=10, type=int, envvar="HELIX_TOP_K")
 @click.option("--model", default=None, envvar="HELIX_DEFAULT_MODEL")
 @click.option("--models-dir", default=None, envvar="HELIX_MODELS_DIR")
+@click.option(
+    "--grpc-tls-ca-file",
+    default=None,
+    envvar="HELIX_GRPC_TLS_CA_FILE",
+    help="CA bundle for a grpcs:// orchestrator (default: system roots)",
+)
 def main(
     orchestrator: str,
     nats_url: str,
@@ -434,6 +440,7 @@ def main(
     top_k: int,
     model: str | None,
     models_dir: str | None,
+    grpc_tls_ca_file: str | None,
 ) -> None:
     # Resolved once here, so neither a relative variable nor a later CWD moves them.
     data = DataPaths.resolve(data_dir, bm25=bm25_path, corpus=corpus_path, models=models_dir)
@@ -454,6 +461,7 @@ def main(
                 model=model,
                 data=data,
                 gate=gate,
+                grpc_tls_ca_file=grpc_tls_ca_file,
             )
         )
     except (FileNotFoundError, BlobStoreConfigError) as exc:  # startup misconfig: one line
@@ -472,6 +480,7 @@ async def _run(
     model: str | None,
     data: DataPaths,
     gate: GateConfig,
+    grpc_tls_ca_file: str | None = None,
 ) -> None:
     span_logger = SpanLogger()
     # No-op when unset; export failures (collector down) are dropped off the event loop.
@@ -536,6 +545,9 @@ async def _run(
         nats_url=nats_url,
         pool=pool,
         redis=redis,
+        # Env only: a CLI flag would expose the token in the process list.
+        grpc_token=os.environ.get("HELIX_GRPC_TOKEN"),
+        tls_ca_file=grpc_tls_ca_file,
         ack_wait_s=float(os.environ.get("HELIX_NATS_ACK_WAIT_S", "30")),
         max_deliver=int(os.environ.get("HELIX_NATS_MAX_DELIVER", "5")),
     ) as engine:

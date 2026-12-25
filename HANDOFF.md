@@ -80,6 +80,55 @@ Your branch is up to date with 'origin/s5.1-nats-ack-after-report'.
 
 ---
 
+## 2026-12-24 — Devin (T3 Code) → next session (S4.1 + S4.1b: gRPC token auth, optional TLS, limits)
+
+**Timestamp:** 2026-12-24 17:50 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+766b964 feat: shared-token auth and optional TLS for the worker gRPC API (S4.1)
+```
+```
+On branch s4.1-grpc-auth
+Your branch is ahead of 'origin/master' by 1 commit.
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.1 / S4.1b on branch `s4.1-grpc-auth`, PR open, not merged.
+
+**What shipped:**
+- Orchestrator: `HELIX_GRPC_TOKEN` checked by unary + stream interceptors (`internal/grpc/auth.go`,
+  `authorization: Bearer`, constant-time compare, REST's error messages, `Unauthenticated`).
+  Optional server TLS (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, both or neither, TLS 1.2+).
+  `config.Load` refuses a non-loopback `BIND_ADDR` without the token; token without TLS on a
+  non-loopback bind only warns (Helm has no certs yet).
+- S4.1b: `grpc.MaxRecvMsgSize` from `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4 MiB);
+  `CompleteTask` accepts only `succeeded`/`failed` (`internal/grpc/validate.go`, 3-line call in
+  `server.go`), else `InvalidArgument` before any store write.
+- Worker: `RemoteEngine(grpc_token=, tls_ca_file=)`; `grpcs://` uses TLS, token added by client
+  interceptors; refuses a non-loopback target without a token and a CA file with `grpc://`.
+  Token is env-only (`HELIX_GRPC_TOKEN`), CA via `--grpc-tls-ca-file`/`HELIX_GRPC_TLS_CA_FILE`.
+- Helm: `secrets.grpcToken` (default `dev-grpc-token`) into the Secret and the orchestrator and
+  both worker containers. No TLS wiring in the chart. Docs: `docs/api.md`, Helm README, CHANGELOG.
+
+**Evidence:** new Go tests (auth table over unary + stream, size limit, real TLS round trip with
+a generated cert, status allow-list, config rules) pass locally with `go test`; new
+`worker/tests/test_remote_engine_auth.py` passes against an in-process grpc.aio server. CI on the PR
+is the gate for the rest.
+
+**What's next:** Helm TLS wiring (cert Secret + `grpcs://`), mTLS per worker (target state).
+
+**Open questions / gotchas:**
+- Rollout: set the token on workers before (or with) the orchestrator; old workers get
+  `Unauthenticated` once the orchestrator enforces it, and a rejected `CompleteTask` leaves the
+  task running until retry/reconciliation (S5.2). Switching to TLS breaks plaintext workers.
+- `pyproject.toml` has mypy `ignore_errors` for `remote_engine` and `worker.__main__`, so mypy does
+  not check the new worker code.
+- Two `test_finetune_worker.py` path assertions fail on Windows only (POSIX paths); not related.
+
+---
+
+
 ## 2026-12-24 — Claude Code → next session (PR #26 review fixes)
 
 **Position:** S1.5 is open as PR #26. CodeRabbit's findings on `bc59bab` are addressed on the same

@@ -145,35 +145,49 @@ async def test_unknown_workflow_is_reported_failed() -> None:
 
 
 @pytest.mark.parametrize(
-    "code", ["UNAVAILABLE", "DEADLINE_EXCEEDED", "UNAUTHENTICATED", "PERMISSION_DENIED"]
+    "code",
+    ["UNAVAILABLE", "DEADLINE_EXCEEDED", "UNAUTHENTICATED", "PERMISSION_DENIED"]
+    + ["INTERNAL", "UNKNOWN", "ABORTED", "CANCELLED"],
 )
-async def test_outage_and_auth_errors_are_retried_without_limit(code: str) -> None:
-    h = Harness(errors=[grpc.StatusCode[code]] * 20)
+async def test_a_long_outage_is_retried_until_the_good_result_is_stored(code: str) -> None:
+    # INTERNAL is what an orchestrator from before the status mapping answers while its
+    # database is down, so it must never cost the result either.
+    h = Harness(errors=[grpc.StatusCode[code]] * 50)
     await h.engine._process(h.msg())
-    assert h.events == ["handler", *["report_error"] * 20, "reported", "ack"]
+    assert h.events == ["handler", *["report_error"] * 50, "reported", "ack"]
+    assert h.runs == 1
     assert h.stub.results[0].status == "succeeded"
     assert h.engine._fetch_allowed.is_set()
 
 
-@pytest.mark.parametrize("code", ["INTERNAL", "UNKNOWN", "ABORTED", "CANCELLED"])
-async def test_capped_error_falls_back_to_a_failed_result(code: str) -> None:
-    h = Harness(errors=[grpc.StatusCode[code]] * 5)
+async def test_the_delivery_stays_in_progress_for_as_long_as_the_outage_lasts() -> None:
+    h = Harness(
+        errors=[grpc.StatusCode.UNAVAILABLE] * 30, report_retry_delays=(0.01,), ack_wait_s=0.09
+    )
     await h.engine._process(h.msg())
-    assert h.events == ["handler", *["report_error"] * 5, "reported", "ack"]
+    during = h.events[: h.events.index("reported")]
+    assert during.count("in_progress") >= 3
+    assert not {"ack", "nak", "term"} & set(during)
+
+
+async def test_rejected_result_falls_back_to_a_failed_result() -> None:
+    h = Harness(errors=[grpc.StatusCode.INVALID_ARGUMENT])
+    await h.engine._process(h.msg())
+    assert h.events == ["handler", "report_error", "reported", "ack"]
     result = h.stub.results[0]
     assert (result.status, result.output_json) == ("failed", b"{}")
-    assert result.error.startswith(f"result could not be reported ({code}): ")
+    assert result.error.startswith("result rejected: ")
 
 
-async def test_capped_error_on_the_fallback_is_permanent() -> None:
-    h = Harness(errors=[grpc.StatusCode.INTERNAL] * 50)
+async def test_rejected_fallback_is_permanent() -> None:
+    h = Harness(errors=[grpc.StatusCode.INVALID_ARGUMENT] * 2)
     await h.engine._process(h.msg())
-    assert h.events == ["handler", *["report_error"] * 6, "term"]
+    assert h.events == ["handler", "report_error", "report_error", "term"]
     assert h.redis.store[_KEY] == b"done"
 
 
 async def test_outage_on_the_fallback_keeps_retrying() -> None:
-    codes = [grpc.StatusCode.INTERNAL] * 5 + [grpc.StatusCode.UNAVAILABLE] * 8
+    codes = [grpc.StatusCode.INVALID_ARGUMENT] + [grpc.StatusCode.UNAVAILABLE] * 8
     h = Harness(errors=codes)
     await h.engine._process(h.msg())
     assert h.events[-2:] == ["reported", "ack"]
@@ -182,7 +196,7 @@ async def test_outage_on_the_fallback_keeps_retrying() -> None:
 
 @pytest.mark.parametrize(
     "code",
-    ["INVALID_ARGUMENT", "NOT_FOUND", "ALREADY_EXISTS", "FAILED_PRECONDITION"]
+    ["NOT_FOUND", "ALREADY_EXISTS", "FAILED_PRECONDITION"]
     + ["OUT_OF_RANGE", "UNIMPLEMENTED", "DATA_LOSS"],
 )
 async def test_permanent_report_error_terms_and_marks_done(code: str) -> None:
@@ -194,7 +208,7 @@ async def test_permanent_report_error_terms_and_marks_done(code: str) -> None:
 
 @pytest.mark.parametrize(
     "errors",
-    [["NOT_FOUND"], ["INTERNAL"] * 6, ["INTERNAL"] * 5],
+    [["NOT_FOUND"], ["INVALID_ARGUMENT"] * 2, ["INVALID_ARGUMENT"]],
     ids=["permanent", "fallback-rejected", "fallback-accepted"],
 )
 async def test_lost_at_most_once_result_is_logged(
@@ -357,6 +371,63 @@ async def test_in_progress_and_claim_refresh_tick_during_a_slow_handler() -> Non
     ticks = h.events.count("in_progress")
     await asyncio.sleep(0.1)
     assert h.events.count("in_progress") == ticks
+
+
+async def _hang(*_: Any, **__: Any) -> None:
+    """A Redis call that never returns, like a read on a partitioned connection."""
+    await asyncio.Event().wait()
+
+
+async def test_in_progress_continues_while_the_claim_refresh_hangs() -> None:
+    async def slow() -> dict[str, str]:
+        h.redis.get = _hang  # type: ignore[method-assign]  # refresh() starts with a GET
+        for _ in range(200):
+            if h.events.count("in_progress") >= 3:
+                break
+            await asyncio.sleep(0.01)
+        return {}
+
+    h = Harness(slow, ack_wait_s=0.09)
+    await asyncio.wait_for(h.engine._process(h.msg()), 10)
+    assert h.events.count("in_progress") >= 3
+    assert h.events[-2:] == ["reported", "ack"]
+
+
+async def test_hung_claim_runs_unguarded_and_acks() -> None:
+    h = Harness(ack_wait_s=0.09)
+    h.redis.set = _hang  # type: ignore[method-assign]
+    await asyncio.wait_for(h.engine._process(h.msg()), 2)
+    assert [e for e in h.events if e != "in_progress"] == ["handler", "reported", "ack"]
+
+
+async def test_hung_claim_completion_still_acks() -> None:
+    async def ok() -> dict[str, str]:
+        h.redis.set = _hang  # type: ignore[method-assign]  # the "done" marker
+        return {}
+
+    h = Harness(ok, ack_wait_s=0.09)
+    await asyncio.wait_for(h.engine._process(h.msg()), 2)
+    assert h.events[-2:] == ["reported", "ack"]
+
+
+async def test_hung_claim_release_still_naks_on_cancel() -> None:
+    started = asyncio.Event()
+
+    async def forever() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    h = Harness(forever, ack_wait_s=0.09)
+    task = asyncio.create_task(h.engine._process(h.msg()))
+    await asyncio.wait_for(started.wait(), 5)
+    h.redis.get = _hang  # type: ignore[method-assign]  # release() starts with a GET
+    task.cancel()
+    done, _ = await asyncio.wait([task], timeout=2)
+    if not done:
+        task.cancel()  # break out of the hung release before failing
+        await asyncio.wait([task])
+    assert done
+    assert h.events[-1] == "nak"
 
 
 async def test_held_claim_naks_until_it_can_have_expired() -> None:

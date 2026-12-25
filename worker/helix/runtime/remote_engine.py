@@ -7,7 +7,8 @@ CompleteTask. The Go orchestrator owns all state; this process owns execution.
 Delivery is at-least-once: a message is acked only after CompleteTask returns, and
 ``in_progress`` keeps it alive while the handler runs. A worker that dies leaves it
 unacked, so NATS redelivers it after ``ack_wait``, up to ``max_deliver`` times. A
-failed report is retried on its own; it never re-runs the handler.
+failed report is retried on its own; it never re-runs the handler. Every Redis call
+for a delivery has a deadline, so a stalled Redis cannot stop the keepalive.
 
 A workflow registered with ``at_most_once`` is instead acked before its handler runs
 and is never redelivered.
@@ -26,6 +27,7 @@ Usage (via ``make worker`` / ``python -m helix.worker``):
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import time
@@ -35,8 +37,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
+from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import grpc
 import nats
@@ -66,20 +70,27 @@ _STREAM_NOT_FOUND = 10059
 _REPORT_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)  # the last one repeats
 _REPORT_TIMEOUT_S = 30.0
 _ACK_SYNC_TIMEOUT_S = 5.0
-_CAPPED_RETRIES = 5
+# A Redis call for a delivery is abandoned after ack_wait divided by this, so the keepalive
+# period stays at most ack_wait/3 + ack_wait/6 however long Redis stalls.
+_REDIS_BUDGET_DIVISOR = 6
 _LOGGED_RESULT_CHARS = 4096
 
-# Outage and auth codes are retried without limit. The orchestrator also answers INTERNAL
-# for results it can never store, so the capped codes give up after _CAPPED_RETRIES. Any
-# other code, RESOURCE_EXHAUSTED apart, will not succeed on retry.
-_OUTAGE_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
-_CAPPED_CODES = frozenset(
+# Outage and auth codes are retried without limit, so an outage never costs a result: the
+# delivery stays in progress and uses no redelivery. INTERNAL is among them because older
+# orchestrators answer it while their database is down. INVALID_ARGUMENT and
+# RESOURCE_EXHAUSTED reject the result itself; any other code will not succeed on retry.
+_RETRY_CODES = frozenset(
     {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
         grpc.StatusCode.INTERNAL,
         grpc.StatusCode.UNKNOWN,
         grpc.StatusCode.ABORTED,
         grpc.StatusCode.CANCELLED,
     }
+)
+_REJECTED_CODES = frozenset(
+    {grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.RESOURCE_EXHAUSTED}
 )
 _AUTH_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED})
 
@@ -122,6 +133,69 @@ async def emit_task_checkpoint(phase: str) -> None:
         logger.debug("emit_task_checkpoint: gRPC call failed (non-fatal)", exc_info=True)
 
 
+def _with_bearer(details: grpc.aio.ClientCallDetails, token: str) -> grpc.aio.ClientCallDetails:
+    metadata = grpc.aio.Metadata(*(details.metadata or ()), ("authorization", f"Bearer {token}"))
+    return details._replace(metadata=metadata)
+
+
+class _UnaryAuth(grpc.aio.UnaryUnaryClientInterceptor):
+    def __init__(self, token: str) -> None:
+        self._token = token
+
+    async def intercept_unary_unary(
+        self,
+        continuation: Callable[..., Any],
+        client_call_details: grpc.aio.ClientCallDetails,
+        request: Any,
+    ) -> Any:
+        return await continuation(_with_bearer(client_call_details, self._token), request)
+
+
+# grpc.aio files an interceptor under one call type only, hence two classes.
+class _StreamAuth(grpc.aio.StreamStreamClientInterceptor):
+    def __init__(self, token: str) -> None:
+        self._token = token
+
+    async def intercept_stream_stream(
+        self,
+        continuation: Callable[..., Any],
+        client_call_details: grpc.aio.ClientCallDetails,
+        request_iterator: Any,
+    ) -> Any:
+        return await continuation(_with_bearer(client_call_details, self._token), request_iterator)
+
+
+def _is_loopback(target: str) -> bool:
+    host = urlsplit(f"//{target}").hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _build_channel(
+    orchestrator_url: str, token: str | None, tls_ca_file: str | None
+) -> grpc.aio.Channel:
+    """Open the orchestrator channel: TLS for grpcs://, bearer metadata when a token is set."""
+    secure = orchestrator_url.startswith("grpcs://")
+    target = orchestrator_url.removeprefix("grpc://").removeprefix("grpcs://")
+    if tls_ca_file and not secure:
+        raise ValueError("HELIX_GRPC_TLS_CA_FILE requires a grpcs:// orchestrator URL")
+    if not token and not _is_loopback(target):
+        raise ValueError("HELIX_GRPC_TOKEN is required when the orchestrator is not on loopback")
+    interceptors = [_UnaryAuth(token), _StreamAuth(token)] if token else []
+    if not secure:
+        return grpc.aio.insecure_channel(target, interceptors=interceptors)
+    roots = Path(tls_ca_file).read_bytes() if tls_ca_file else None
+    return grpc.aio.secure_channel(
+        target,
+        grpc.ssl_channel_credentials(root_certificates=roots),
+        interceptors=interceptors,
+    )
+
+
 class RemoteEngine:
     """Manages the gRPC + NATS worker lifecycle."""
 
@@ -132,6 +206,8 @@ class RemoteEngine:
         nats_url: str,
         pool: str,
         redis: Redis | None = None,
+        grpc_token: str | None = None,
+        tls_ca_file: str | None = None,
         ack_wait_s: float = 30.0,
         max_deliver: int = 5,
         max_concurrency: int = 4,
@@ -142,9 +218,9 @@ class RemoteEngine:
             raise ValueError("ack_wait_s, max_deliver and max_concurrency must be positive")
         if not report_retry_delays:
             raise ValueError("report_retry_delays must not be empty")
-        # Strip scheme for gRPC target
-        grpc_target = orchestrator_url.removeprefix("grpc://").removeprefix("grpcs://")
-        self._grpc_target = grpc_target
+        self._orchestrator_url = orchestrator_url
+        self._grpc_token = grpc_token
+        self._tls_ca_file = tls_ca_file
         self._nats_url = nats_url
         self._pool = pool
         self._workflows: dict[str, WorkflowHandler] = {}
@@ -194,7 +270,7 @@ class RemoteEngine:
         await self._disconnect()
 
     async def _connect(self) -> None:
-        self._channel = grpc.aio.insecure_channel(self._grpc_target)
+        self._channel = _build_channel(self._orchestrator_url, self._grpc_token, self._tls_ca_file)
         self._stub = orchestrator_pb2_grpc.OrchestratorStub(self._channel)
 
         resp = await self._stub.RegisterWorker(
@@ -382,9 +458,10 @@ class RemoteEngine:
         nak_delay: float | None = self._ack_wait_s
         try:
             try:
-                claim = await self._idempotency.claim(task_id, attempt, self._worker_id)
+                async with self._redis_deadline():
+                    claim = await self._idempotency.claim(task_id, attempt, self._worker_id)
             except Exception:  # noqa: BLE001
-                # Redis down: run unguarded rather than nak until NATS drops the task;
+                # Redis down or stalled: run unguarded rather than nak until NATS drops the task;
                 # the orchestrator's CompleteTask still rejects a duplicate result.
                 logger.warning(
                     "claim failed for task %s; running unguarded", task_id, exc_info=True
@@ -446,10 +523,11 @@ class RemoteEngine:
         """
         if claimed:
             try:
-                if outcome is None:
-                    await self._idempotency.release(task_id, attempt, self._worker_id)
-                else:
-                    await self._idempotency.complete(task_id, attempt)
+                async with self._redis_deadline():
+                    if outcome is None:
+                        await self._idempotency.release(task_id, attempt, self._worker_id)
+                    else:
+                        await self._idempotency.complete(task_id, attempt)
             except Exception:  # noqa: BLE001
                 logger.warning("could not update the claim on task %s", task_id, exc_info=True)
         if acked:
@@ -478,6 +556,9 @@ class RemoteEngine:
             # Redelivery finds the claim "done", or re-runs and gets "superseded".
             logger.warning("could not settle task %s", task_id, exc_info=True)
 
+    def _redis_deadline(self) -> asyncio.Timeout:
+        return asyncio.timeout(self._ack_wait_s / _REDIS_BUDGET_DIVISOR)
+
     def _final_delivery(self, msg: Msg) -> bool:
         return self._max_deliver > 0 and msg.metadata.num_delivered >= self._max_deliver
 
@@ -486,7 +567,8 @@ class RemoteEngine:
             await asyncio.sleep(self._ack_wait_s / 3)
             # Claim first, so it has expired by the time NATS redelivers after a crash.
             try:
-                await self._idempotency.refresh(task_id, attempt, self._worker_id)
+                async with self._redis_deadline():
+                    await self._idempotency.refresh(task_id, attempt, self._worker_id)
             except Exception:  # noqa: BLE001
                 logger.warning("claim refresh failed for task %s", task_id, exc_info=True)
             if not in_progress:
@@ -622,13 +704,13 @@ class RemoteEngine:
     async def _send_report(self, result: types_pb2.TaskResult) -> _Report:
         """Send *result*, retrying only the report until it can no longer succeed.
 
-        A result that is too large, or keeps failing with a capped code, is replaced once
-        by a small ``failed`` one. ``superseded`` also counts as reported.
+        A result the orchestrator rejects as invalid or too large is replaced once by a
+        small ``failed`` one. ``superseded`` also counts as reported.
         """
         assert self._stub is not None
         task_id = result.task_id
         replaced = False
-        failures = capped_failures = 0
+        failures = 0
         try:
             while True:
                 try:
@@ -641,14 +723,13 @@ class RemoteEngine:
                     fallback = None
                     if code in _AUTH_CODES:
                         self._pause_fetching(task_id, code)
-                    elif code is grpc.StatusCode.RESOURCE_EXHAUSTED and not replaced:
-                        fallback = f"result too large to report ({result.ByteSize()} bytes)"
-                    elif code in _CAPPED_CODES and not replaced:
-                        capped_failures += 1
-                        if capped_failures >= _CAPPED_RETRIES:
+                    elif code in _REJECTED_CODES and not replaced:
+                        if code is grpc.StatusCode.RESOURCE_EXHAUSTED:
+                            fallback = f"result too large to report ({result.ByteSize()} bytes)"
+                        else:
                             details = (e.details() or "").replace("\x00", "")[:500]
-                            fallback = f"result could not be reported ({code.name}): {details}"
-                    elif code not in _OUTAGE_CODES:
+                            fallback = f"result rejected: {details}"
+                    elif code not in _RETRY_CODES:
                         logger.error(
                             "CompleteTask for %s failed permanently (%s); it stays unfinished: %s",
                             task_id,
