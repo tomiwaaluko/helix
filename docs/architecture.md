@@ -18,7 +18,7 @@ flowchart TB
         NATS[NATS JetStream]
     end
     subgraph DP["Data Plane (Python)"]
-        W1[Worker Pool: research]
+        W1[Worker Pool: deep_research]
         W2[Worker Pool: indexer]
         W3[Worker Pool: trainer]
     end

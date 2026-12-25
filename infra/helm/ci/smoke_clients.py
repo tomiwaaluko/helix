@@ -75,19 +75,19 @@ async def nats_checks() -> None:
     nc = await connect_nats(url, on_error)
     js = nc.jetstream()
     # An older worker's push consumer, so the run also covers its removal on upgrade.
-    legacy = await js.subscribe("helix.tasks.dispatch.research", durable="worker-research")
+    legacy = await js.subscribe("helix.tasks.dispatch.deep_research", durable="worker-deep_research")
     await legacy.unsubscribe()
 
-    for pool in ("research", "finetune_job"):
+    for pool in ("deep_research", "finetune_job"):
         engine = RemoteEngine(orchestrator_url="unused:50051", nats_url=url, pool=pool)
         engine._js = js  # noqa: SLF001 - skips the gRPC connect, which this job does not run
         errors.clear()
         durable = await engine._ensure_consumer()  # noqa: SLF001
         sub = await js.pull_subscribe_bind(durable=durable, stream="HELIX_TASKS")
-        if pool == "research":
+        if pool == "deep_research":
             # The orchestrator smoke test published one envelope to this pool.
             (msg,) = await sub.fetch(batch=1, timeout=10)
-            check(b"kind-smoke" in msg.data, "worker pulls the orchestrator's dispatch (research)")
+            check(b"kind-smoke" in msg.data, "worker pulls the orchestrator's dispatch (deep_research)")
             await msg.in_progress()
             await msg.ack()
             await asyncio.sleep(1)
@@ -103,15 +103,15 @@ async def nats_checks() -> None:
         check(not refused, f"worker may create and pull {durable} {refused}")
 
     try:
-        await js.consumer_info("HELIX_TASKS", "worker-research")
+        await js.consumer_info("HELIX_TASKS", "worker-deep_research")
     except nats.js.errors.NotFoundError:
         check(True, "worker removes the old push consumer")
     else:
         check(False, "worker removes the old push consumer")
 
     errors.clear()
-    await nc.subscribe("helix.tasks.dispatch.research")
-    await nc.publish("helix.tasks.dispatch.research", b"forged")
+    await nc.subscribe("helix.tasks.dispatch.deep_research")
+    await nc.publish("helix.tasks.dispatch.deep_research", b"forged")
     await nc.flush()
     await asyncio.sleep(1)
     violations = [e for e in errors if "permissions violation" in str(e).lower()]

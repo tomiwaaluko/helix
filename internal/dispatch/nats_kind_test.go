@@ -59,7 +59,7 @@ func TestKind_OrchestratorDispatches(t *testing.T) {
 	}
 	defer c.Close()
 	env := &helixv1.TaskEnvelope{TaskId: "kind-smoke", RunId: "kind-smoke"}
-	if err := c.PublishTaskEnvelope(context.Background(), "research", env); err != nil {
+	if err := c.PublishTaskEnvelope(context.Background(), "deep_research", env); err != nil {
 		t.Fatalf("orchestrator publish: %v", err)
 	}
 }
@@ -78,7 +78,7 @@ func TestKind_OrchestratorReadsQueueStats(t *testing.T) {
 
 func TestKind_OrchestratorCannotConsume(t *testing.T) {
 	nc, errs := permissionErrors(t, kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"))
-	if _, err := nc.SubscribeSync("helix.tasks.dispatch.research"); err != nil {
+	if _, err := nc.SubscribeSync("helix.tasks.dispatch.deep_research"); err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
 	expectViolation(t, errs, "orchestrator subscribing to a dispatch subject")
@@ -87,7 +87,7 @@ func TestKind_OrchestratorCannotConsume(t *testing.T) {
 func TestKind_WorkerCannotDispatchOrManageStreams(t *testing.T) {
 	url := kindEnv(t, "KIND_NATS_WORKER_URL")
 	nc, errs := permissionErrors(t, url)
-	if err := nc.Publish("helix.tasks.dispatch.research", []byte("forged")); err != nil {
+	if err := nc.Publish("helix.tasks.dispatch.deep_research", []byte("forged")); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	expectViolation(t, errs, "worker publishing a dispatch subject")

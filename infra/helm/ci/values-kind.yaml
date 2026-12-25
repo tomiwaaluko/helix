@@ -1,7 +1,7 @@
 # Values for the helm-kind CI job (.github/workflows/helm-lint.yml).
-# The application images are not published yet, so only the datastores, the MinIO
-# provisioning hook and the NetworkPolicies are installed. When the images exist, drop the
-# three `enabled: false` lines (and point the image tags at the CI build) to add the app pods.
+# Only the datastores, the MinIO provisioning hook and the NetworkPolicies are installed.
+# Adding the app pods means dropping the three `enabled: false` lines, pointing the image tags
+# at the build under test and giving the workers a data PVC (worker.data.existingClaim).
 orchestrator:
   enabled: false
 collector:

@@ -487,7 +487,7 @@ Published by workers every 5 seconds.
 ```json
 {
   "worker_id": "uuid",
-  "pool": "research",
+  "pool": "deep_research",
   "in_flight": 3,
   "capacity": 8,
   "timestamp": "..."

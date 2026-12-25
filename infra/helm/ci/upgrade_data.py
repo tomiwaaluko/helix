@@ -48,7 +48,7 @@ async def seed_nats() -> None:
     nc = await nats.connect("nats://127.0.0.1:4222")
     js = nc.jetstream()
     await js.add_stream(name="HELIX_TASKS", subjects=["helix.tasks.dispatch.*"])
-    await js.publish("helix.tasks.dispatch.research", b"queued before the upgrade")
+    await js.publish("helix.tasks.dispatch.deep_research", b"queued before the upgrade")
     await nc.close()
 
 

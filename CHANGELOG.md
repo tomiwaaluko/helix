@@ -1,5 +1,12 @@
 ## Unreleased
 
+- **MinIO mirror, installable chart defaults, REST pool fix.** The two pinned Chainguard MinIO
+  images are copied unchanged into `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client`
+  (`mirror-images.yml`, AGPLv3 notice in `infra/mirror/`), and chart, compose and rehearsal pull
+  from there. The chart's app images default to published `sha-*` tags instead of the
+  non-existent `0.2.0`. The worker's default pool is now `deep_research`, so REST runs execute;
+  **upgrading runs any that were left queued, cancelled ones included**; `infra/helm/README.md`
+  says how to skip them.
 - **Canary follow-ups from the PR #36 reviews.** The canary worker stops cleanly on SIGTERM
   instead of being killed. The hourly unit now starts the worker, runs the check and stops it, and
   cloud-init installs it, disabled (a pack stack is still refused: see ISSUES.md). The rehearsal
