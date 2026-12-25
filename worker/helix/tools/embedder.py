@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 from typing import cast
 
 from helix.logging import SpanLogger
-from helix.tools.model_policy import load_model
+from helix.tools.model_policy import apply_embedder_checkpoint, load_model
 
 QUERY_PREFIX = "search_query: "
 DOCUMENT_PREFIX = "search_document: "
@@ -52,6 +52,7 @@ class Embedder:
             "embedder",
             constructor=SentenceTransformer,
             host_kwargs={"trust_remote_code": True},
+            apply_checkpoint=apply_embedder_checkpoint,
         )
 
         def encode(texts: list[str], batch_size: int) -> Sequence[Sequence[float]]:
