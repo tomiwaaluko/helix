@@ -194,8 +194,8 @@ Read this before you run `helm upgrade` on a release installed before this chang
    (a dashboard in another namespace, backups, metrics scraping on NATS 8222 or ClickHouse),
    add a policy for it, or set `networkPolicy.enabled=false` while you do.
 6. **MinIO image.** `minio/minio` and `minio/mc` are no longer on Docker Hub. The chart
-   defaults to `cgr.dev/chainguard/minio:latest` and `cgr.dev/chainguard/minio-client:latest-dev`.
-   Pin them by digest or mirror them into your own registry.
+   defaults to Chainguard's `minio` and `minio-client` images, pinned by digest (`minio.image`,
+   `minio.mcImage`). Override both to use another registry or your own mirror.
 7. **Worker data.** Set `worker.data.existingClaim`. `HELIX_MODELS_DIR` stays `/models` for the
    finetune pool and is new for the research pool.
 

@@ -294,14 +294,29 @@
   `minio/minio:RELEASE.2024-06-13T22-53-53Z` both stopped pulling. `minio/mc` is gone too.
 - **Root cause:** MinIO no longer publishes community images on Docker Hub. Anonymous pulls from
   quay.io also failed when probed.
-- **Fix:** chart and compose use `cgr.dev/chainguard/minio:latest` and
-  `cgr.dev/chainguard/minio-client:latest-dev`. The `-dev` variant has a shell, which the setup
-  scripts need. Chainguard's free tier only has moving tags. The plain image has no `mc` either,
-  so compose dropped the MinIO healthcheck: `minio-init` waits with `mc ready` instead.
-- **Guard:** the `compose-auth` and `helm-kind` jobs in `.github/workflows/helm-lint.yml` pull
-  both images.
-- **Watch for:** a Chainguard tag that stops pulling or changes behaviour (e.g. `mc admin`
-  syntax). For production, pin by digest or mirror the images.
+- **Fix:** chart and compose use `cgr.dev/chainguard/minio` and
+  `cgr.dev/chainguard/minio-client:latest-dev`, pinned by index digest. The `-dev` variant has a
+  shell, which the setup scripts need. Chainguard's free tier only has moving tags. The plain
+  image has no `mc` either, so compose dropped the MinIO healthcheck: `minio-init` waits with
+  `mc ready` instead. Whether to keep Chainguard is still an owner decision.
+- **Guard:** the helm-lint `lint` job requires the chart and compose refs to match and carry a
+  digest; `compose-auth` and `helm-kind` pull both images.
+- **Watch for:** the free registry dropping an old digest (bump both files together), or changed
+  behaviour after a bump (e.g. `mc admin` syntax). For production, mirror the images.
+
+### `kubectl port-forward` exits when the server resets a connection
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** the `helm-kind` client checks failed with `nats checks raised TimeoutError` right
+  after the Go wrong-password test, while Redis and MinIO passed. The port-forward log ended in
+  `connection reset by peer` and `error: lost connection to pod`.
+- **Root cause:** nats-server resets a connection it refuses, which makes `kubectl port-forward`
+  exit, so later checks dialled a closed port. nats-py keeps retrying a closed port for about
+  120s even with `allow_reconnect=False`, which hid the cause behind a timeout.
+- **Fix:** `infra/helm/ci/kind-smoke.sh` restarts each forward when it exits. The refusal checks
+  retry transport errors and pass only on the server's authorization error (`NoServersError`
+  used to count as a refusal).
+- **Guard:** the `helm-kind` job. A negative test must tell "refused" apart from "unreachable".
 
 ### `mc admin user info | grep <policy>` always matches
 

@@ -89,6 +89,13 @@ jobs:
           pvc=$(helm template helix infra/helm/helix --set worker.finetune.models.persistence.enabled=true)
           echo "$pvc" | grep -q 'claimName: helix-finetune-models'
           echo "$pvc" | grep -q '^kind: PersistentVolumeClaim'
+          # MinIO images: pinned by digest, and the same in the chart and in compose.
+          images=$(echo "$out" | awk '$1 == "image:" && /minio/ {print $2}' | tr -d '"' | sort -u)
+          [ "$(echo "$images" | wc -l)" -eq 2 ]
+          for img in $images; do
+            echo "$img" | grep -Eq '@sha256:[0-9a-f]{64}$'
+            grep -qF "image: $img" infra/compose/docker-compose.yml
+          done
           # Postgres: PGDATA in a subdirectory, guarded against data at the volume root.
           echo "$out" | grep -A1 'name: PGDATA' | grep -q 'value: /var/lib/postgresql/data/pgdata'
           if helm template helix infra/helm/helix --set postgresql.pgdataSubdir= | grep -q 'name: PGDATA'; then exit 1; fi
@@ -148,7 +155,10 @@ jobs:
           must_fail $box nats --server nats://worker:worker-dev@127.0.0.1:4222 stream add OTHER --subjects other --defaults
           docker compose -f infra/compose/docker-compose.yml exec -T redis redis-cli -a helix --no-auth-warning ping | grep -q PONG
           docker compose -f infra/compose/docker-compose.yml exec -T redis sh -c 'unset REDISCLI_AUTH; redis-cli ping' | grep -q NOAUTH
-          mc="docker run --rm --network host --entrypoint mc -e MC_HOST_app=http://helix-app:helix-app-dev@127.0.0.1:9100 cgr.dev/chainguard/minio-client:latest"
+          # The same digest-pinned mc image as compose's minio-init.
+          mc_image=$(docker compose -f infra/compose/docker-compose.yml config --format json \
+            | jq -er '.services["minio-init"].image')
+          mc="docker run --rm -i --network host --entrypoint mc -e MC_HOST_app=http://helix-app:helix-app-dev@127.0.0.1:9100 $mc_image"
           $mc ls app/helix-blobs
           echo hi | $mc pipe app/helix-blobs/compose-smoke
           must_fail $mc mb app/not-allowed

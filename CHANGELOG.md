@@ -17,7 +17,8 @@
   chart-made PVC, and the research pool gets a writable `/models`. Compose gets the same NATS users,
   Redis password and scoped MinIO user (`minio-init`); `make orchestrator`/`worker`/
   `test-integration` use them. `dispatch.NewClient` no longer prints the NATS password in its
-  connect error. New `helm-kind` and `compose-auth` CI jobs; upgrade notes in
+  connect error. The MinIO images are Chainguard's, pinned by digest, because `minio/minio` and
+  `minio/mc` left Docker Hub. New `helm-kind` and `compose-auth` CI jobs; upgrade notes in
   `infra/helm/README.md` ("Upgrading to the hardened chart").
 - **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
   `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
