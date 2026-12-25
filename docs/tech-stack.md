@@ -181,7 +181,7 @@ Every choice below is justified against the alternatives we considered. Where th
 
 **Pick:** the official `oci` CLI, driven by `infra/oci/ocisbx.py` (stdlib), to create one `VM.Standard.A1.Flex` VM in the tenancy's home region.
 
-**Why:** the lean sandbox measured under 0.5 GB of container memory and about 2.6 GB of images on a native Arm64 runner (`infra/oci/README.md`), far inside the Always Free Ampere allowance (4 OCPU, 24 GB, 200 GB storage), so a demo host costs nothing. The CLI is an operator tool only: no Helix component depends on it, and the script refuses any shape, region or size outside the free allowance before it creates anything.
+**Why:** the lean sandbox measured under 0.5 GB of container memory and about 2.6 GB of images on a native Arm64 runner (`infra/oci/README.md`), far inside the Always Free Ampere allowance (2 OCPU, 12 GB, 200 GB storage), so a demo host costs nothing. The CLI is an operator tool only: no Helix component depends on it, and the script refuses any shape, region or size outside the free allowance before it creates anything.
 
 ### Kubernetes + Helm for production
 
