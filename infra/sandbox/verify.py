@@ -746,6 +746,11 @@ def cmd_static(env_file: Path | None) -> int:
         )
         rec.check(
             phase,
+            "orchestrator metrics listener is off",
+            svc["orchestrator"]["environment"].get("HELIX_METRICS_ADDR") == "off",
+        )
+        rec.check(
+            phase,
             "dashboard trusts only the sandbox name",
             (svc["web"]["environment"].get("HELIX_TRUSTED_HOSTS") == env["SANDBOX_SERVER_NAME"]),
         )

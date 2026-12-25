@@ -123,6 +123,8 @@ services:
       BIND_ADDR: 127.0.0.1
       HTTP_PORT: "8080"
       GRPC_PORT: "50051"
+      # Nothing here scrapes it, and the listener audit allows exactly five ports.
+      HELIX_METRICS_ADDR: "off"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
       interval: 5s
