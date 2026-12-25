@@ -4,7 +4,7 @@ Helix exposes four surfaces. Each is small on purpose; the platform is opinionat
 
 | Surface | Audience | Transport | Stability |
 |---|---|---|---|
-| gRPC | Workers ↔ control plane | gRPC over mTLS | Internal. Breaking changes allowed with proto version bump. |
+| gRPC | Workers ↔ control plane | gRPC, shared bearer token, optional TLS | Internal. Breaking changes allowed with proto version bump. |
 | REST + SSE | Dashboard, external tooling | HTTPS, JSON, ISO-8601 UTC | Public. Semver under `/api/v1/`. |
 | Python SDK | Workflow authors | In-process + REST/gRPC underneath | Public. Semver. |
 | CLI | Operators, demos | Wraps REST | Public. Semver. |
@@ -19,7 +19,15 @@ Codes are stable enums documented per endpoint. Lists are cursor-paginated with 
 
 ## gRPC (workers ↔ control plane)
 
-Defined in `proto/helix/v1/`. Workers dial the orchestrator over mTLS using a worker certificate issued at provisioning time. Generated Python stubs live under `worker/helix_proto/`.
+Defined in `proto/helix/v1/`. Generated Python stubs live under `worker/helix/v1/`.
+
+**Authentication and transport.** Every call, unary and streaming, carries `authorization: Bearer <token>` metadata, where the token is `HELIX_GRPC_TOKEN` set to the same value on the orchestrator and the workers. A missing or wrong token returns `Unauthenticated`. Server TLS is optional: set `HELIX_GRPC_TLS_CERT_FILE` and `HELIX_GRPC_TLS_KEY_FILE` on the orchestrator (both or neither), and give workers a `grpcs://` orchestrator URL, plus `HELIX_GRPC_TLS_CA_FILE` (`--grpc-tls-ca-file`) when the certificate is not signed by a system root. Without TLS the token travels in plaintext, and the orchestrator logs a warning on a non-loopback bind.
+
+Running without a token is a loopback-only dev mode. The orchestrator refuses to start when `HELIX_GRPC_TOKEN` is empty and `BIND_ADDR` is not a loopback address, and a worker refuses to connect to a non-loopback orchestrator without one. A worker also rejects `HELIX_GRPC_TLS_CA_FILE` with a URL that is not `grpcs://`.
+
+**Limits.** The orchestrator rejects messages over `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4194304, 4 MiB) with `ResourceExhausted`. `CompleteTask` accepts only the statuses `succeeded` and `failed`; anything else returns `InvalidArgument` and writes nothing.
+
+mTLS with per-worker certificates remains the target; it is not implemented.
 
 ### Orchestrator service
 
@@ -122,6 +130,59 @@ returns `superseded`). A checkpoint it sends afterwards is acknowledged and igno
 RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
 nor the embedding job phase changes. Neither can change any of the state above.
 
+When a worker reports a finetune task result and `CompleteTask` accepts it, the orchestrator then
+writes the finetune job and its embedding job in one short transaction. Both are found through the
+stored linkage (the task's run, `finetune_jobs.run_id`, `embedding_jobs.finetune_job_id`), never
+through `job_id` in the output.
+
+| Worker result (task `succeeded`) | `finetune_jobs.status` / `outcome` | `embedding_jobs.status` |
+|---|---|---|
+| `outcome: "promoted"` | `promoted` / `promoted` | `promoted` (`promoted_at` set) |
+| `outcome: "archived"` | `archived` / `archived` | `archived` |
+| `outcome: "no_failures"` | `no_failures` / `no_failures` | `archived` |
+| `outcome: "no_triplets"` | `no_triplets` / `no_triplets` | `archived` |
+| any other result (below) | `failed` / the raw outcome if it could be read, else null | `failed` |
+
+For a valid outcome, `embedding_jobs.metrics` holds the worker's metrics (arm means, gate, paired,
+deltas, the worker's own `reason`) plus `outcome`, the raw outcome. An accepted `succeeded` result
+that is not a usable outcome is never left pending: both jobs become `failed`, no new status is
+used, and `embedding_jobs.metrics.reason` carries a store-owned code (the finetune job's `error`
+is `incomplete result: <code>`):
+
+- `missing_output`: no output (no bytes, or JSON `null`).
+- `malformed_output`: valid JSON that is not an object, or a field of the wrong type, or a count
+  the database cannot hold: `failures` and `triplets` must be integers from 0 to 2147483647 (a
+  Postgres `INTEGER`). Omitted or null counts default to zero. Counts such as `2147483648`, `-1`, `1.5` and `1e3` are malformed; `before_recall` and
+  `after_recall` must be numbers when present, and an explicit `null` is malformed. Worker numbers are then not trusted and are left null; a
+  readable `outcome` is still kept.
+- `missing_outcome`: an object whose `outcome` is absent, null or empty.
+- `unsupported_outcome`: any outcome other than the four above, including `done` and `failed`.
+
+The outcome is read once, from the exact lower-case `outcome` key, and that one value sets the
+status, the raw `outcome`, `metrics.outcome` and the promotion flag. Keys that differ only by case
+(`Outcome`, `Triplets`) are ignored, so `{"outcome":"archived","Outcome":"promoted"}` is
+`archived`. `config`, `gate`, `paired` and `deltas` are opaque on purpose: any value representable as Postgres `jsonb`
+(`"gate": false`, `"deltas": {}`) is stored as the worker sent it and its shape is not checked;
+only a `null` or absent `config` becomes `{}`.
+
+What can reach the finalizer: `tasks.output` is JSONB, so invalid JSON (and whitespace-only
+bytes) makes `CompleteTask` fail before it accepts anything. The worker gets an error, nothing is
+written, and the jobs stay in flight; it can retry with valid output. Only a missing output (no
+bytes, which stores a null output) and values representable as Postgres `jsonb` are accepted and then
+finalized as above. The finalizer also handles invalid bytes if called directly with them.
+
+For an incomplete result whose object is still well-typed (`missing_outcome`,
+`unsupported_outcome`), its metrics, counts, config and artifact are still recorded, and a `reason`
+the worker sent moves to `metrics.worker_reason`. A valid result keeps the worker's reason in
+`metrics.reason`. A task reported `failed` fails both jobs
+without reading the output. Every `failed` embedding job from these paths records
+`metrics.reached_evaluating`, true when its stored status before the write was `evaluating`.
+A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`.
+A status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
+completion, a cancelled job and a job already finalized are left unchanged. That write follows the
+completion's commit, so if it fails the task is complete and the jobs stay in flight (logged);
+recovery is S5.2.
+
 Failure and rollout notes:
 
 - **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST
@@ -216,6 +277,37 @@ Datasets are immutable. New versions are new datasets, conventionally named `nam
 |---|---|---|
 | GET | `/api/v1/workers` | List workers with pool, status, current load |
 | POST | `/api/v1/workers/{worker_id}/drain` | Mark a worker for drain. It finishes in-flight tasks and stops accepting new ones. |
+
+## Metrics (Prometheus)
+
+The orchestrator and collector each serve `GET /metrics` on their own listener, separate from the
+REST and gRPC ports. It is **unauthenticated**, so it binds loopback by default and logs a warning
+when bound elsewhere. A listener that cannot start is logged and the process keeps running.
+
+| Env var `HELIX_METRICS_ADDR` | Orchestrator | Collector |
+|---|---|---|
+| unset or empty | `127.0.0.1:9464` | `127.0.0.1:9465` |
+| `off` | disabled | disabled |
+
+Scraping from another pod needs it set explicitly, e.g. `0.0.0.0:9464` (orchestrator) or
+`0.0.0.0:9465` (collector), with access restricted by the network.
+
+Both export the Go runtime and process metrics. No metric is labelled with a task ID, run ID or
+user-supplied string.
+
+| Process | Metric | Labels |
+|---|---|---|
+| orchestrator | `helix_dispatch_publish_total` | `result` = `ok`, `error` |
+| orchestrator | `helix_dispatch_publish_duration_seconds` (histogram) | |
+| orchestrator | `helix_task_completions_total` | `status` = `succeeded`, `failed`, `other`; `disposition` = `accepted`, `superseded`, `error` |
+| orchestrator | `helix_tasks_stream_messages` (retained in `HELIX_TASKS`, acked ones included; not the backlog) | |
+| orchestrator | `helix_tasks_consumer_pending`, `_ack_pending`, `_redelivered` | `consumer` |
+| orchestrator | `helix_tasks_queue_scrape_ok` (0 when NATS cannot be read; queue gauges are then absent) | |
+| collector | `helix_collector_rows_written_total`, `_rows_dropped_total` (buffer full), `_flush_errors_total` | `table` = `spans`, `retrievals`, `llm_calls` |
+| collector | `helix_collector_buffer_depth` | `table` |
+
+"Written" means sent to ClickHouse, which inserts asynchronously. Rows lost to a failed flush show
+up in `flush_errors_total` (per batch), not in `rows_dropped_total`.
 
 ## Python SDK
 
@@ -343,7 +435,7 @@ All commands accept `--json` for machine-readable output and `--endpoint` / `--t
 
 **v1:**
 - REST: bearer token in `Authorization` header. Tokens are issued via `helix-admin token create` (a separate binary that talks to Postgres directly). Tokens are opaque, scoped to the cluster, and have a `created_by`, `name`, and `expires_at`.
-- gRPC: mTLS. Worker certs are issued at provisioning time by a private CA whose root is bundled with the orchestrator.
+- gRPC: one shared bearer token (`HELIX_GRPC_TOKEN`) in `authorization` metadata, with optional server TLS; see [gRPC](#grpc-workers--control-plane). Target/future: mTLS, with worker certs issued at provisioning time by a private CA whose root is bundled with the orchestrator.
 - SSE: same bearer token as REST, passed in the `Authorization` header.
 
 **v2 (post-launch):**
