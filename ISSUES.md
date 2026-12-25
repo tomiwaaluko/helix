@@ -25,6 +25,38 @@
 
 ## Local sandbox
 
+### A squash merge would orphan the pinned demo pack
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. Restores pass on the PR, and would be refused on master after a squash
+  merge with `is not an ancestor of HEAD`.
+- **Root cause:** `packtrust.reviewed_tree` requires `PACK_COMMIT` to be an ancestor of HEAD, and
+  the pin is a commit on the PR branch. Squash and rebase merges do not keep branch commits.
+  `sandbox-rehearsal.yml` also does not run on master pushes, so nothing would have said so.
+- **Fix:** merge with a merge commit. The trust check is unchanged.
+- **Guard:** `infra/sandbox/test_pack_pin.py`, run by the `sandbox-pin` job in `ci.yml`.
+- **Watch for:** any change to the pack moves the pin, with the same merge requirement.
+
+### A new default listener in the orchestrator broke the sandbox's port audit
+
+- **Date / session:** 2026-12-24, Claude Code (merging master into PR #28)
+- **Symptom:** caught by reading before a rehearsal: master (#35) serves Prometheus on
+  `127.0.0.1:9464` by default, and the sandbox requires exactly five listeners in the namespace.
+- **Root cause:** a default-on service added on one branch, an exact allowlist on another.
+- **Fix:** `HELIX_METRICS_ADDR: "off"` in `compose.sandbox.yml`.
+- **Guard:** `verify.py static` checks the setting; the rehearsal checks the listeners.
+
+### The OCI CLI could act outside the validated region
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. A CLI profile or `OCI_CLI_REGION` naming another region would have been
+  used for every call, while the free-only guard checked `OCI_REGION` from the sandbox config.
+- **Root cause:** the region was validated but never passed to the CLI. `--region` alone is not
+  enough either: `OCI_CLI_ENDPOINT` replaces the URL the region implies.
+- **Fix:** `--region` on every call and `OCI_CLI_ENDPOINT` removed from the CLI's environment.
+  An `endpoint` in `~/.oci/oci_cli_rc` still overrides; the README says not to set one.
+- **Guard:** `infra/oci/test_ocisbx.py` fails any call without the region prefix.
+
 ### A pack restore that only Docker Desktop could read: 0700 staging vs a capability-less verifier
 
 - **Date / session:** 2026-12-24, Devin (SBX-03 hosted-runner rehearsal)

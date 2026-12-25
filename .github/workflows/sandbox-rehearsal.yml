@@ -27,7 +27,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The reviewed commit whose tree holds the demo-v1 pack (see HANDOFF.md, SBX-03).
+  # The reviewed commit whose tree holds the demo-v1 pack (see HANDOFF.md, SBX-03). It must
+  # stay an ancestor of HEAD: merge the branch that holds it with a merge commit, never squash
+  # or rebase (infra/sandbox/README.md; checked by infra/sandbox/test_pack_pin.py).
   PACK_COMMIT: 8b7022dd4b27395bb9a1ab4aa3ef1227aada0b07
   PYTHON: python3.12
 

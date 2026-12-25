@@ -233,6 +233,13 @@ PACK_COMMIT=<sha>`):
 4. The verifier mounts that directory read-only (`type: bind`, `create_host_path: false`) and
    `seed` and `live` both repeat the no-follow allowlist and recompute the digest from the mount.
 
+**Merging a branch that holds the pinned commit.** The CI pin (`PACK_COMMIT` in
+`.github/workflows/sandbox-rehearsal.yml`) is a commit on the branch that introduced or last
+changed the pack. Merge such a pull request with **"Create a merge commit"**. A squash or rebase
+merge leaves the pin outside master's history, so every restore is refused and the
+`sandbox-pin` job in `ci.yml` fails on master. If that has happened, open a pull request that sets
+`PACK_COMMIT` to the full id of the commit on master that added the same pack.
+
 **The run's own mode picks the path, never the mount.** The env file says `SANDBOX_PACK_MODE=pack`
 (or `smoke`, the default) and, for a pack, the digest; the verifier reads both from its
 environment (`run_mode`) before it opens the mount. A pack run verifies the mount against the

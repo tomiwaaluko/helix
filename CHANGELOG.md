@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Sandbox review fixes (PR #28).** `ocisbx.py` now enforces 2 OCPU and 12 GB, the current
+  Always Free A1 allowance (it allowed 4 and 24, which can bill), passes `--region` with the
+  validated home region on every `oci` call and drops `OCI_CLI_ENDPOINT`, and reuses the tagged
+  VCN, gateway and subnet when `apply` is retried. The VM's firewall is an `iptables` chain
+  instead of UFW, which Oracle says can stop an Ubuntu instance booting; the operator CIDR must
+  be IPv4. A `sandbox-pin` CI job checks that `PACK_COMMIT` is still reachable, so the branch
+  holding it must be merged with a merge commit. The sandbox turns the orchestrator's metrics
+  listener off. Nothing was provisioned.
+
 - **Sandbox rehearsal on hosted runners, Arm64 fit and free-only OCI tooling (SBX-01/03/05).**
   `.github/workflows/sandbox-rehearsal.yml` runs the smoke rehearsal and two clean `demo-v1`
   restores, local images only, on `ubuntu-24.04` and `ubuntu-24.04-arm` and records image
