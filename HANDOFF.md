@@ -7,14 +7,17 @@
 
 ## 2026-12-25 — Claude Code → next session (graceful restart lost the shutdown redelivery)
 
-**Timestamp:** 2026-12-25 01:58 EST
+**Timestamp:** 2026-12-25 02:26 EST
 
 **Last commit / working tree** (verbatim, taken right before this entry was committed):
 ```
-74bf090 fix(worker): unsubscribe before naking on shutdown, so redelivery is not lost
+559ce1a fix(worker): stop pulling only when the delivery itself was cancelled
 ```
 ```
 On branch t3/fix-nats-graceful-redelivery
+Your branch is ahead of 'origin/t3/fix-nats-graceful-redelivery' by 1 commit.
+  (use "git push" to publish your local commits)
+
 nothing to commit, working tree clean
 ```
 
