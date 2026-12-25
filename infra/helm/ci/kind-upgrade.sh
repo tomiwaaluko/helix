@@ -2,6 +2,7 @@
 # Upgrade an install of the pre-hardening chart (no securityContext, datastores running as root,
 # default passwords) to this chart, and prove the datastores come back with their data. kind's
 # local-path volumes ignore fsGroup, so this is the case where root-owned files stay root-owned.
+# Then run the documented rollback and upgrade once more.
 # Used by the helm-kind-upgrade job in .github/workflows/helm-lint.yml. Needs helm, kubectl,
 # docker (to read ownership on the kind node) and a python with nats-py and boto3.
 set -euo pipefail
@@ -29,8 +30,47 @@ forward() { # SERVICE PORT
 }
 stop_forwards() {
   kill $(jobs -p) 2>/dev/null || true
+  wait 2>/dev/null || true
 }
 trap stop_forwards EXIT
+
+rollouts() {
+  for s in postgresql nats clickhouse minio qdrant; do
+    kubectl rollout status -n "$NS" "statefulset/$REL-$s" --timeout=4m \
+      && pass "$s rolled out" || bad "$s rolled out"
+  done
+  kubectl rollout status -n "$NS" "deployment/$REL-redis" --timeout=2m \
+    && pass "redis rolled out" || bad "redis rolled out"
+  for s in nats minio qdrant; do echo "$s volume owners (count uid): $(owners "$s")"; done
+}
+
+# The command from infra/helm/README.md, Upgrading: current credentials are passed back in.
+upgrade() {
+  helm upgrade "$REL" "$CHART" -n "$NS" -f "$VALUES" --timeout 6m \
+    --set postgresql.pgdataSubdir="" \
+    --set secrets.apiToken="$(secret HELIX_API_TOKEN)" \
+    --set secrets.grpcToken="$(secret HELIX_GRPC_TOKEN)" \
+    --set secrets.postgresPassword="$(secret POSTGRES_PASSWORD)" \
+    --set secrets.minioRootPassword="$(secret MINIO_ROOT_PASSWORD)" \
+    && pass "helm upgrade" || bad "helm upgrade"
+}
+
+check_data() {
+  row=$(kubectl exec -n "$NS" "$REL-postgresql-0" -- psql -U helix -d helix -tAc 'select x from upgrade_marker' || true)
+  [[ "$row" == 42 ]] && pass "postgres row survived" || bad "postgres row survived"
+  jsz=$(kubectl exec -n "$NS" "$REL-nats-0" -- wget -qO- 'http://127.0.0.1:8222/jsz?streams=true' || true)
+  echo "$jsz" | python -c '
+import json, sys
+streams = [s for a in json.load(sys.stdin).get("account_details", []) for s in a.get("stream_detail", [])]
+ok = any(s["name"] == "HELIX_TASKS" and s["state"]["messages"] == 1 for s in streams)
+sys.exit(0 if ok else 1)' && pass "nats stream and message survived" || { echo "$jsz"; bad "nats stream and message survived"; }
+  forward minio 9100
+  forward qdrant 6333
+  sleep 5
+  S3_ACCESS_KEY=$(secret S3_ACCESS_KEY) S3_SECRET_KEY=$(secret S3_SECRET_KEY) \
+    timeout 120 python -u infra/helm/ci/upgrade_data.py check || bad "minio object and qdrant point survived"
+  stop_forwards
+}
 
 old=$(mktemp -d)
 git cat-file -e "$OLD_REF^{commit}" 2>/dev/null || git fetch -q --depth=1 origin "$OLD_REF"
@@ -69,39 +109,32 @@ for s in nats minio qdrant; do echo "$s volume owners (count uid): $(owners "$s"
 echo "::endgroup::"
 
 echo "::group::helm upgrade to this chart"
-# The command from infra/helm/README.md, Upgrading: current credentials are passed back in.
-helm upgrade "$REL" "$CHART" -n "$NS" -f "$VALUES" --timeout 6m \
-  --set postgresql.pgdataSubdir="" \
-  --set secrets.apiToken="$(secret HELIX_API_TOKEN)" \
-  --set secrets.grpcToken="$(secret HELIX_GRPC_TOKEN)" \
-  --set secrets.postgresPassword="$(secret POSTGRES_PASSWORD)" \
-  --set secrets.minioRootPassword="$(secret MINIO_ROOT_PASSWORD)" \
-  && pass "helm upgrade" || bad "helm upgrade"
-for s in postgresql nats clickhouse minio qdrant; do
-  kubectl rollout status -n "$NS" "statefulset/$REL-$s" --timeout=4m \
-    && pass "$s rolled out" || bad "$s rolled out"
-done
-kubectl rollout status -n "$NS" "deployment/$REL-redis" --timeout=2m \
-  && pass "redis rolled out" || bad "redis rolled out"
-for s in nats minio qdrant; do echo "$s volume owners (count uid): $(owners "$s")"; done
+upgrade
+rollouts
 echo "::endgroup::"
 
-echo "::group::data survived"
-row=$(kubectl exec -n "$NS" "$REL-postgresql-0" -- psql -U helix -d helix -tAc 'select x from upgrade_marker' || true)
-[[ "$row" == 42 ]] && pass "postgres row survived" || bad "postgres row survived"
-jsz=$(kubectl exec -n "$NS" "$REL-nats-0" -- wget -qO- 'http://127.0.0.1:8222/jsz?streams=true' || true)
-echo "$jsz" | python -c '
-import json, sys
-streams = [s for a in json.load(sys.stdin).get("account_details", []) for s in a.get("stream_detail", [])]
-ok = any(s["name"] == "HELIX_TASKS" and s["state"]["messages"] == 1 for s in streams)
-sys.exit(0 if ok else 1)' && pass "nats stream and message survived" || { echo "$jsz"; bad "nats stream and message survived"; }
-forward minio 9100
-forward qdrant 6333
-sleep 5
-S3_ACCESS_KEY=$(secret S3_ACCESS_KEY) S3_SECRET_KEY=$(secret S3_SECRET_KEY) \
-  timeout 120 python -u infra/helm/ci/upgrade_data.py check || bad "minio object and qdrant point survived"
-stop_forwards
+echo "::group::data survived the upgrade"
+check_data
 echo "::endgroup::"
+
+# Only meaningful after a good upgrade; on failure go straight to the diagnostics.
+if [[ $fail == 0 ]]; then
+  echo "::group::roll back (infra/helm/README.md, Rolling back)"
+  helm rollback "$REL" 1 -n "$NS" && pass "helm rollback" || bad "helm rollback"
+  kubectl set image -n "$NS" "statefulset/$REL-minio" "minio=$minio_image"
+  kubectl patch -n "$NS" "statefulset/$REL-minio" --type=merge \
+    -p '{"spec":{"template":{"spec":{"securityContext":{"runAsUser":1000,"runAsGroup":1000}}}}}'
+  kubectl delete pod -n "$NS" "$REL-minio-0" --ignore-not-found
+  rollouts
+  check_data
+  echo "::endgroup::"
+
+  echo "::group::upgrade again after the rollback"
+  upgrade
+  rollouts
+  check_data
+  echo "::endgroup::"
+fi
 
 if [[ $fail != 0 ]]; then
   echo "::group::diagnostics"

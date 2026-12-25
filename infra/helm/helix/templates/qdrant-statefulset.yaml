@@ -21,6 +21,10 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.qdrant.podSecurityContext | nindent 8 }}
+      {{- if and .Values.fixVolumeOwnership .Values.qdrant.podSecurityContext.runAsUser }}
+      initContainers:
+        {{- include "helix.fixOwnership" (dict "image" .Values.qdrant.image "pullPolicy" .Values.qdrant.pullPolicy "context" .Values.qdrant.podSecurityContext "volume" "storage" "path" "/qdrant/storage") | nindent 8 }}
+      {{- end }}
       containers:
         - name: qdrant
           image: {{ .Values.qdrant.image | quote }}

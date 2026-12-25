@@ -128,7 +128,11 @@ spec:
             {{- else }} {}
             {{- end }}
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            {{- with .Values.worker.tmpSizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
         {{- if .Values.worker.data.existingClaim }}
         - name: data
           persistentVolumeClaim:
@@ -279,7 +283,11 @@ spec:
             {{- end }}
           {{- end }}
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            {{- with .Values.worker.tmpSizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
         {{- if .Values.worker.data.existingClaim }}
         - name: data
           persistentVolumeClaim:

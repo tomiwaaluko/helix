@@ -21,6 +21,11 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.minio.podSecurityContext | nindent 8 }}
+      {{- if and .Values.fixVolumeOwnership .Values.minio.podSecurityContext.runAsUser }}
+      initContainers:
+        # The server image has no shell; the pinned mc image does.
+        {{- include "helix.fixOwnership" (dict "image" .Values.minio.mcImage "pullPolicy" .Values.minio.pullPolicy "context" .Values.minio.podSecurityContext "volume" "data" "path" "/data") | nindent 8 }}
+      {{- end }}
       containers:
         - name: minio
           image: {{ .Values.minio.image | quote }}

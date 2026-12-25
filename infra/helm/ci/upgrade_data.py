@@ -65,7 +65,7 @@ def main(mode: str) -> None:
 
     client = s3(os.environ["S3_ACCESS_KEY"], os.environ["S3_SECRET_KEY"])
     assert client.get_object(Bucket=BUCKET, Key=KEY)["Body"].read() == BODY
-    print("PASS minio object survived (read by the scoped app user)")
+    print("PASS minio object survived (read with the Secret's S3 credentials)")
     client.put_object(Bucket=BUCKET, Key="upgrade/after", Body=b"written after the upgrade")
     print("PASS minio accepts writes after the upgrade")
     assert qdrant("GET", "/points/1")["id"] == 1

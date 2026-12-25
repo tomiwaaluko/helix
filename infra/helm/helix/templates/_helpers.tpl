@@ -208,6 +208,60 @@ authorization {
 {{- end }}
 
 {{/*
+Init container that hands a data volume to the component's non-root user. The datastores used
+to run as root; fsGroup only changes the group, and hostPath/local-path volumes ignore it, so
+without this an upgraded release cannot write its own files. It changes only what has another
+owner, so it also repairs files written by a release rolled back in between.
+include "helix.fixOwnership" (dict "image" i "pullPolicy" p "context" sc "volume" v "path" m)
+where sc is the component's podSecurityContext.
+*/}}
+{{- define "helix.fixOwnership" -}}
+- name: fix-ownership
+  image: {{ .image | quote }}
+  imagePullPolicy: {{ .pullPolicy }}
+  securityContext:
+    runAsUser: 0
+    runAsGroup: 0
+    runAsNonRoot: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+      # DAC_OVERRIDE reaches into directories that belong to another user.
+      add: ["CHOWN", "DAC_OVERRIDE"]
+  command:
+    - sh
+    - -c
+    - find "$1" \( ! -user "$2" -o ! -group "$3" \) -exec chown -h "$2:$3" {} +
+    - sh
+    - {{ .path | quote }}
+    - {{ .context.runAsUser | quote }}
+    - {{ .context.runAsGroup | default .context.runAsUser | quote }}
+  volumeMounts:
+    - name: {{ .volume }}
+      mountPath: {{ .path }}
+{{- end }}
+
+{{/*
+With secrets.rejectDevDefaults (values-prod.yaml), refuse to render with an empty value or the
+public dev default for any credential that ships with one.
+*/}}
+{{- define "helix.rejectDevSecrets" -}}
+{{- if .Values.secrets.rejectDevDefaults }}
+{{- $bad := list }}
+{{- range $field, $dev := dict "apiToken" "dev-token" "grpcToken" "dev-grpc-token" "postgresPassword" "helix" "minioRootPassword" "helixhelix" }}
+{{- $value := get $.Values.secrets $field | default "" | toString }}
+{{- if or (eq $value "") (eq $value $dev) }}
+{{- $bad = append $bad (printf "secrets.%s" $field) }}
+{{- end }}
+{{- end }}
+{{- if $bad }}
+{{- fail (printf "set real values for %s: secrets.rejectDevDefaults is on (values-prod.yaml). See infra/helm/README.md." (join ", " $bad)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
 MinIO policy for the application user (S4.5b): object read/write and listing on the
 configured buckets; ListAllMyBuckets because the worker lists buckets at startup. No
 bucket creation or deletion, no admin.

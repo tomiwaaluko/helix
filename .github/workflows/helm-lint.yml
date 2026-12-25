@@ -43,8 +43,26 @@ jobs:
         run: helm lint infra/helm/helix --values infra/helm/helix/values-prod.yaml
       - name: helm template (default values)
         run: helm template helix infra/helm/helix >/dev/null
+      # values-prod.yaml renders only with real credentials; these are throwaway CI strings.
       - name: helm template (production values)
-        run: helm template helix infra/helm/helix --values infra/helm/helix/values-prod.yaml >/dev/null
+        run: |
+          helm template helix infra/helm/helix --values infra/helm/helix/values-prod.yaml \
+            --set secrets.apiToken=ci-api-token --set secrets.grpcToken=ci-grpc-token \
+            --set secrets.postgresPassword=ci-postgres-pass --set secrets.minioRootPassword=ci-minio-pass \
+            >/dev/null
+      - name: Assert production values refuse dev credentials
+        run: |
+          must_fail() { if "$@"; then echo "unexpectedly succeeded: $*" >&2; exit 1; fi; }
+          prod=(helm template helix infra/helm/helix --values infra/helm/helix/values-prod.yaml)
+          real=(--set secrets.apiToken=ci-api-token --set secrets.grpcToken=ci-grpc-token
+            --set secrets.postgresPassword=ci-postgres-pass --set secrets.minioRootPassword=ci-minio-pass)
+          err=$("${prod[@]}" 2>&1 >/dev/null || true)
+          echo "$err" | grep -q 'set real values for secrets.apiToken, secrets.grpcToken, secrets.minioRootPassword, secrets.postgresPassword'
+          # Each one alone is enough to fail: empty, or the public default.
+          for field in apiToken=dev-token grpcToken=dev-grpc-token postgresPassword=helix minioRootPassword=helixhelix; do
+            must_fail "${prod[@]}" "${real[@]}" --set "secrets.$field" >/dev/null
+            must_fail "${prod[@]}" "${real[@]}" --set "secrets.${field%%=*}=" >/dev/null
+          done
       - name: Assert runtime wiring in rendered chart
         run: |
           must_fail() { if "$@"; then echo "unexpectedly succeeded: $*" >&2; exit 1; fi; }
@@ -80,6 +98,12 @@ jobs:
           [ "$(echo "$out" | grep -c 'allowPrivilegeEscalation: false')" -ge 11 ]
           [ "$(echo "$out" | grep -c '^kind: NetworkPolicy')" -eq 10 ]
           [ "$(helm template helix infra/helm/helix --set networkPolicy.enabled=false | grep -c '^kind: NetworkPolicy' || true)" -eq 0 ]
+          # Ownership init containers on NATS, Qdrant and MinIO, and the switch that drops them.
+          [ "$(echo "$out" | grep -c -- '- name: fix-ownership')" -eq 3 ]
+          [ "$(echo "$out" | grep -c 'add: \["CHOWN", "DAC_OVERRIDE"\]')" -eq 3 ]
+          [ "$(helm template helix infra/helm/helix --set fixVolumeOwnership=false | grep -c -- '- name: fix-ownership' || true)" -eq 0 ]
+          # Worker /tmp is capped.
+          [ "$(echo "$out" | grep -c 'sizeLimit: 10Gi')" -eq 2 ]
           # S1.6: worker data claim and finetune models claim.
           data=$(helm template helix infra/helm/helix --set worker.data.existingClaim=helix-data \
             --set worker.finetune.models.existingClaim=helix-models)

@@ -1,5 +1,17 @@
 ## Unreleased
 
+- **Helm and compose upgrade fixes from review of the hardening change.** Upgrading an existing
+  install crash-looped NATS, Qdrant and MinIO, because their volumes were written by root and the
+  new pods run as uid 1000. A root `fix-ownership` init container (`CHOWN` and `DAC_OVERRIDE` only,
+  `fixVolumeOwnership: true`) now hands the files over; compose does the same for `minio_data` with a
+  one-shot `minio-permissions` service. `values-prod.yaml` sets `secrets.rejectDevDefaults`, so a
+  production render fails unless the API token, gRPC token, Postgres password and MinIO root
+  password are all set to non-default values. **Existing production installs on the defaults must
+  rotate them** (`infra/helm/README.md`, Upgrading). Worker `/tmp` is capped by
+  `worker.tmpSizeLimit` (10Gi). The upgrade command now passes all current credentials, rollback is
+  documented, and a `helm-kind-upgrade` CI job upgrades, rolls back and upgrades again with data in
+  NATS, Postgres, MinIO and Qdrant.
+
 - **Helm chart: datastore auth, pod hardening and real worker data mounts (S4.2, S4.3, S4.4,
   S4.5b, S1.6 chart half).** NATS now refuses anonymous clients: the chart renders a
   `nats.conf` with an `orchestrator` and a `worker` user, each limited to the subjects it uses

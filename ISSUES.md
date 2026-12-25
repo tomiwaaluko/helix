@@ -25,6 +25,52 @@
 
 ## Helm chart
 
+### Upgrading to non-root pods crash-looped NATS, Qdrant and MinIO
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** After `helm upgrade` from the old chart: MinIO `Unable to write to the backend`,
+  NATS `Can't start JetStream: storage directory is not writable`, Qdrant panic with `Wal error`.
+  In compose, with the old `minio_data` volume, `minio-init` hung until the job timed out: `mc
+  ready` did not return, so the script's 60-try limit never ended it.
+- **Root cause:** those three ran as root and wrote root-owned files. `fsGroup` changes only the
+  group, and hostPath-style volumes (kind's local-path) ignore it. Postgres, Redis and ClickHouse
+  were unaffected: their entrypoints already dropped to the uid the new chart uses. A fresh
+  install never shows this, so the first kind smoke test passed.
+- **Fix:** `helix.fixOwnership` root init container (`templates/_helpers.tpl`), compose
+  `minio-permissions` service.
+- **Guard:** CI `helm-kind-upgrade` (`infra/helm/ci/kind-upgrade.sh`) and the seeded root-owned
+  volume in `compose-auth`; the upgrade job failed and the compose job hung on `2f5886b`, before
+  the fix.
+- **Watch for:** any change to `runAsUser` or an image's default uid. Under the `restricted` Pod
+  Security level a root init container is rejected: set `fixVolumeOwnership: false` and chown by
+  hand.
+
+### A production render accepted the public dev credentials
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** `helm template -f values-prod.yaml` rendered `dev-token`, `dev-grpc-token`,
+  Postgres `helix` and MinIO `helixhelix`. The README upgrade command set only the two tokens, so
+  it also reset changed database passwords in the Secret to the defaults.
+- **Root cause:** `values.yaml` carries working dev defaults and `values-prod.yaml` overrode none.
+- **Fix:** `secrets.rejectDevDefaults` (on in `values-prod.yaml`); upgrade command reads the live
+  Secret.
+- **Guard:** helm-lint "Assert production values refuse dev credentials". `helm lint` ignores
+  `fail`, so only `helm template` can test this.
+- **Watch for:** a new secret with a default must be added to `helix.rejectDevSecrets`.
+
+### Open: ClickHouse and Qdrant have no authentication
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from review of the hardening change
+- **Symptom:** the ClickHouse admin user has an empty password by default
+  (`secrets.clickhousePassword: ""`) and Qdrant has no API key.
+- **Root cause:** the hardening covered NATS, Redis and MinIO; these two predate it.
+- **Fix:** not fixed. Follow-up: set a ClickHouse password and a Qdrant API key, and pass both to
+  their clients.
+- **Guard:** none. Only the NetworkPolicies restrict who can reach them, and they do nothing on a
+  CNI that does not enforce them.
+- **Watch for:** any install with `networkPolicy.enabled: false`, or a port exposed outside the
+  cluster.
+
 ### Worker spans could not be written on a read-only root filesystem
 
 - **Date / session:** 2026-12-24, Claude Code (T3 Code)

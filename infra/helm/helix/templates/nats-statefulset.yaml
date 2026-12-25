@@ -23,6 +23,10 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.nats.podSecurityContext | nindent 8 }}
+      {{- if and .Values.fixVolumeOwnership .Values.nats.podSecurityContext.runAsUser }}
+      initContainers:
+        {{- include "helix.fixOwnership" (dict "image" .Values.nats.image "pullPolicy" .Values.nats.pullPolicy "context" .Values.nats.podSecurityContext "volume" "data" "path" "/data") | nindent 8 }}
+      {{- end }}
       containers:
         - name: nats
           image: {{ .Values.nats.image | quote }}

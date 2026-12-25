@@ -1,6 +1,12 @@
 # Default values for helix.
 # Override with --set or a values file.
 
+# Run a root init container on NATS, Qdrant and MinIO that hands their volume to the non-root
+# uid (needed when upgrading a release whose datastores ran as root, or after a rollback). It
+# scans the volume on every pod start. false drops it, which a namespace enforcing the
+# "restricted" Pod Security Standard requires; chown existing volumes yourself first.
+fixVolumeOwnership: true
+
 # ---------------------------------------------------------------------------
 # Orchestrator (Go control plane: REST + gRPC)
 # ---------------------------------------------------------------------------
@@ -112,6 +118,10 @@ worker:
     mountPath: /data
     subPath: ""
     readOnly: true
+
+  # Cap on each worker pod's /tmp emptyDir (both pools). It holds the span log and, as HOME is
+  # /tmp, downloaded model caches; a pod over the cap is evicted and replaced. "" = no cap.
+  tmpSizeLimit: 10Gi
 
   # Research pool models dir (HELIX_MODELS_DIR): extracted serving checkpoints, a cache that
   # is re-downloaded from MinIO, so an emptyDir by default.
@@ -353,6 +363,9 @@ networkPolicy:
 # with --set or a sealed-secret; never commit real values.
 # ---------------------------------------------------------------------------
 secrets:
+  # true (values-prod.yaml) fails the render while apiToken, grpcToken, postgresPassword or
+  # minioRootPassword is empty or still the public default below.
+  rejectDevDefaults: false
   apiToken: "dev-token"
   # Override in production; the orchestrator refuses to start on 0.0.0.0 without it.
   grpcToken: "dev-grpc-token"
