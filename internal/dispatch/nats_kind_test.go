@@ -90,13 +90,27 @@ func TestKind_AnonymousAndWrongPasswordRefused(t *testing.T) {
 		"anonymous":      kindEnv(t, "KIND_NATS_ANON_URL"),
 		"wrong password": kindEnv(t, "KIND_NATS_WRONG_URL"),
 	} {
+		expectAuthRefusal(t, name, url)
+	}
+}
+
+// expectAuthRefusal fails unless the server itself refuses url. A refusal can make kubectl
+// port-forward exit (kind-smoke.sh restarts it), so transport errors are retried.
+func expectAuthRefusal(t *testing.T, name, url string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
 		nc, err := nats.Connect(url)
 		if err == nil {
 			nc.Close()
 			t.Fatalf("%s connection accepted", name)
 		}
-		if !errors.Is(err, nats.ErrAuthorization) && !strings.Contains(strings.ToLower(err.Error()), "authorization") {
+		if errors.Is(err, nats.ErrAuthorization) || strings.Contains(strings.ToLower(err.Error()), "authorization") {
+			return
+		}
+		if time.Now().After(deadline) {
 			t.Fatalf("%s: got %v, want an authorization error", name, err)
 		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }

@@ -87,10 +87,22 @@ fi
 echo "::endgroup::"
 
 echo "::group::client auth (port-forwarded)"
-kubectl port-forward -n "$NS" "svc/$REL-nats" 4222:4222 >/tmp/pf-nats.log 2>&1 &
-kubectl port-forward -n "$NS" "svc/$REL-redis" 6379:6379 >/tmp/pf-redis.log 2>&1 &
-kubectl port-forward -n "$NS" "svc/$REL-minio" 9100:9100 >/tmp/pf-minio.log 2>&1 &
-trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+# kubectl port-forward exits ("lost connection to pod") when the server resets a forwarded
+# connection, as nats-server can when it refuses credentials, so each forward is restarted.
+forward() { # SERVICE PORT
+  while true; do
+    kubectl port-forward -n "$NS" "svc/$REL-$1" "$2:$2" >>"/tmp/pf-$1.log" 2>&1 || true
+    sleep 0.5
+  done
+}
+stop_forwards() {
+  kill $(jobs -p) 2>/dev/null || true # the restart loops first, then their kubectl children
+  pkill -f "kubectl port-forward -n $NS " 2>/dev/null || true
+}
+trap stop_forwards EXIT
+forward nats 4222 &
+forward redis 6379 &
+forward minio 9100 &
 sleep 5
 local_url() { sed -E "s#@$REL-(nats|redis):#@127.0.0.1:#"; }
 orch_url=$(secret NATS_ORCHESTRATOR_URL | local_url)
@@ -110,7 +122,7 @@ S3_SECRET_KEY=$(secret S3_SECRET_KEY)
 KIND_MINIO_ROOT_USER=$(secret MINIO_ROOT_USER)
 export S3_ACCESS_KEY S3_SECRET_KEY KIND_MINIO_ROOT_USER
 timeout 300 env PYTHONPATH=worker python -u infra/helm/ci/smoke_clients.py || fail=1
-kill $(jobs -p) 2>/dev/null || true
+stop_forwards
 echo "::endgroup::"
 
 echo "::group::helm upgrade keeps generated passwords"

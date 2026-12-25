@@ -18,12 +18,13 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Awaitable, Callable
 
 import nats
-import nats.errors
 from botocore.exceptions import ClientError
 from redis.exceptions import AuthenticationError, ResponseError
 
@@ -47,6 +48,22 @@ def http_get(url: str) -> tuple[int, bytes]:
         return e.code, b""
 
 
+async def connect_nats(url: str, error_cb: Callable[[Exception], Awaitable[None]]) -> nats.NATS:
+    """Connect, riding out a port-forward restart (kind-smoke.sh): raise at once when the
+    server refuses the credentials, retry any other failure for 30s."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            # nats-py keeps retrying a closed port despite allow_reconnect=False: bound it.
+            return await asyncio.wait_for(
+                nats.connect(url, error_cb=error_cb, allow_reconnect=False, connect_timeout=5), 10
+            )
+        except Exception as e:
+            if "authorization" in str(e).lower() or time.monotonic() > deadline:
+                raise
+        await asyncio.sleep(1)
+
+
 async def nats_checks() -> None:
     url = os.environ["NATS_URL"]
     errors: list[Exception] = []
@@ -54,7 +71,7 @@ async def nats_checks() -> None:
     async def on_error(e: Exception) -> None:
         errors.append(e)
 
-    nc = await nats.connect(url, error_cb=on_error, allow_reconnect=False, connect_timeout=5)
+    nc = await connect_nats(url, on_error)
     js = nc.jetstream()
     # The orchestrator smoke test published one envelope to the research pool.
     sub = await js.subscribe("helix.tasks.dispatch.research", durable="worker-research")
@@ -80,11 +97,9 @@ async def nats_checks() -> None:
     await nc.close()
 
     try:
-        anon = await nats.connect(
-            os.environ["KIND_NATS_ANON_URL"], allow_reconnect=False, connect_timeout=5
-        )
+        anon = await connect_nats(os.environ["KIND_NATS_ANON_URL"], on_error)
     except Exception as e:  # nats-py raises the server's -ERR as a generic error
-        refused = "authorization" in str(e).lower() or isinstance(e, nats.errors.NoServersError)
+        refused = "authorization" in str(e).lower()
         check(refused, f"anonymous NATS connection refused ({type(e).__name__}: {e})")
     else:
         await anon.close()
