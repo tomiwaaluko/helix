@@ -244,6 +244,8 @@ class RemoteEngine:
         self._fetch_allowed = asyncio.Event()
         self._fetch_allowed.set()
         self._running = False
+        self._run_task: asyncio.Task[Any] | None = None
+        self._sub: nats.js.JetStreamContext.PullSubscription | None = None
 
     def register_workflow(
         self, name: str, handler: WorkflowHandler, *, at_most_once: bool = False
@@ -299,11 +301,12 @@ class RemoteEngine:
             raise RuntimeError("RemoteEngine not connected; use async with")
 
         self._running = True
+        self._run_task = asyncio.current_task()
         hb_task = asyncio.create_task(self._heartbeat_loop())
 
         try:
             durable = await self._ensure_consumer()
-            sub = await self._js.pull_subscribe_bind(durable=durable, stream=_STREAM)
+            sub = self._sub = await self._js.pull_subscribe_bind(durable=durable, stream=_STREAM)
             slots = asyncio.Semaphore(self._max_concurrency)
 
             def _finished(task: asyncio.Task[None]) -> None:
@@ -331,6 +334,7 @@ class RemoteEngine:
                 self._inflight.add(task)
                 task.add_done_callback(_finished)
         finally:
+            await self._stop_pulling()  # before the cancelled deliveries nak
             tasks = list(self._inflight)
             for task in tasks:
                 # A second cancel would interrupt the nak of an already cancelled task.
@@ -342,6 +346,21 @@ class RemoteEngine:
                 await hb_task
             except asyncio.CancelledError:
                 pass
+
+    async def _stop_pulling(self) -> None:
+        """Drop the pull subscription, so that no nak is redelivered to this worker.
+
+        A fetch leaves a request open on the server after it is cancelled here. A nak sent
+        while that request's inbox is still subscribed redelivers to it, where nothing reads
+        the message until ``ack_wait`` expires, or for good on the final delivery.
+        """
+        sub, self._sub = self._sub, None
+        if sub is None:
+            return
+        try:
+            await sub.unsubscribe()  # queues UNSUB before it first yields
+        except Exception:  # noqa: BLE001
+            logger.warning("could not drop the pull subscription", exc_info=True)
 
     async def _ensure_consumer(self) -> str:
         """Create the pool's pull consumer if missing and adopt its delivery settings."""
@@ -549,6 +568,9 @@ class RemoteEngine:
                         task_id,
                         attempt,
                     )
+                # asyncio.run cancels every task at once, so this may run before run()'s finally.
+                if nak_delay is None and self._run_task and self._run_task.cancelling():
+                    await self._stop_pulling()
                 await msg.nak(delay=nak_delay)
         except Exception:  # noqa: BLE001
             # Redelivery finds the claim "done", or re-runs and gets "superseded".

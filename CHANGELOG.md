@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Fix: a graceful worker restart redelivers its tasks at once.** A worker with a free slot had a
+  fetch open when it was stopped, and the server redelivered its shutdown `nak` to that dead
+  request: the task waited `ack_wait` (30s) and each restart used two of `max_deliver`, so a few
+  restarts dropped it. The worker now unsubscribes before it naks. No change to messages, stream or
+  consumer settings.
 - **Fix: a worker crash no longer loses its task (S5.1).** Workers ack a task only after
   `CompleteTask` returns, keep it alive with `in_progress`, and pull at most 4 at a time from a new
   durable `worker-{pool}-pull` (heartbeats report the real `in_flight`). Delivery is at-least-once,

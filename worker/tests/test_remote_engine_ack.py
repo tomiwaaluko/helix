@@ -494,6 +494,7 @@ class _ConsumerJS:
         self.batches: list[int] = []
         self.deleted: list[str] = []
         self.delete_error: Exception | None = None
+        self.events: list[str] = []
 
     async def delete_consumer(self, stream: str, name: str) -> bool:
         if self.delete_error:
@@ -515,6 +516,9 @@ class _ConsumerJS:
 
     async def pull_subscribe_bind(self, **_: Any) -> _ConsumerJS:
         return self
+
+    async def unsubscribe(self) -> None:
+        self.events.append("unsubscribe")
 
     async def fetch(self, batch: int, **_: Any) -> list[FakeMsg]:
         self.batches.append(batch)
@@ -556,6 +560,58 @@ async def test_run_bounds_concurrency_reports_in_flight_and_naks_on_exit() -> No
     assert h.events.count("nak") == 2
     assert "reported" not in h.events
     assert h.engine._heartbeat_request().in_flight == 0
+
+
+class _SlowToCancelJS(_ConsumerJS):
+    """A fetch that takes several loop steps to unwind, so ``run`` reaches its finally late."""
+
+    async def fetch(self, batch: int, **_: Any) -> list[FakeMsg]:
+        if self.msgs:
+            return [self.msgs.pop(0)]
+        try:
+            await asyncio.Event().wait()
+        finally:
+            for _ in range(20):
+                await asyncio.sleep(0)
+        raise AssertionError("unreachable")
+
+
+async def test_a_shutdown_nak_follows_the_unsubscribe_even_if_run_is_slow_to_cancel() -> None:
+    started = asyncio.Event()
+
+    async def forever() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    h = Harness(forever)
+    js = _SlowToCancelJS({"worker-research-pull": _existing()}, [h.msg()])
+    js.events = h.events
+    h.engine._js = js  # type: ignore[assignment]
+    run = asyncio.create_task(h.engine.run())
+    await asyncio.wait_for(started.wait(), 5)
+    await asyncio.sleep(0.05)
+    # asyncio.run's teardown, which SIGTERM takes, cancels every task before any of them runs.
+    (delivery,) = h.engine._inflight
+    delivery.cancel()
+    run.cancel()
+    await asyncio.gather(run, delivery, return_exceptions=True)
+    assert h.events == ["handler", "unsubscribe", "nak"]
+
+
+async def test_a_handler_that_raises_cancelled_does_not_stop_the_worker_pulling() -> None:
+    async def cancelled() -> None:
+        raise asyncio.CancelledError
+
+    h = Harness(cancelled)
+    js = _ConsumerJS({"worker-research-pull": _existing()}, [h.msg()])
+    js.events = h.events
+    h.engine._js = js  # type: ignore[assignment]
+    run = asyncio.create_task(h.engine.run())
+    await asyncio.sleep(0.1)
+    assert h.events == ["handler", "nak"]
+    run.cancel()
+    await asyncio.gather(run, return_exceptions=True)
+    assert h.events == ["handler", "nak", "unsubscribe"]
 
 
 @pytest.mark.parametrize(
