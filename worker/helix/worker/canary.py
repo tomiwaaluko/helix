@@ -9,9 +9,9 @@ dashboard shows in /runs.
 
     python -m helix.worker.canary --orchestrator grpc://127.0.0.1:50051 --nats nats://...
 
-This module must stay importable with only grpcio, nats-py, protobuf, pydantic and the
-OpenTelemetry SDK installed: it never imports the research workflow, LiteLLM, Qdrant or the
-embedder (``test_canary.py`` pins that).
+This module must stay importable with only grpcio, nats-py and protobuf installed, which is all
+its image has: it never imports the research workflow, LiteLLM, Qdrant or the embedder
+(``test_canary.py`` pins that).
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import signal
 import sys
 from typing import Any
 
@@ -82,7 +83,13 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("canary: --orchestrator and --nats (or env) are required")
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    asyncio.run(serve(a.orchestrator, a.nats))
+    # The container runs this as PID 1, where an unhandled SIGTERM is ignored and every stop ends
+    # in SIGKILL. Take the Ctrl-C path instead: run() cancels in-flight tasks, which nak.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        asyncio.run(serve(a.orchestrator, a.nats))
+    except KeyboardInterrupt:
+        logger.info("canary worker stopped")
     return 0
 
 

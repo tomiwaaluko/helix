@@ -6,6 +6,11 @@
   from there. The chart's app images default to published `sha-*` tags instead of the
   non-existent `0.2.0`. The worker's default pool is now `deep_research`, so REST runs execute;
   **upgrading runs any that were left queued** (`infra/helm/README.md`).
+- **Canary follow-ups from the PR #36 reviews.** The canary worker stops cleanly on SIGTERM
+  instead of being killed. The hourly unit now starts the worker, runs the check and stops it, and
+  cloud-init installs it, disabled (a pack stack is still refused: see ISSUES.md). The rehearsal
+  workflow runs on a change to any file in the canary image. `ocisbx.py` no longer truncates CLI
+  errors, and `infra/oci/README.md` says how to recover from an SSH lockout.
 - **Sandbox follow-ups from the PR #28 merge review.** The dev-default audit now also rejects the
   NATS and MinIO passwords added by the Helm hardening change, and the rehearsal's image
   availability step checks the pinned Chainguard MinIO images (a test keeps the list in step with

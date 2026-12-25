@@ -2,7 +2,8 @@
 # Helix sandbox VM (SBX-05). Ubuntu 24.04 aarch64 on VM.Standard.A1.Flex (Always Free).
 # Key-only SSH for the default `ubuntu` user, host firewall matching the VCN security list,
 # Docker Engine and Compose v2 from the Ubuntu archive, automatic security updates.
-# No Helix service is started here: the operator runs the sandbox over SSH (SBX-04/06).
+# No Helix service is started here: the operator runs the sandbox over SSH (SBX-04/06). The
+# hourly canary units are installed but not enabled.
 package_update: true
 package_upgrade: true
 packages:
@@ -61,11 +62,22 @@ write_files:
       ExecStart=/usr/local/sbin/helix-firewall
       [Install]
       WantedBy=multi-user.target
+  # infra/oci/systemd/, filled in by ocisbx.py.
+  - path: /etc/systemd/system/helix-canary@.service
+    permissions: "0644"
+    encoding: b64
+    content: __CANARY_SERVICE_B64__
+  - path: /etc/systemd/system/helix-canary@.timer
+    permissions: "0644"
+    encoding: b64
+    content: __CANARY_TIMER_B64__
   - path: /etc/docker/daemon.json
     permissions: "0644"
     content: |
       {"log-driver": "local", "log-opts": {"max-size": "20m", "max-file": "3"}, "live-restore": true}
 runcmd:
+  # Where the units expect the checkout; ubuntu cannot create it under /opt.
+  - [install, -d, -o, ubuntu, -g, ubuntu, /opt/helix]
   - [systemctl, restart, ssh]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, helix-firewall]

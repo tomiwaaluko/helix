@@ -2,8 +2,8 @@ name: sandbox-rehearsal
 
 # SBX-02/03 private rehearsal on a throwaway GitHub-hosted runner, and the SBX-01 native Arm64
 # fit measurement. Each job pulls every compose image for its own architecture, builds the
-# three rehearsal images, then runs (local images only, nothing published, nothing external):
-#   1. rehearse.sh --local-images                      the SBX-02 smoke regression
+# four sandbox images, then runs (local images only, nothing published, nothing external):
+#   1. rehearse.sh --local-images --canary             SBX-02 smoke regression + SBX-04 canary
 #   2. rehearse.sh --pack demo-v1 --pack-commit <sha>  two clean, one-shot restores
 # and records host memory, per-service memory and disk while they run. No secret is used:
 # every credential is generated per run by verify.py and destroyed with the run.
@@ -15,6 +15,22 @@ on:
       - "infra/compose/**"
       - "migrations/**"
       - "infra/oci/**"
+      # Every file the canary image copies (test_canary_phase.py keeps this in step).
+      - "worker/helix/__init__.py"
+      - "worker/helix/decorators.py"
+      - "worker/helix/types.py"
+      - "worker/helix/logging.py"
+      - "worker/helix/otel.py"
+      - "worker/helix/runtime/__init__.py"
+      - "worker/helix/runtime/context.py"
+      - "worker/helix/runtime/idempotency.py"
+      - "worker/helix/runtime/remote_engine.py"
+      - "worker/helix/v1/__init__.py"
+      - "worker/helix/v1/types_pb2.py"
+      - "worker/helix/v1/types_pb2_grpc.py"
+      - "worker/helix/v1/orchestrator_pb2.py"
+      - "worker/helix/v1/orchestrator_pb2_grpc.py"
+      - "worker/helix/worker/__init__.py"
       - "worker/helix/worker/canary.py"
       - "scripts/sandbox_footprint.py"
       - ".github/workflows/sandbox-rehearsal.yml"

@@ -109,7 +109,7 @@ can stop an Ubuntu instance booting. It starts no Helix service. `rehearse.sh` c
 On the VM, the private check is the same as on the runners:
 
 ```bash
-git clone https://github.com/tomiwaaluko/helix /opt/helix && cd /opt/helix
+git clone https://github.com/tomiwaaluko/helix /opt/helix && cd /opt/helix   # cloud-init made it yours
 bash infra/sandbox/rehearse.sh                     # builds, smoke, cleans up
 ```
 
@@ -121,5 +121,25 @@ Not started. Set `SBX_PUBLIC_WEB=1`, then `destroy` and `apply` again (a second 
 the free allowance), or add the two rules to the security list and to
 `/usr/local/sbin/helix-firewall` by hand and restart `helix-firewall`. Then follow `infra/sandbox/README.md`, "Not done here": real
 DNS, ACME certificates mounted at `/etc/helix-tls`, the listen address and origin in the env file.
-The hourly synthetic canary (SBX-04, PR #36) installs from its `systemd/` templates as part of
-that launch.
+cloud-init installs the hourly synthetic canary's units from `systemd/` and leaves them disabled;
+enabling the timer is part of that launch (`infra/sandbox/README.md`, "Hourly on the VM").
+
+## SSH lockout: your public IP changed
+
+SSH is allowed only from `SBX_OPERATOR_CIDR`, in two places that both have to change: the VCN
+security list and the `HELIX-INPUT` chain in `/usr/local/sbin/helix-firewall` on the VM (written
+at first boot). `ocisbx.py` will not edit either on an existing VM. Do not widen the rule.
+
+- **Before the address changes, while you can still connect:** add the new /32 next to the old one
+  in the security list (Console, port 22 ingress) and as a second `--dport 22 -j ACCEPT` line in
+  `helix-firewall`, then `sudo systemctl restart helix-firewall`. Remove the old one afterwards.
+  If you can still reach the old address (same VPN or network), do this from there.
+- **Locked out, nothing on the VM worth keeping:** set the new `SBX_OPERATOR_CIDR`, then
+  `destroy --apply` and `apply --apply`. This deletes the boot volume, and A1 capacity may not be
+  available when you recreate it.
+- **Locked out, keeping the disk:** change the security list in the Console, then get a root shell
+  through an OCI [instance console connection](https://docs.oracle.com/en-us/iaas/Content/Compute/References/serialconsole.htm)
+  and edit `helix-firewall`. `ubuntu` has no password, so this means rebooting into a recovery or
+  maintenance shell from the boot menu. Oracle documents those steps for Oracle Linux only and
+  points to Ubuntu's recovery-mode docs for Ubuntu. **Nobody has tried this on this VM.** Rehearse
+  it once after provisioning, before you depend on it.

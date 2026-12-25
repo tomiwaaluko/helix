@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -120,6 +121,24 @@ def test_host_firewall_is_not_ufw_and_survives_a_reboot() -> None:
     assert "iptables -F\n" not in code and "iptables-restore" not in code
     assert 'if [ "0" = 1 ]' in code
     assert 'if [ "1" = 1 ]' in ocisbx.cloud_init(cfg(SBX_PUBLIC_WEB="1"))
+
+
+def test_cloud_init_installs_the_canary_units_without_enabling_them() -> None:
+    text = ocisbx.cloud_init(cfg())
+    for name in ("helix-canary@.service", "helix-canary@.timer"):
+        m = re.search(
+            rf"- path: /etc/systemd/system/{re.escape(name)}\n"
+            r'    permissions: "0644"\n    encoding: b64\n    content: (\S+)\n',
+            text,
+        )
+        assert m, name
+        unit = (ocisbx.HERE / "systemd" / name).read_text()
+        assert base64.b64decode(m.group(1)).decode() == unit
+    code = "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))
+    assert "helix-canary@" not in code.split("runcmd:")[1]
+    assert "[install, -d, -o, ubuntu, -g, ubuntu, /opt/helix]" in code
+    # OCI caps instance metadata at 32,000 bytes.
+    assert len(base64.b64encode(text.encode())) < 24_000
 
 
 def test_ipv6_operator_address_is_refused() -> None:
@@ -315,6 +334,19 @@ def test_runner_drops_the_endpoint_override(monkeypatch: pytest.MonkeyPatch) -> 
     assert ocisbx.oci_runner(["--region", "us-ashburn-1", "iam"]) == {}
     assert seen["args"] == ["oci", "--region", "us-ashburn-1", "iam"]
     assert "OCI_CLI_ENDPOINT" not in seen["env"]  # type: ignore[operator]
+
+
+def test_runner_keeps_the_whole_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The CLI prints long boilerplate before the message apply() matches on.
+    body = {"logging_tips": "x" * 900, "message": "Out of host capacity."}
+    stderr = "ServiceError:\n" + json.dumps(body)
+
+    def fake_run(args: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 1, "", stderr)
+
+    monkeypatch.setattr(ocisbx.subprocess, "run", fake_run)
+    with pytest.raises(ocisbx.PlanError, match="Out of host capacity"):
+        ocisbx.oci_runner(["--region", "us-ashburn-1", "compute", "instance", "launch"])
 
 
 def test_destroy_touches_only_tagged_resources_with_the_prefix(tmp_path: Path) -> None:
