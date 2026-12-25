@@ -160,6 +160,9 @@ Every choice below is justified against the alternatives we considered. Where th
 
 **Why:** Standard. The Helm chart ships pre-built dashboards.
 
+**Today:** the orchestrator and collector expose `/metrics` through `prometheus/client_golang`
+(see `docs/api.md`). Worker metrics, the Helm chart and dashboards do not exist yet.
+
 ## Local development and production
 
 ### Docker Compose for local dev

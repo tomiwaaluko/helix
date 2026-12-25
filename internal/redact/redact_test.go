@@ -65,6 +65,20 @@ func TestURLErrorPasswordWithDelimiter(t *testing.T) {
 	}
 }
 
+// url.Error prints its input with %q, so a '"' or '\' in a password appears escaped.
+func TestURLErrorPasswordEscapedByQuoting(t *testing.T) {
+	for _, ch := range []string{`"`, `\`} {
+		raw := "clickhouse://u:" + marker + ch + "rest@127.0.0.1:notaport/default"
+		_, err := url.Parse(raw) //nolint:staticcheck // SA1007: the URL is invalid on purpose
+		if err == nil || !strings.Contains(err.Error(), marker) {
+			t.Fatalf("precondition for %q: url.Parse should quote the input, got %v", ch, err)
+		}
+		if got := redact.URLError(err, raw); strings.Contains(got.Error(), marker) {
+			t.Errorf("secret leaked with %q: %v", ch, got)
+		}
+	}
+}
+
 func TestURLErrorPassthrough(t *testing.T) {
 	if redact.URLError(nil, "x://u:p@h") != nil {
 		t.Fatal("nil must stay nil")

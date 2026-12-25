@@ -160,20 +160,20 @@ GO_IMAGE_ROOTS = go.mod go.sum cmd internal gen migrations
 images: image-orchestrator image-collector image-web
 
 image-orchestrator:
-	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.golang orchestrator helix-orchestrator:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.golang orchestrator helix-orchestrator:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
 
 image-collector:
-	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.golang collector helix-collector:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.golang collector helix-collector:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
 
 image-web:
-	$(IMAGE_BASH) scripts/image_build.sh infra/docker/Dockerfile.web web helix-web:$(IMAGE_TAG) web
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.web web helix-web:$(IMAGE_TAG) web
 
 image-check:
 	python3.12 -m pytest infra/docker -q
 
 # Runs the built images (needs a daemon and `make images`); needs no external services.
 image-smoke:
-	IMAGE_TAG=$(IMAGE_TAG) $(IMAGE_BASH) scripts/image_smoke.sh
+	IMAGE_TAG=$(IMAGE_TAG) "$(IMAGE_BASH)" scripts/image_smoke.sh
 
 # BRIGHT biology mini-experiment
 # Downloads BRIGHT, builds corpus (~10.5k docs) and BM25 index, indexes into Qdrant.

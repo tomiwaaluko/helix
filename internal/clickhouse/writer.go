@@ -67,6 +67,8 @@ type BatchWriter struct {
 	conn   driver.Conn
 	logger *slog.Logger
 	done   chan struct{}
+
+	counters writerCounters
 }
 
 // NewBatchWriter creates a BatchWriter backed by conn.
@@ -143,15 +145,17 @@ func (b *BatchWriter) Write(row SpanRow) {
 	select {
 	case b.rows <- row:
 	default:
+		b.counters.dropped.Add(1)
 		b.logger.Warn("clickhouse batch writer buffer full, dropping span", "span_id", row.SpanID)
 	}
 }
 
 // flush writes a batch of rows to ClickHouse using a prepared batch insert.
-func (b *BatchWriter) flush(batch []SpanRow) error {
+func (b *BatchWriter) flush(batch []SpanRow) (err error) {
 	if len(batch) == 0 {
 		return nil
 	}
+	defer b.counters.flushed(len(batch), &err)
 
 	ctx := context.Background()
 	pb, err := b.conn.PrepareBatch(ctx, "INSERT INTO spans")

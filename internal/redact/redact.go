@@ -4,6 +4,7 @@ package redact
 import (
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -36,9 +37,13 @@ func URLError(err error, rawURL string) error {
 		if part == "" {
 			continue
 		}
-		masks = append(masks, mask{part, urlMask})
-		for _, s := range secrets(part) {
-			masks = append(masks, mask{s, secretMask})
+		for _, s := range withQuoted(part) {
+			masks = append(masks, mask{s, urlMask})
+		}
+		for _, secret := range secrets(part) {
+			for _, s := range withQuoted(secret) {
+				masks = append(masks, mask{s, secretMask})
+			}
 		}
 	}
 	// Longest first, so a URL is masked whole before its password is masked inside it.
@@ -90,6 +95,15 @@ func secrets(raw string) []string {
 		}
 	}
 	return out
+}
+
+// withQuoted adds the %q form of s: errors such as url.Error quote their input, which escapes a
+// '"' or '\' and would otherwise defeat the match.
+func withQuoted(s string) []string {
+	if q := strconv.Quote(s); q[1:len(q)-1] != s {
+		return []string{s, q[1 : len(q)-1]}
+	}
+	return []string{s}
 }
 
 func withDecoded(s string) []string {
