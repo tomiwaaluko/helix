@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
-	"strings"
 
 	"github.com/nats-io/nats.go"
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
@@ -45,7 +43,7 @@ type Client struct {
 func NewClient(natsURL string) (*Client, error) {
 	conn, err := nats.Connect(natsURL, connectOptions...)
 	if err != nil {
-		return nil, fmt.Errorf("dispatch: connect to NATS at %q: %w", redactURL(natsURL), redact.URLError(err, natsURL))
+		return nil, fmt.Errorf("dispatch: connect to NATS: %w", redact.URLError(err, natsURL))
 	}
 
 	js, err := conn.JetStream()
@@ -131,27 +129,4 @@ func (c *Client) IsClosed() bool {
 func (c *Client) Close() {
 	_ = c.conn.Drain()
 	c.conn.Close()
-}
-
-// redactURL masks the password or token of every server URL in a comma-separated NATS URL list,
-// so a connect error never logs the credentials the chart puts in NATS_URL.
-func redactURL(servers string) string {
-	parts := strings.Split(servers, ",")
-	for i, part := range parts {
-		server := strings.TrimSpace(part)
-		if !strings.Contains(server, "://") {
-			server = "nats://" + server // nats.go assumes this; url.Parse would miss the userinfo
-		}
-		if u, err := url.Parse(server); err == nil {
-			if u.User != nil {
-				if _, hasPassword := u.User.Password(); !hasPassword {
-					u.User = url.User("xxxxx") // token auth: the username is the secret
-				}
-			}
-			parts[i] = u.Redacted()
-		} else {
-			parts[i] = "<unparseable NATS URL>"
-		}
-	}
-	return strings.Join(parts, ",")
 }
