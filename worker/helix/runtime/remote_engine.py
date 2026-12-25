@@ -244,7 +244,6 @@ class RemoteEngine:
         self._fetch_allowed = asyncio.Event()
         self._fetch_allowed.set()
         self._running = False
-        self._run_task: asyncio.Task[Any] | None = None
         self._sub: nats.js.JetStreamContext.PullSubscription | None = None
 
     def register_workflow(
@@ -301,7 +300,6 @@ class RemoteEngine:
             raise RuntimeError("RemoteEngine not connected; use async with")
 
         self._running = True
-        self._run_task = asyncio.current_task()
         hb_task = asyncio.create_task(self._heartbeat_loop())
 
         try:
@@ -568,8 +566,11 @@ class RemoteEngine:
                         task_id,
                         attempt,
                     )
-                # asyncio.run cancels every task at once, so this may run before run()'s finally.
-                if nak_delay is None and self._run_task and self._run_task.cancelling():
+                # Only shutdown cancels a delivery, and asyncio.run cancels it along with run(),
+                # so this may come before run()'s finally. A handler that raised CancelledError
+                # by itself leaves cancelling() at zero.
+                current = asyncio.current_task()
+                if nak_delay is None and current and current.cancelling():
                     await self._stop_pulling()
                 await msg.nak(delay=nak_delay)
         except Exception:  # noqa: BLE001

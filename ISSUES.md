@@ -36,10 +36,13 @@
   was still subscribed (`UNSUB` only came from `nc.drain()`). The server redelivered to that
   request, and nothing read the message.
 - **Fix:** `RemoteEngine._stop_pulling` drops the pull subscription before the nak: at the top of
-  `run()`'s `finally`, and from a cancelled delivery while the run task is cancelling. The second
-  is needed because a delivery can nak before `run()` reaches its `finally`.
+  `run()`'s `finally`, and from a delivery that was itself cancelled. The second is needed because
+  a delivery can nak before `run()` reaches its `finally`. Do not test `run()`'s task for this:
+  Python 3.12's `wait_for` cancels that task on every fetch timeout, so its `cancelling()` is
+  briefly non-zero on an idle worker.
 - **Guard:** `test_graceful_restart_with_a_free_slot_redelivers_at_once` (real NATS and SIGTERM, so
-  Linux only) and `test_a_shutdown_nak_follows_the_unsubscribe_even_if_run_is_slow_to_cancel`.
+  Linux only), `test_a_shutdown_nak_follows_the_unsubscribe_even_if_run_is_slow_to_cancel` and
+  `test_a_fetch_timing_out_as_a_handler_raises_cancelled_does_not_stop_pulling`.
 - **Watch for:** `consumer_info` showing two new deliveries per worker restart, or a task idle for
   `ack_wait` after a rollout. Not covered, from reading the code only: SIGTERM landing inside a
   handler's synchronous code naks with an `ack_wait` delay, and a message delivered in the same
