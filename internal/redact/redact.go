@@ -59,9 +59,10 @@ func URLError(err error, rawURL string) error {
 
 // secrets returns the credential substrings of one URL without requiring it to parse.
 func secrets(raw string) []string {
+	// NATS and MinIO accept addresses without a scheme, which can still carry user:password@.
 	_, rest, ok := strings.Cut(raw, "://")
 	if !ok {
-		return nil
+		rest = raw
 	}
 	authority, tail := rest, ""
 	if i := strings.IndexAny(rest, "/?#"); i >= 0 {

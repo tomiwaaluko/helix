@@ -138,7 +138,11 @@ func (c *Client) Close() {
 func redactURL(servers string) string {
 	parts := strings.Split(servers, ",")
 	for i, part := range parts {
-		if u, err := url.Parse(strings.TrimSpace(part)); err == nil {
+		server := strings.TrimSpace(part)
+		if !strings.Contains(server, "://") {
+			server = "nats://" + server // nats.go assumes this; url.Parse would miss the userinfo
+		}
+		if u, err := url.Parse(server); err == nil {
 			if u.User != nil {
 				if _, hasPassword := u.User.Password(); !hasPassword {
 					u.User = url.User("xxxxx") // token auth: the username is the secret
