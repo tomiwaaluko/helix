@@ -228,6 +228,10 @@ def ingress_rules(cfg: Config) -> list[dict[str, Any]]:
 
 def cloud_init(cfg: Config) -> str:
     text = (HERE / "cloud-init.yaml").read_text()
+    for kind in ("service", "timer"):
+        unit = (HERE / "systemd" / f"helix-canary@.{kind}").read_text()
+        mark = f"__CANARY_{kind.upper()}_B64__"
+        text = text.replace(mark, base64.b64encode(unit.encode()).decode())
     return text.replace("__OPERATOR_CIDR__", cfg.operator_cidr).replace(
         "__PUBLIC_WEB__", "1" if cfg.public_web else "0"
     )
@@ -256,7 +260,9 @@ def oci_runner(cmd: Sequence[str]) -> Any:
         ["oci", *cmd], capture_output=True, text=True, check=False, env=env
     )
     if proc.returncode != 0:
-        raise PlanError(f"oci {' '.join(cmd[:5])} failed: {proc.stderr.strip()[:400]}")
+        # Untruncated: a ServiceError's "message" comes after long boilerplate, and apply() reads
+        # it to decide whether to try the next availability domain.
+        raise PlanError(f"oci {' '.join(cmd[:5])} failed: {proc.stderr.strip()}")
     return json.loads(proc.stdout) if proc.stdout.strip() else {}
 
 

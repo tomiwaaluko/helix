@@ -25,6 +25,28 @@
 
 ## Local sandbox
 
+### The hourly canary has no answer for a pack deployment (open: needs a decision)
+
+- **Date / session:** 2026-12-25, Claude Code (follow-ups to PR #36)
+- **Symptom:** `live --phases canary` fails on a pack stack, and the timer's unit now refuses to start the worker there.
+- **Root cause:** by design. A restored pack must stay exactly as restored, and the canary adds a run, a task and a `workers` row. SBX-06 does not say whether the deployment is a pack stack or a smoke stack; if it serves the demo pack, it has no hourly check.
+- **Fix:** none yet. Options:
+  - (a) Let a pack deployment take canary writes. `/runs` then shows labelled canary runs beside the demo data, the row counts stop matching the restore evidence, and the pack checks need to tell the two apart.
+  - (b) Run a second, smoke stack for the canary. Needs a second run lock and about twice the memory on a 12 GB VM, and it proves a different stack from the one the public sees.
+  - (c) Deploy the public side as a smoke stack. No demo pack.
+  - (d) No canary on a pack deployment: a read-only check instead (edge `GET /api/runs` and `/runs`). No writes, but it does not prove dispatch.
+- **Guard:** `test_a_pack_run_never_starts_the_canary_worker` keeps the current behaviour until one is chosen.
+- **Watch for:** a failed `helix-canary@<run id>` unit with "a pack run never starts the canary worker".
+
+### The hourly canary unit could never have passed, and every canary stop was a SIGKILL
+
+- **Date / session:** 2026-12-25, Claude Code (follow-ups to PR #36)
+- **Symptom:** the unit ran the verifier with no canary worker, so its run could not finish; nothing installed the unit. Separately, `docker stop` on the canary ended in exit 137.
+- **Root cause:** the worker is profile-gated and the unit never started it. PID 1 ignores SIGTERM without a handler, so the nak-on-shutdown path never ran. `ocisbx.py` also cut CLI errors at 400 characters, which can drop the "Out of host capacity" message the availability-domain retry matches on.
+- **Fix:** the unit starts the worker (`--no-deps`), checks and stops it; a local-images `up` may name only `canary`; cloud-init installs the units, disabled, and creates `/opt/helix`; `canary.py` takes the Ctrl-C path on SIGTERM; errors are no longer truncated.
+- **Guard:** `test_the_hourly_unit_starts_the_worker_checks_and_stops_it`, `test_sigterm_stops_the_worker_cleanly`, `test_cloud_init_installs_the_canary_units_without_enabling_them`, `test_runner_keeps_the_whole_error`. No CI job runs the unit under systemd.
+- **Watch for:** any new long-running container whose Python entrypoint has no SIGTERM handler.
+
 ### New base compose services broke the sandbox overlay without a git conflict
 
 - **Date / session:** 2026-12-25, Claude Code (merging master into PR #28)

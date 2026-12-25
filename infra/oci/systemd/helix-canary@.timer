@@ -1,4 +1,4 @@
-# SBX-06 template: hourly synthetic canary. Enable only after launch approval:
+# SBX-06: hourly synthetic canary, installed disabled. Enable only after launch approval:
 #   sudo systemctl enable --now helix-canary@<run id>.timer
 [Unit]
 Description=Hourly Helix sandbox synthetic canary

@@ -361,11 +361,29 @@ synthetic-only worker path; it is not a fixture refresh and it is not `deep_rese
 
 ### Hourly on the VM (SBX-06, not active)
 
-On the VM the same phase runs hourly from a systemd timer, against the deployment's own env
+On the VM the same phase can run hourly from a systemd timer, against the deployment's own env
 file, with zero provider cost (the worker has no provider code and the phase proves no model call
-was recorded). Templates are in `infra/oci/systemd/`; they are installed only as part of the
-approved SBX-06 launch. Canary runs stay visible in `/runs` with their label; they are never
-deleted or hidden, and they are never counted as workflow runs in any eval or report.
+was recorded). `infra/oci/systemd/helix-canary@.service` starts the canary worker, runs `live
+--phases canary` and stops the worker. It passes `--no-deps`, so a check never restarts a stopped
+service and hides an outage. cloud-init installs the service and its timer on a new VM and leaves
+them disabled. The instance name is the run id:
+
+```bash
+cd /opt/helix
+bash infra/sandbox/rehearse.sh --canary --keep      # smoke stack; also builds the canary image
+RUN=$(python3.12 infra/sandbox/verify.py run-status --field run_id)
+# rehearse.sh ends on the error path with the orchestrator stopped: bring it back.
+python3.12 infra/sandbox/verify.py compose --env-file infra/sandbox/.local/runs/$RUN/sandbox.env \
+  -- up -d --no-build --pull never --wait --wait-timeout 600
+sudo systemctl start helix-canary@$RUN.service       # one check now; journalctl -u for its output
+sudo systemctl enable --now helix-canary@$RUN.timer  # only after launch approval
+```
+
+cloud-init runs only at first boot. On a VM created before the units were added to it, copy them
+with `sudo install -m 0644 infra/oci/systemd/helix-canary@.* /etc/systemd/system/` and run
+`sudo systemctl daemon-reload`. A pack stack is refused (ISSUES.md, "The hourly canary has no
+answer for a pack deployment"). Canary runs stay visible in `/runs` with their label; they are
+never deleted or hidden, and they are never counted as workflow runs in any eval or report.
 
 ### Operator path (SBX-04)
 
@@ -380,7 +398,7 @@ MinIO is absent in lean mode (and its Docker Hub image no longer exists).
 
 ## Not done here
 
-Provisioning, public DNS, ACME and certificates from a real CA, installing the systemd units, a
+Provisioning, public DNS, ACME and certificates from a real CA, enabling the canary timer, a
 public listen address and Helm are out of scope. For the deployment
 step (SBX-06): mount the certbot `live/<name>` files at `/etc/helix-tls`, serve the ACME
 webroot from a separate location, and set the listen address, ports and origin in the env
