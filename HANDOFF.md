@@ -5,6 +5,38 @@
 
 ---
 
+## 2026-12-25 00:00 -05:00 — Claude Code (T3 sub-agent) → next session (SBX PR #28/#36: master merge, review fixes)
+
+**Shipped (#28, unmerged):** merged master through #33; orchestrator metrics listener off in the sandbox
+(it broke the five-listener audit); OCI tool capped at the Always Free 2 OCPU / 12 GB, `--region` on every
+CLI call, UFW replaced by an iptables chain, retries reuse the VCN/gateway/subnet; new `sandbox-pin` CI job.
+No OCI calls, no cloud resources.
+
+**Merge procedure for #28:** use "Create a merge commit". The demo pack is pinned to `8b7022d`, which a
+squash or rebase merge drops from master; `packtrust` then fails closed (reproduced in a scratch clone).
+If it gets squashed anyway, set `PACK_COMMIT` to the squashed master commit in an immediate follow-up PR.
+
+**Last commit / tree** (verbatim, taken before this entry was committed):
+```
+6820c69 Merge remote-tracking branch 'origin/master' into t3/implement-sbx02-sandbox
+On branch wk/pr28
+Your branch is ahead of 'origin/t3/implement-sbx02-sandbox' by 10 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Next:** merge #28's head into #36 (`t3/sbx04-canary`), check hosted CI and `sandbox-rehearsal` on both
+heads, then the maintainer reviews. Launching the VM still needs their approval.
+
+**Gotchas / not verified:**
+- A1 peak was 403 MiB of containers (2,174 MiB host) on the arm64 runner; the Python worker and
+  embedding models are unmeasured. A quiet demo may be reclaimed as idle.
+- The new firewall was tested in containers, not on an Oracle VM.
+- An `endpoint` set in `~/.oci/oci_cli_rc` still overrides `--region`.
+
+---
+
 ## 2026-12-24 18:00 -05:00 — Devin (T3 Code) → next session (S1.7 images: PR #29 + stacked PR #33)
 
 **Shipped (unmerged):**
