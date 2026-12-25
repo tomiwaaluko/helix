@@ -168,6 +168,12 @@ def test_dev_default_detector():
     cfg = clean_cfg()
     cfg["services"]["edge"]["environment"] = {"HELIX_API_TOKEN": "CHANGE_ME_x"}
     assert audit.find_dev_defaults(cfg)
+    for password in ("orchestrator-dev", "worker-dev", "helix-app-dev"):
+        cfg = clean_cfg()
+        cfg["services"]["edge"]["environment"] = {"S3_SECRET_KEY": password}
+        assert audit.find_dev_defaults(cfg), password
+        cfg["services"]["edge"]["environment"] = {"NATS_URL": f"nats://u:{password}@nats:4222"}
+        assert audit.find_dev_defaults(cfg), password
 
 
 def test_dev_default_detector_allows_helix_username():

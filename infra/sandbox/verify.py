@@ -179,7 +179,7 @@ def local_images_enabled(env_file: Path) -> bool:
     return audit.parse_env(env_file.read_text()).get("SANDBOX_LOCAL_IMAGES") == "1"
 
 
-LOCAL_SERVICES = frozenset(audit.EXPECTED_SERVICES | {"tlsgen", "verifier"})
+LOCAL_SERVICES = frozenset(audit.EXPECTED_SERVICES | {"tlsgen", "verifier", "canary"})
 ONE_OFF_SERVICES = frozenset({"tlsgen", "verifier"})
 # The only compose command shapes a local-images run may use: per subcommand, its flags (with
 # how many values each takes), whether positionals are required, and which names they may be.
@@ -2076,6 +2076,115 @@ def phase_error_path(ctx: Ctx) -> None:
         )
 
 
+# SBX-04 synthetic canary. The values are pinned to worker/helix/worker/canary.py by
+# test_canary_phase.py; the verifier image carries no worker code, so they are repeated here.
+CANARY_WORKFLOW = "sandbox_canary"
+CANARY_SUBMITTED_BY = "synthetic canary (no model, not a live workflow)"
+CANARY_TIMEOUT = 90.0
+
+
+def canary_probe(now: datetime) -> str:
+    return "canary-" + now.strftime("%Y%m%dT%H%M%SZ")
+
+
+def canary_result_errors(out: Any, probe: str) -> list[str]:
+    """Every way a completed canary output differs from the synthetic-only contract."""
+    if not isinstance(out, dict):
+        return [f"output is not an object: {type(out).__name__}"]
+    want = {
+        "synthetic": True,
+        "kind": CANARY_WORKFLOW,
+        "probe": probe,
+        "probe_sha256": hashlib.sha256(probe.encode()).hexdigest(),
+        "model_calls": 0,
+        "cost_usd": 0,
+    }
+    errors = [f"{k}={out.get(k)!r}, want {v!r}" for k, v in want.items() if out.get(k) != v]
+    extra = sorted(set(out) - set(want) - {"note"})
+    return errors + ([f"unexpected keys {extra}"] if extra else [])
+
+
+def phase_canary(ctx: Ctx) -> None:
+    cfg, rec, p = ctx.cfg, ctx.rec, "canary"
+    if not rec.check(p, "canary runs only on a smoke stack, never on a pack", ctx.mode == "smoke"):
+        return
+
+    def llm_rows() -> int:
+        return int(cfg.ch("SELECT count() AS n FROM llm_calls")["data"][0]["n"])
+
+    calls_before = llm_rows()
+    probe = canary_probe(datetime.now(UTC))
+    body = json.dumps(
+        {"workflow_name": CANARY_WORKFLOW, "input": {"probe": probe},
+         "submitted_by": CANARY_SUBMITTED_BY}
+    ).encode()  # fmt: skip
+    api = {"Authorization": f"Bearer {cfg.api_token}", "Content-Type": "application/json"}
+    created = ctx.client.plain(
+        "POST", "/api/v1/runs", host=f"127.0.0.1:{ORCH_HTTP_PORT}", port=ORCH_HTTP_PORT,
+        headers=api, body=body,
+    )  # fmt: skip
+    ok = created.status == 201
+    rec.check(p, "operator-side create of a labelled canary run", ok, f"status={created.status}")
+    if not ok:
+        return
+    run_id = str(created.json()["id"])
+
+    def finished() -> dict[str, Any]:
+        r = ctx.client.plain(
+            "GET", f"/api/v1/runs/{run_id}", host=f"127.0.0.1:{ORCH_HTTP_PORT}",
+            port=ORCH_HTTP_PORT, headers={"Authorization": api["Authorization"]},
+        )  # fmt: skip
+        d: dict[str, Any] = r.json()
+        if d.get("status") not in ("succeeded", "failed", "cancelled"):
+            raise SandboxError(f"run still {d.get('status')}")
+        return d
+
+    try:
+        detail = retry(finished, timeout=CANARY_TIMEOUT)
+    except Exception as e:
+        rec.check(p, "canary run reaches a terminal state", False, str(e)[:200])
+        return
+    rec.check(p, "canary run succeeded", detail.get("status") == "succeeded", detail.get("status"))
+    tasks = detail.get("tasks") or []
+    rec.check(
+        p,
+        "exactly one task, the synthetic root, succeeded",
+        len(tasks) == 1 and tasks[0].get("status") == "succeeded",
+        [t.get("status") for t in tasks],
+    )
+    out = json.loads(base64.b64decode(detail.get("output") or "") or b"null")
+    errs = canary_result_errors(out, probe)
+    rec.check(p, "output is the synthetic-only contract", not errs, "; ".join(errs[:3]))
+
+    listed = ctx.edge("GET", "/api/runs")
+    row = find_by(listed.json(), "id", run_id) if listed.status == 200 else None
+    rec.check(
+        p,
+        "visible through the read-only edge, labelled synthetic",
+        row is not None
+        and row.get("submitted_by") == CANARY_SUBMITTED_BY
+        and row.get("status") == "succeeded",
+        row and {k: row.get(k) for k in ("status", "submitted_by")},
+    )
+    via_edge = ctx.edge("GET", f"/api/runs/{run_id}")
+    edge_out = (
+        json.loads(base64.b64decode(via_edge.json().get("output") or "") or b"null")
+        if via_edge.status == 200
+        else None
+    )
+    rec.check(p, "edge detail shows the same synthetic output", edge_out == out)
+    page = ctx.edge("GET", "/runs")
+    rec.check(p, "/runs page serves", page.status == 200, f"status={page.status}")
+    calls_after = llm_rows()
+    rec.check(
+        p,
+        "no model call was recorded (llm_calls unchanged)",
+        calls_after == calls_before,
+        f"before={calls_before} after={calls_after}",
+    )
+    rec.out(f"CANARY run={run_id} probe={probe} status={detail.get('status')}")
+
+
 MAIN_PHASES: tuple[tuple[str, Callable[[Ctx], None]], ...] = (
     ("datastores", phase_datastores),
     ("isolation", phase_listeners),
@@ -2110,7 +2219,11 @@ def cmd_live(phases: str, manifest_path: Path) -> int:
             rec.check("pack", "a smoke run reads a smoke manifest", False, "pack or unreadable")
             return rec.finish(f"live {phases}")
     ctx = Ctx(cfg, rec, Client(cfg, CA_PATH), manifest, restore=restore, mode=mode)
-    selected = MAIN_PHASES if phases == "main" else (("error-path", phase_error_path),)
+    selected = {
+        "main": MAIN_PHASES,
+        "canary": (("canary", phase_canary),),
+        "error-path": (("error-path", phase_error_path),),
+    }[phases]
     for name, fn in selected:
         try:
             fn(ctx)
@@ -2168,7 +2281,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--seed-dir", default=SEED_DIR)
     s.add_argument("--migrations", default=MIGRATIONS_DIR)
     s = sub.add_parser("live")
-    s.add_argument("--phases", choices=("main", "error-path"), default="main")
+    s.add_argument("--phases", choices=("main", "canary", "error-path"), default="main")
     s.add_argument("--manifest", default=f"{SEED_DIR}/manifest.json")
     return ap
 

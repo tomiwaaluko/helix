@@ -289,6 +289,16 @@ def test_the_expected_service_map_is_every_service_of_both_compose_files():
     assert names == set(audit.ALL_SERVICES)
 
 
+def test_the_rehearsal_checks_every_pulled_compose_image():
+    root = HERE.parent.parent
+    workflow = (root / ".github" / "workflows" / "sandbox-rehearsal.yml").read_text()
+    listed = set(re.findall(r'[^\s"=]+', workflow))
+    for path in (HERE.parent / "compose" / "docker-compose.yml", HERE / "compose.sandbox.yml"):
+        for image in re.findall(r"^\s+image:\s*(\S+)", path.read_text(), re.MULTILINE):
+            if not image.startswith("helix-sandbox/"):  # built by the rehearsal, never pulled
+                assert image in listed, image
+
+
 def test_a_good_effective_config_lets_the_call_through(monkeypatch, env_files):
     fake = patch(monkeypatch)
     verify.run_compose(env_files(True), UP)

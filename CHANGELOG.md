@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Sandbox follow-ups from the PR #28 merge review.** The dev-default audit now also rejects the
+  NATS and MinIO passwords added by the Helm hardening change, and the rehearsal's image
+  availability step checks the pinned Chainguard MinIO images (a test keeps the list in step with
+  the compose files).
+- **Synthetic canary (SBX-04).** A separate synthetic-only worker path, `sandbox_canary`
+  (`worker/helix/worker/canary.py`), and `verify.py live --phases canary`: an operator-side
+  `POST /api/v1/runs` on loopback, a labelled run (`submitted_by` "synthetic canary (no model,
+  not a live workflow)") that must succeed with the synthetic output contract, appear through the
+  read-only edge, and leave `llm_calls` unchanged. Its image holds only the 16 runtime files it
+  needs; `rehearse.sh --canary` runs it on smoke stacks only. Hourly systemd templates for the VM
+  are in `infra/oci/systemd/` (not installed). No API, schema or proto change.
 - **Sandbox review fixes (PR #28).** `ocisbx.py` now enforces 2 OCPU and 12 GB, the current
   Always Free A1 allowance (it allowed 4 and 24, which can bill), passes `--region` with the
   validated home region on every `oci` call and drops `OCI_CLI_ENDPOINT`, and reuses the tagged

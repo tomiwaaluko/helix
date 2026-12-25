@@ -14,6 +14,9 @@
 #                                                  stack. SHA is the full id of the reviewed commit
 #                                                  whose tree the pack must equal byte for byte.
 #                                                  Implies --local-images.
+#   bash infra/sandbox/rehearse.sh --canary        also start the synthetic canary worker
+#                                                  (SBX-04) and check one labelled canary run
+#                                                  end to end; smoke runs only, never a pack
 #
 # Needs Docker Desktop with Linux containers, Python 3.12 and bash. Nothing is published
 # to the host, no host networking is used and no cloud or external endpoint is touched.
@@ -37,6 +40,7 @@ RUN_ARG=""
 LOCAL_IMAGES=0
 PACK=""
 PACK_COMMIT=""
+CANARY=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --keep) KEEP=1 ;;
@@ -45,8 +49,9 @@ while [ "$#" -gt 0 ]; do
     --local-images) LOCAL_IMAGES=1 ;;
     --pack) shift; PACK="${1:-}" ;;
     --pack-commit) shift; PACK_COMMIT="${1:-}" ;;
+    --canary) CANARY=1 ;;
     *)
-      echo "usage: rehearse.sh [--keep | --down [--run ID]] [--local-images]"            "[--pack NAME --pack-commit SHA]" >&2
+      echo "usage: rehearse.sh [--keep | --down [--run ID]] [--local-images]"            "[--pack NAME --pack-commit SHA] [--canary]" >&2
       exit 2
       ;;
   esac
@@ -58,6 +63,10 @@ if [ -n "$PACK" ] || [ -n "$PACK_COMMIT" ]; then
     exit 2
   fi
   LOCAL_IMAGES=1
+fi
+if [ "$CANARY" = 1 ] && [ -n "$PACK" ]; then
+  echo "--canary runs only on the smoke stack: a pack restore must stay exactly as restored" >&2
+  exit 2
 fi
 
 if [ "$DOWN" = 1 ]; then
@@ -140,6 +149,12 @@ fi
 sbx run --rm -T --no-deps verifier seed | tee -a "$LOG"
 "${VERIFY[@]}" host-audit --env-file "$ENV_FILE" --baseline "$RUN_DIR/host-ports.before.json" | tee -a "$LOG"
 sbx run --rm -T --no-deps verifier live --phases main | tee -a "$LOG"
+if [ "$CANARY" = 1 ]; then
+  # The same up as the stack's (no build and no pull in a local-images run), canary profile on.
+  sbx --profile canary "${UP[@]}"
+  sbx run --rm -T --no-deps verifier live --phases canary | tee -a "$LOG"
+  sbx stop canary
+fi
 sbx stop orchestrator
 sbx run --rm -T --no-deps verifier live --phases error-path | tee -a "$LOG"
 

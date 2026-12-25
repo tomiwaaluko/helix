@@ -9,6 +9,23 @@
 !gen/
 !migrations/
 !web/
+# The canary worker (SBX-04): these files only, never the rest of the worker.
+!worker/helix/__init__.py
+!worker/helix/decorators.py
+!worker/helix/types.py
+!worker/helix/logging.py
+!worker/helix/otel.py
+!worker/helix/runtime/__init__.py
+!worker/helix/runtime/context.py
+!worker/helix/runtime/idempotency.py
+!worker/helix/runtime/remote_engine.py
+!worker/helix/v1/__init__.py
+!worker/helix/v1/types_pb2.py
+!worker/helix/v1/types_pb2_grpc.py
+!worker/helix/v1/orchestrator_pb2.py
+!worker/helix/v1/orchestrator_pb2_grpc.py
+!worker/helix/worker/__init__.py
+!worker/helix/worker/canary.py
 
 web/node_modules
 web/.next

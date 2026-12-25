@@ -41,3 +41,24 @@ FROM python:3.12-slim-bookworm AS verifier
 RUN apt-get update \
     && apt-get install -y --no-install-recommends postgresql-client \
     && rm -rf /var/lib/apt/lists/*
+
+# SBX-04 synthetic canary worker: only the remote-engine runtime and the canary module, with
+# grpcio, nats-py and protobuf. No model, retrieval or embedding code is in the image, so the
+# canary cannot reach a provider even by mistake (the import check below fails the build if a
+# copied module needs anything else).
+FROM python:3.12-slim-bookworm AS canary
+RUN pip install --no-cache-dir grpcio==1.81.1 protobuf==6.33.5 nats-py==2.17.0 \
+    && useradd -u 10002 -M -s /usr/sbin/nologin canary
+WORKDIR /app
+COPY worker/helix/__init__.py worker/helix/decorators.py worker/helix/types.py \
+     worker/helix/logging.py worker/helix/otel.py ./helix/
+COPY worker/helix/runtime/__init__.py worker/helix/runtime/context.py \
+     worker/helix/runtime/idempotency.py worker/helix/runtime/remote_engine.py ./helix/runtime/
+COPY worker/helix/v1/__init__.py worker/helix/v1/types_pb2.py worker/helix/v1/types_pb2_grpc.py \
+     worker/helix/v1/orchestrator_pb2.py worker/helix/v1/orchestrator_pb2_grpc.py ./helix/v1/
+COPY worker/helix/worker/__init__.py worker/helix/worker/canary.py ./helix/worker/
+ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN python -c "import helix.worker.canary, helix.runtime.remote_engine"
+USER canary
+WORKDIR /tmp
+ENTRYPOINT ["python", "-m", "helix.worker.canary"]

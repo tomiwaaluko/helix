@@ -193,6 +193,29 @@ services:
       timeout: 5s
       retries: 10
 
+  # SBX-04 synthetic canary worker: registers only `sandbox_canary` (no model, corpus or
+  # retrieval code in its image) and joins the ns namespace to reach the orchestrator's
+  # loopback gRPC port. Profile-gated: only `rehearse.sh --canary` and the operator's canary
+  # timer start it, never a pack run.
+  canary:
+    labels: *run-label
+    profiles: ["canary"]
+    image: helix-sandbox/canary:rehearsal
+    build:
+      context: .
+      dockerfile: infra/sandbox/Dockerfile
+      target: canary
+    network_mode: service:ns
+    depends_on:
+      ns: {condition: service_started}
+      orchestrator: {condition: service_healthy}
+    environment:
+      ORCHESTRATOR_GRPC: grpc://127.0.0.1:50051
+      NATS_URL: nats://${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}@nats:4222
+    read_only: true
+    tmpfs: ["/tmp"]
+    <<: *hardened
+
   tlsgen:
     labels: *run-label
     profiles: ["tools"]

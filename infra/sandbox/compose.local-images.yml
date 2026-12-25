@@ -24,3 +24,6 @@ services:
   verifier:
     pull_policy: never
     build: !reset null
+  canary:
+    pull_policy: never
+    build: !reset null

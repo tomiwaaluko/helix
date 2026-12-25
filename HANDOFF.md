@@ -5,6 +5,34 @@
 
 ---
 
+## 2026-12-25 04:39 EST — Claude Code → next session (#36 retargeted to master)
+
+**Last commit:** `b80b017`. **Task position:** #26 to #38 are on master except #36 (SBX-04, this branch) and #30 (S5 plan, waiting for Tomiwa's approval).
+
+**Shipped:** #28 merged with a merge commit (`4831c5b`). This branch merges that master; the service list in `audit.py` and HANDOFF conflicted. `b80b017` fixes two low findings from the #28 merge review (dev-default audit, rehearsal image list).
+
+**Next:** CI, Codex and an independent check of this head, then squash merge #36 and verify master. **Follow-ups:** copy the Chainguard MinIO images into GHCR; #36's canary timer cannot work as written (before SBX-06); the chart's `deep_research`/`research` pool mismatch (ISSUES.md).
+
+**Open questions:** #30 approval; OCI region, API key and SBX-06 launch approval. **Gotcha:** two TLS tests in `test_verify.py` fail on local Python 3.14 and pass in CI (3.12).
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b80b017 fix(sandbox): audit the new dev passwords and check the pinned MinIO images
+On branch captain/pr36-merge
+Your branch is ahead of 'origin/t3/sbx04-canary' by 9 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+## 2026-12-25 00:10 -05:00 — Claude Code (T3 sub-agent) → next session (#36 now holds #28's fixes)
+
+Merged #28 (`55448b1`) into `t3/sbx04-canary` as `52f159c`; only CHANGELOG/HANDOFF conflicted. #36 adds no
+`oci` CLI call, so the `--region` fix needs nothing extra there. `git status` was clean after the merge.
+Local: sandbox 1042 passed, 2 skipped; `verify.py static` 32/0; OCI 34; `infra/docker` static 114; canary 9,
+ruff and mypy clean. **Next:** hosted CI and `sandbox-rehearsal` on both heads. Merge #28 with a merge commit.
+
 ## 2026-12-25 04:00 EST — Claude Code → next session (PR #28: master merge after #37)
 
 **Shipped:** #38 (graceful-restart redelivery) and #37 (Helm chart hardening, with the Chainguard MinIO image the maintainer accepted) are on master. This commit merges master into #28 and profile-gates #37's two new compose services in the sandbox overlay.
@@ -106,6 +134,18 @@ heads, then the maintainer reviews. Launching the VM still needs their approval.
 - An `endpoint` set in `~/.oci/oci_cli_rc` still overrides `--region`.
 
 ---
+
+## 2026-12-24 — Devin (T3 sub-agent) → captain (SBX-04 synthetic canary; PR #36, stacked on #28)
+
+**Timestamp:** 2026-12-24 18:30 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+0e7414d Merge branch 't3/implement-sbx02-sandbox' into t3/sbx04-canary
+```
+```
+On branch t3/sbx04-canary
+Your branch is ahead of 'origin/t3/sbx04-canary' by 3 commits.
 
 **Current task:** bug found in review of PR 34 fixed on this branch; PR against `master`, not merged.
 
@@ -213,6 +253,32 @@ Your branch is ahead of 'origin/t3/worker-model-policy' by 3 commits.
 
 nothing to commit, working tree clean
 ```
+
+**Current task:** SBX-04 from the offline brief (a canary visible in /runs must be a
+synthetic-only worker path, never presented as a live workflow). It needed no public API, schema
+or proto change, so it is implemented rather than planned.
+
+**What shipped:** `worker/helix/worker/canary.py` (`sandbox_canary`, one `probe` input, labelled
+pure output, stock `RemoteEngine`); a `canary` image with only the 16 runtime files and pinned
+grpcio 1.81.1 / protobuf 6.33.5 / nats-py 2.17.0; a profile-gated `canary` service in the `ns`
+namespace; `verify.py live --phases canary`; `rehearse.sh --canary` (refused with `--pack`);
+systemd hourly templates in `infra/oci/systemd/` (not installed).
+
+**Evidence (run 51683973906 at 29df85c, amd64 and arm64):** `live canary: 9 passed, 0 failed` on
+both; e.g. `CANARY run=ece8bcda-009c-4271-bae6-378cb146f22b probe=canary-20261224T231454Z
+status=succeeded`; edge row `submitted_by` = "synthetic canary (no model, not a live workflow)";
+`llm_calls` 1 before and 1 after; smoke 169 PASS, both restores still 172 PASS with the same
+`restore_expect` digest; canary worker peak 22 MiB, image 145 MiB (amd64) / 169 MiB (arm64).
+Daemon-free 1,067 passed, 2 skipped; worker `tests/test_canary.py` 9 passed (CI python job green).
+
+**What's next:** review #28 then #36; the hourly timer installs only with the SBX-06 launch.
+
+**Open questions / gotchas:**
+- Canary runs add a `workers` row and a run; they are never deleted, so `/runs` on a long-lived
+  VM accumulates one labelled row per hour. Retention is an owner decision.
+- The `/runs` HTML is client-rendered, so the label check is on `GET /api/runs` through the edge.
+
+---
 
 **Current task:** second round of review findings on PR 34 addressed, PR open (not merged).
 
