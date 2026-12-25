@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Sandbox follow-ups from the PR #28 merge review.** The dev-default audit now also rejects the
+  NATS and MinIO passwords added by the Helm hardening change, and the rehearsal's image
+  availability step checks the pinned Chainguard MinIO images (a test keeps the list in step with
+  the compose files).
 - **Synthetic canary (SBX-04).** A separate synthetic-only worker path, `sandbox_canary`
   (`worker/helix/worker/canary.py`), and `verify.py live --phases canary`: an operator-side
   `POST /api/v1/runs` on loopback, a labelled run (`submitted_by` "synthetic canary (no model,

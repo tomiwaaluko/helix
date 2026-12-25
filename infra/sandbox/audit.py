@@ -29,7 +29,9 @@ REQUIRED_SETTINGS = (
 )
 RUN_LABEL = "io.helix.sandbox.run"
 RUN_ID_RE = re.compile(r"^[0-9a-f]{12}$")
-DEV_DEFAULTS = frozenset({"helix", "helixhelix", "dev-token"})
+DEV_DEFAULTS = frozenset(
+    {"helix", "helixhelix", "dev-token", "orchestrator-dev", "worker-dev", "helix-app-dev"}
+)
 EXPECTED_SERVICES = frozenset(
     {"postgres", "clickhouse", "nats", "ns", "edge", "web", "orchestrator"}
 )
@@ -212,6 +214,7 @@ _SECRET_KEY = re.compile(r"(PASSWORD|TOKEN|SECRET|PASS|KEY)$", re.I)
 _DEV_PATTERNS = (
     re.compile(r"dev-token"),
     re.compile(r"helixhelix"),
+    re.compile(r"(orchestrator|worker|helix-app)-dev\b"),
     re.compile(r"://helix:helix(@|:)"),
     re.compile(r"CHANGE_ME"),
     re.compile(r"(password|token|auth)[=:]\s*(helix|helixhelix)\b", re.I),

@@ -257,7 +257,7 @@ verifier runs) and accepts only the supported command shapes: `up -d --no-build 
 option. Everything else (`build`, `pull`, `create`, `start`, `-f`, `--pull=always`, a repeated
 `--pull`, an entrypoint override...) is refused before any process starts, and before an `up` or
 `run` the wrapper renders the effective config and requires that the render exits 0, parses, and
-holds the complete service map (all twelve services of the two compose files, no more, no fewer),
+holds the complete service map (every service of the two compose files, no more, no fewer),
 each with `pull_policy: never` and no `build`. A failed render with parseable output, an empty
 `{}` or a partial map never authorises a start; `image-check` demands the nine services a
 rehearsal starts.
