@@ -86,18 +86,21 @@ interface, so the web image listens on `0.0.0.0` inside the container and the Go
 container). Exposure is then decided on the host side: **always publish on `127.0.0.1`.**
 
 Put the services on one user-defined network so the dashboard reaches the orchestrator by name,
-and keep every published port on loopback. Set the variables first without echoing the token
+and keep every published port on loopback. Set the variables first without echoing the tokens
 (use real values for your own Postgres and NATS, which must also be reachable on the network,
 for example with `docker network connect helix-local <container>`):
 
 ```bash
 read -rs HELIX_API_TOKEN && export HELIX_API_TOKEN
+# A second, separate secret. The orchestrator refuses to start on a non-loopback BIND_ADDR without
+# it, and any worker you point at this orchestrator must present the same value.
+read -rs HELIX_GRPC_TOKEN && export HELIX_GRPC_TOKEN
 export DATABASE_URL='postgres://USER:PASSWORD@postgres-host:5432/helix?sslmode=disable'
 export NATS_URL='nats://nats-host:4222'
 
 docker network create helix-local
 
-docker run -d --name helix-orchestrator --network helix-local   -p 127.0.0.1:8080:8080 -p 127.0.0.1:50051:50051 -e BIND_ADDR=0.0.0.0   -e HELIX_API_TOKEN="$HELIX_API_TOKEN" -e DATABASE_URL="$DATABASE_URL" -e NATS_URL="$NATS_URL"   helix-orchestrator:local
+docker run -d --name helix-orchestrator --network helix-local   -p 127.0.0.1:8080:8080 -p 127.0.0.1:50051:50051 -e BIND_ADDR=0.0.0.0   -e HELIX_API_TOKEN="$HELIX_API_TOKEN" -e HELIX_GRPC_TOKEN="$HELIX_GRPC_TOKEN" -e DATABASE_URL="$DATABASE_URL" -e NATS_URL="$NATS_URL"   helix-orchestrator:local
 
 docker run -d --name helix-web --network helix-local -p 127.0.0.1:3000:3000   -e ORCHESTRATOR_URL=http://helix-orchestrator:8080 -e HELIX_API_TOKEN="$HELIX_API_TOKEN"   helix-web:local
 
