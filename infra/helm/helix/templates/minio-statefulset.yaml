@@ -23,7 +23,7 @@ spec:
         {{- toYaml .Values.minio.podSecurityContext | nindent 8 }}
       {{- if and .Values.fixVolumeOwnership .Values.minio.podSecurityContext.runAsUser }}
       initContainers:
-        # The server image has no shell; the pinned mc image does.
+        # Runs from the pinned mc image, so the fix does not depend on the server image's tools.
         {{- include "helix.fixOwnership" (dict "image" .Values.minio.mcImage "pullPolicy" .Values.minio.pullPolicy "context" .Values.minio.podSecurityContext "volume" "data" "path" "/data") | nindent 8 }}
       {{- end }}
       containers:
