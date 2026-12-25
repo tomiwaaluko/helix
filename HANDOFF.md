@@ -5,6 +5,47 @@
 
 ---
 
+## 2026-12-25 18:51 -0500 ? Codex CLI ? next session (first tagged release)
+
+**Task plan position:** First release published. The Helm defaults switch is on
+`codex/helm-release-0.2.0` for PR checks.
+
+**Shipped:** Published `v0.2.0` at `d1c9030`; all four tag workflows passed.
+Verified anonymous GHCR manifests for orchestrator, collector and web on amd64
+and arm64, and worker on amd64. The maintainer approved the S5 plan in #30,
+which was moved out of draft. Use Codex models for subagents until the
+maintainer changes that preference.
+
+**Verification:** Helm lint and both renders, Go tests, 127 web tests, and
+holdout integrity passed. Local Windows Python 3.14 reproduced the four
+known worker test failures and two mypy errors in ISSUES.md. The tagged
+commit's full Linux CI passed on master.
+
+**Next:** Land the Helm defaults PR after its checks. The tagged checkout
+needs explicit chart overrides to use the semver images.
+
+**Open:** OCI home region, API signing credentials configured in the CLI,
+and launch approval. Existing clusters should read the Helm backlog note
+before switching worker pools.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+d1c9030 Mirror the MinIO images to GHCR, default the chart to images that exist, fix the REST run pool (#39)
+On branch codex/helm-release-0.2.0
+Your branch is up to date with 'origin/master'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   infra/helm/README.md
+	modified:   infra/helm/helix/values.yaml
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
 ## 2026-12-25 06:35 EST — Claude Code (T3 sub-agent) → next session (PR #39 review fixes)
 
 **Last commit:** `181da83`. **Task position:** PR #39 on `t3/mirror-minio-followups` has the five

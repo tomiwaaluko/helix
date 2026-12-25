@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Helm now defaults to the published 0.2.0 orchestrator, collector and worker images.
+
 - **MinIO mirror, installable chart defaults, REST pool fix.** The two pinned Chainguard MinIO
   images are copied unchanged into `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client`
   (`mirror-images.yml`, AGPLv3 notice in `infra/mirror/`), and chart, compose and rehearsal pull
