@@ -174,6 +174,8 @@ spec:
         - name: worker-finetune
           image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
           imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          # Training creates a relative checkpoints/, and the image's own directory is read-only here.
+          workingDir: /tmp
           securityContext:
             {{- toYaml .Values.worker.securityContext | nindent 12 }}
           args:

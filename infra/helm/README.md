@@ -202,7 +202,8 @@ Read this before you run `helm upgrade` on a release installed before this chang
    the non-root server cannot run initdb on a mount root it does not own. An existing release
    has its data at the volume root, so set `--set postgresql.pgdataSubdir=""`. If you forget, the
    `check-pgdata` init container stops the pod with a message; it never creates an empty
-   cluster on top of your data.
+   cluster on top of your data. To recover, upgrade again with the flag, then delete the stuck
+   pod (`kubectl delete pod <release>-postgresql-0`): the StatefulSet does not replace it itself.
 2. **File ownership.** The datastores now run as non-root uids: Postgres 999, ClickHouse 101,
    Redis 999, NATS/MinIO/Qdrant 1000. NATS, MinIO and Qdrant used to run as root, and `fsGroup`
    changes only the group (hostPath and local-path volumes ignore it altogether), so their new

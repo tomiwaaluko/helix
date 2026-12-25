@@ -17,6 +17,8 @@ spec:
       labels:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: minio
+      annotations:
+        {{- include "helix.secretChecksum" . | nindent 8 }}
     spec:
       automountServiceAccountToken: false
       securityContext:

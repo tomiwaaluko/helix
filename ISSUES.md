@@ -25,6 +25,22 @@
 
 ## Helm chart
 
+### Finetune training failed on the read-only root filesystem
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** `OSError: [Errno 30] Read-only file system: 'checkpoints'` from `model.fit`; `finetune_job` is at-most-once, so it is not retried.
+- **Root cause:** `sentence-transformers` creates a relative `checkpoints/`, and the image's `WORKDIR` is read-only under `readOnlyRootFilesystem`.
+- **Fix:** `workingDir: /tmp` on the `worker-finetune` container.
+- **Guard:** the `helm-lint` job checks the rendered `workingDir`. No job trains inside the chart.
+- **Watch for:** the kind jobs disable the app pods, so a green run says nothing about what the workers can write.
+
+### Open: REST runs go to a pool the chart's worker does not listen on
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** a `deep_research` run created over REST stays pending.
+- **Root cause:** `internal/api/handler.go` publishes to a pool named after the workflow (`deep_research`); the chart and `make worker` run pool `research`. It predates this chart.
+- **Fix:** not fixed yet.
+
 ### A ":" in the MinIO root password broke the setup Job
 
 - **Date / session:** 2026-12-25, Claude Code (T3 Code), from a Codex review of PR #37

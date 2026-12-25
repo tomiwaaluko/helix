@@ -12,6 +12,7 @@ on:
       - "infra/helm/**"
       - "infra/compose/**"
       - "internal/dispatch/**"
+      - "worker/helix/runtime/remote_engine.py"
       - "worker/helix/tools/blob.py"
       - "worker/helix/tools/redis_conn.py"
       - ".github/workflows/helm-lint.yml"
@@ -20,6 +21,7 @@ on:
       - "infra/helm/**"
       - "infra/compose/**"
       - "internal/dispatch/**"
+      - "worker/helix/runtime/remote_engine.py"
       - "worker/helix/tools/blob.py"
       - "worker/helix/tools/redis_conn.py"
       - ".github/workflows/helm-lint.yml"
@@ -104,6 +106,10 @@ jobs:
           [ "$(helm template helix infra/helm/helix --set fixVolumeOwnership=false | grep -c -- '- name: fix-ownership' || true)" -eq 0 ]
           # Worker /tmp is capped.
           [ "$(echo "$out" | grep -c 'sizeLimit: 10Gi')" -eq 2 ]
+          # Training writes relative to the working directory, which must be writable.
+          [ "$(echo "$out" | grep -c 'workingDir: /tmp')" -eq 1 ]
+          # MinIO restarts when its root password changes.
+          helm template helix infra/helm/helix --show-only templates/minio-statefulset.yaml | grep -q 'checksum/secrets:'
           # S1.6: worker data claim and finetune models claim.
           data=$(helm template helix infra/helm/helix --set worker.data.existingClaim=helix-data \
             --set worker.finetune.models.existingClaim=helix-models)
