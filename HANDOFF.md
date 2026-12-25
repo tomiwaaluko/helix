@@ -5,6 +5,36 @@
 
 ---
 
+## 2026-12-25 06:57 EST — Claude Code (T3 captain) → next session (merge round closed)
+
+**Last commit:** `d1c9030`. **Task position:** #26 to #29 and #31 to #40 are merged. All six
+`master` runs on `d1c9030` passed (ci, images, worker-image, holdout-guard, helm-lint,
+mirror-images). Besides this entry's own PR, only the draft #30 plan is open.
+
+**Next, all waiting on the maintainer:** approve or reject the #30 S5 plan; OCI home region, API key
+and SBX-06 launch approval; canary retention; what the hourly canary should check on a pack
+deployment; push the first `v*` tag, then move the chart tags to it.
+
+**Before upgrading a live cluster:** purge or skip queued REST runs (`infra/helm/README.md`).
+
+**Open:** cancelled queued runs still execute, and no NATS user can purge or delete consumers, so
+rollback steps 4 and 5 are refused (both in ISSUES.md). From the #40 review, not logged elsewhere:
+a stop during a CPU-busy handler skips the immediate nak (try `loop.add_signal_handler`); an enabled
+`helix-canary@<run>.timer` fails hourly after `rehearse.sh --down`; a timeout may leave the one-off
+verifier running; the unit ignores the run lock.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+d1c9030 Mirror the MinIO images to GHCR, default the chart to images that exist, fix the REST run pool (#39)
+On branch captain/handoff-after-39
+Your branch is up to date with 'origin/master'.
+
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-25 06:35 EST — Claude Code (T3 sub-agent) → next session (PR #39 review fixes)
 
 **Last commit:** `181da83`. **Task position:** PR #39 on `t3/mirror-minio-followups` has the five
