@@ -6,17 +6,25 @@
   up to `HELIX_NATS_MAX_DELIVER` (5) with `HELIX_NATS_ACK_WAIT_S` (30). `finetune_job` is instead
   **at-most-once**: acked before it runs, so a crash or restart leaves it unfinished, with no
   automatic retry until leases exist. A failed report is retried on its own and never re-runs the
-  handler: `UNAVAILABLE`, `DEADLINE_EXCEEDED` and auth codes back off (up to 30s) indefinitely, auth
-  failures also pause fetching; `INTERNAL`, `UNKNOWN`, `ABORTED` and `CANCELLED` give up after 5
-  failures. Those, and an oversized result, are resent once as `failed`; if that or any other code
-  is rejected the message is dropped, leaving the task unfinished. A lost `finetune_job` result is
-  logged (`UNREPORTED at-most-once result`) to reconcile by hand; durable recovery is S5.2.
+  handler. Outage and auth codes (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `UNKNOWN`,
+  `ABORTED`, `CANCELLED`) back off (up to 30s) without limit, so an orchestrator or Postgres outage
+  costs no result and no redelivery; auth failures also pause fetching. Only a rejected result
+  (`INVALID_ARGUMENT`, or `RESOURCE_EXHAUSTED` when oversized) is resent once as `failed`; if that
+  or any other code is rejected the message is dropped, leaving the task unfinished. A lost
+  `finetune_job` result is logged (`UNREPORTED at-most-once result`) to reconcile by hand; durable
+  recovery is S5.2. A stalled Redis no longer stops the keepalive: each Redis call for a delivery
+  is abandoned after a sixth of `ack_wait`.
+  **Orchestrator change:** `CompleteTask` store errors are no longer all `INTERNAL`: an unknown task
+  is `NOT_FOUND`, a Postgres data error `INVALID_ARGUMENT`, anything else `UNAVAILABLE`. Upgrade the
+  orchestrator with or before the workers: a new worker retries an old orchestrator's `INTERNAL`
+  without limit.
   The Helm worker Deployments now use the `Recreate` strategy. Upgrade: **stop old workers before starting new ones.** The new consumer
   resumes after the old `worker-{pool}` ack floor, then deletes that consumer.
   **Rollback warning:** a pre-S5.1 worker recreates `worker-{pool}` and replays the pool's whole
-  history. Stop or drain before rolling back; the next new worker deletes that consumer.
+  history. Drain, stop the workers and purge the pool's subject first: see "Rolling back the
+  workers" in `infra/helm/README.md`.
   Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history,
-  `finetune_job` included. No proto, schema or orchestrator change.
+  `finetune_job` included. No proto or schema change.
 - **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
   `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
   task publishes and completions, task queue depth per consumer, and collector rows written,

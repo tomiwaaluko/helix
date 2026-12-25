@@ -94,7 +94,9 @@ Workers are killable at any point. The message is acked only after `CompleteTask
 
 `finetune_job` is the exception: it is acked before it runs (at-most-once), because a re-run would overwrite its artifact. A killed job is not retried until task leases exist. A result it cannot report is logged as `UNREPORTED at-most-once result` to reconcile by hand; durable recovery is S5.2.
 
-A failed report never re-runs the handler. `UNAVAILABLE` and `DEADLINE_EXCEEDED` retry with backoff capped at 30s; `UNAUTHENTICATED` and `PERMISSION_DENIED` do the same and pause fetching. `INTERNAL`, `UNKNOWN`, `ABORTED` and `CANCELLED` are retried 5 times. After that, or on `RESOURCE_EXHAUSTED`, the result is resent once as a small `failed` one. If that is rejected, or on any other code, the message is dropped and the task stays unfinished. Only a shutdown with an unreported result hands the task back to run again.
+A failed report never re-runs the handler. `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `UNKNOWN`, `ABORTED` and `CANCELLED` retry without limit, with backoff capped at 30s; `UNAUTHENTICATED` and `PERMISSION_DENIED` do the same and pause fetching. The delivery stays in progress meanwhile, so an outage of any length uses no redelivery; each held result occupies one of the worker's concurrency slots. On `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED` the result is resent once as a small `failed` one. If that is rejected, or on any other code, the message is dropped and the task stays unfinished.
+
+The result is held only in the worker's memory. A shutdown with an unreported result hands the task back to run again, which uses one of its `max_deliver` deliveries: on the last one the task stays unfinished. A killed worker loses the result, and NATS redelivers the task as above.
 
 Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history on re-creation.
 
