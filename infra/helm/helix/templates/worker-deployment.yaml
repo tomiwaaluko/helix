@@ -9,6 +9,8 @@ metadata:
     app.kubernetes.io/component: worker
 spec:
   replicas: {{ .Values.worker.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "helix.selectorLabels" . | nindent 6 }}
@@ -99,6 +101,8 @@ metadata:
     app.kubernetes.io/component: worker-finetune
 spec:
   replicas: {{ .Values.worker.finetune.replicaCount }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "helix.selectorLabels" . | nindent 6 }}

@@ -5,6 +5,49 @@
 
 ---
 
+## 2026-12-25 — Claude Code → next session (PR 34: Redis stall, outage-loses-result, master merges)
+
+**Timestamp:** 2026-12-25 00:01 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; the local
+branch `t3/nats-ack-redis-timeout` is pushed to `s5.1-nats-ack-after-report`):
+```
+9004937 Merge origin/master (PRs #29 and #33, container images)
+```
+```
+On branch t3/nats-ack-redis-timeout
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings on PR 34 addressed, `@codex review` requested, PR open (not merged).
+
+**What shipped:** master merged three times (#32, #35, #29/#33); every Redis call for a delivery has
+an `ack_wait/6` deadline; `CompleteTask` store errors are `NOT_FOUND` / `INVALID_ARGUMENT` /
+`UNAVAILABLE` instead of `INTERNAL`, and the worker retries outage codes without limit; rollback
+runbook in `infra/helm/README.md`.
+
+**What's next / open:** unreported results live only in worker memory (S5.2). A deterministic store
+error outside SQLSTATE class 22 now retries for good and holds a slot. The worker's heartbeat loop
+ends for good if the Heartbeat stream errors (already so on master, not touched).
+
+**Gotchas:** `pyproject.toml` silences mypy for `remote_engine` and `worker/__main__`. Plain `go test` skips the store
+integration tests; run `make test-store` against a local Postgres when touching `CompleteTask`
+(CI job `store` runs it). They caught three stale expectations here.
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 second review rework, PR 34)
+
+**Timestamp:** 2026-12-24 18:37 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+62691c0 fix(worker): cap unstorable-report retries and log lost at-most-once results (S5.1)
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is ahead of 'origin/s5.1-nats-ack-after-report' by 1 commit.
+
 ## 2026-12-25 00:12 EST — Claude Code → next session (PR #31: merged the updated PR #27 branch)
 
 **Last commit / working tree** (verbatim, taken right before this entry was committed; detached HEAD
@@ -51,6 +94,84 @@ Your branch is ahead of 'origin/t3/worker-model-policy' by 3 commits.
 
 nothing to commit, working tree clean
 ```
+
+**Current task:** second round of review findings on PR 34 addressed, PR open (not merged).
+
+**What shipped:** `INTERNAL`/`UNKNOWN`/`ABORTED`/`CANCELLED` report errors give up after 5 failures and send one `failed` fallback; only outages and auth retry without limit; lost at-most-once results are logged as `UNREPORTED`; rollback warning in docs; Helm worker Deployments use `Recreate`; fixed the finetune-worker test mock that turned CI red.
+
+**What's next / open:** durable recovery of unreported results and leases (S5.2); replay when `worker-{pool}-pull` is deleted or a pre-S5.1 worker is restarted.
+
+**Gotchas:** run the whole suite (`PYTHONPATH=. pytest tests/ --ignore=tests/integration`) before pushing; on Windows 4 tests fail the same way without this branch's changes (path separators in two `test_finetune_worker` `main` tests, a safetensors mmap error in `test_trainer` and `test_cli` finetune).
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 review rework, PR 34)
+
+**Timestamp:** 2026-12-24 18:26 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+cb4de70 fix(worker): at-most-once finetune_job and report-only retries (S5.1 review)
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is ahead of 'origin/s5.1-nats-ack-after-report' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings on PR 34 addressed, PR open (not merged).
+
+**What shipped:** `finetune_job` is at-most-once (`register_workflow(..., at_most_once=True)`, acked with `ack_sync` before running); a failed report retries only the report, classified by gRPC code, and auth failures pause fetching; the legacy consumer `worker-{pool}` is deleted; a held claim is only nak'd; `release()` checks the owner.
+
+**What's next / open:** deleting `worker-{pool}-pull` on a live stream replays its history; no automatic retry of `finetune_job` until leases (S5.2 territory); permanent report errors and exhausted `max_deliver` leave tasks unfinished; a result unreported at shutdown is re-run; the `to_thread` training thread is not interrupted on shutdown.
+
+**Gotchas:** stop old workers before rollout; run local pytest with `PYTHONPATH=.` from `worker/`.
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 ack after report, PR 34)
+
+**Timestamp:** 2026-12-24 18:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8458322 Run a task unguarded when the Redis claim fails
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is up to date with 'origin/s5.1-nats-ack-after-report'.
+```
+
+**Current task:** S5.1 done, PR 34 open (not merged).
+
+**What shipped:** worker pulls from durable `worker-{pool}-pull` and acks only after `CompleteTask` returns; `in_progress` + Redis claim refresh every ack_wait/3; bounded redelivery (`max_deliver` 5); held/done/final-delivery claim handling; real `in_flight`; legacy push-consumer ack-floor migration; Redis outage runs unguarded. CI job `worker-nats-integration` (real NATS + Redis, fake orchestrator) covers a SIGKILLed worker whose task another worker completes.
+
+**What's next / open:** tasks whose `max_deliver` is exhausted stay non-terminal (needs an S5.2 reaper/lease); handlers that block the event loop longer than ack_wait can run twice; no E2E against the real Go orchestrator yet; stop old workers before rollout.
+
+**Gotchas:** the editable `helix` install on this machine points at another checkout, so run local pytest with `PYTHONPATH=.` from `worker/`.
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.6 Prometheus metrics, PR 35)
+
+**Timestamp:** 2026-12-24 18:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e112dac feat: Prometheus metrics for the orchestrator and collector (S5.6)
+```
+```
+On branch s5.6-prometheus-metrics
+Your branch is up to date with 'origin/s5.6-prometheus-metrics'.
+```
+
+**Current task:** S5.6 done, PR 35 open (not merged).
+
+**What shipped:** `internal/metrics` with loopback-default `/metrics` (`HELIX_METRICS_ADDR`, 9464 orchestrator / 9465 collector, `off` disables); dispatch publish counter/histogram, `helix_task_completions_total{status,disposition}` via store decorator, JetStream queue gauges, collector written/dropped/flush-error/depth per table. client_golang v1.24.1 (v1.25 needs go 1.26).
+
+**What's next / open:** Helm scrape wiring (port, ServiceMonitor, non-loopback addr); worker-side metrics; rows lost in a failed flush count only as one flush error.
 
 **Shipped:** merged `origin/master` (`09d4c43`: #29, #33) into `t3/worker-model-policy`. Only
 `CHANGELOG.md` and `HANDOFF.md` conflicted; both sides' lines are kept. No code conflicts, no code
@@ -132,6 +253,79 @@ behind `origin` and needs a fast-forward.
 e0d1591 Silence SA1007 on the deliberately invalid URL in the redaction test
 ## t3/s1-7-image-smoke...origin/t3/s1-7-image-smoke
 ```
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S4.1 + S4.1b: gRPC token auth, optional TLS, limits)
+
+**Timestamp:** 2026-12-24 17:50 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+766b964 feat: shared-token auth and optional TLS for the worker gRPC API (S4.1)
+```
+```
+On branch s4.1-grpc-auth
+Your branch is ahead of 'origin/master' by 1 commit.
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.1 / S4.1b on branch `s4.1-grpc-auth`, PR open, not merged.
+
+**What shipped:**
+- Orchestrator: `HELIX_GRPC_TOKEN` checked by unary + stream interceptors (`internal/grpc/auth.go`,
+  `authorization: Bearer`, constant-time compare, REST's error messages, `Unauthenticated`).
+  Optional server TLS (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, both or neither, TLS 1.2+).
+  `config.Load` refuses a non-loopback `BIND_ADDR` without the token; token without TLS on a
+  non-loopback bind only warns (Helm has no certs yet).
+- S4.1b: `grpc.MaxRecvMsgSize` from `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4 MiB);
+  `CompleteTask` accepts only `succeeded`/`failed` (`internal/grpc/validate.go`, 3-line call in
+  `server.go`), else `InvalidArgument` before any store write.
+- Worker: `RemoteEngine(grpc_token=, tls_ca_file=)`; `grpcs://` uses TLS, token added by client
+  interceptors; refuses a non-loopback target without a token and a CA file with `grpc://`.
+  Token is env-only (`HELIX_GRPC_TOKEN`), CA via `--grpc-tls-ca-file`/`HELIX_GRPC_TLS_CA_FILE`.
+- Helm: `secrets.grpcToken` (default `dev-grpc-token`) into the Secret and the orchestrator and
+  both worker containers. No TLS wiring in the chart. Docs: `docs/api.md`, Helm README, CHANGELOG.
+
+**Evidence:** new Go tests (auth table over unary + stream, size limit, real TLS round trip with
+a generated cert, status allow-list, config rules) pass locally with `go test`; new
+`worker/tests/test_remote_engine_auth.py` passes against an in-process grpc.aio server. CI on the PR
+is the gate for the rest.
+
+**What's next:** Helm TLS wiring (cert Secret + `grpcs://`), mTLS per worker (target state).
+
+**Open questions / gotchas:**
+- Rollout: set the token on workers before (or with) the orchestrator; old workers get
+  `Unauthenticated` once the orchestrator enforces it, and a rejected `CompleteTask` leaves the
+  task running until retry/reconciliation (S5.2). Switching to TLS breaks plaintext workers.
+- `pyproject.toml` has mypy `ignore_errors` for `remote_engine` and `worker.__main__`, so mypy does
+  not check the new worker code.
+- Two `test_finetune_worker.py` path assertions fail on Windows only (POSIX paths); not related.
+
+---
+
+
+## 2026-12-24 — Claude Code → next session (PR #26 review fixes)
+
+**Position:** S1.5 is open as PR #26. CodeRabbit's findings on `bc59bab` are addressed on the same
+branch; the PR still needs green CI and a review on the new head before a squash merge.
+
+**Git snapshot before this entry's commit:**
+
+    bc59bab docs: record S1.5 verification and publication gate
+    On branch t3/finalize-embedding-outcomes, fix commit pending
+
+**What shipped:** finalization runs on a detached 10-second context; explicit `null` recalls are
+`malformed_output`; checkpoints set only `mining`/`training`/`evaluating`; the orchestrator exits if
+the finetune job store cannot open; the live training test now rejects `no_failures`/`no_triplets`
+behind `archived`; CHANGELOG and `docs/api.md` wording corrected.
+
+**Checks:** `go test ./internal/grpc/... ./internal/store/... ./cmd/orchestrator/...` and `go vet`
+passed locally on Windows (no live Postgres; integration tests and `make lint` left to CI).
+
+**Open:** durable reconciliation of job rows is still S5.2 (plan: draft PR #30).
+
+---
 
 ## 2026-12-24 — Claude Code → next session (PR #27: master merged)
 
@@ -224,6 +418,8 @@ Changes not staged for commit:
 no changes added to commit (use "git add" and/or "git commit -a")
 ```
 
+---
+
 ## 2026-12-20 14:47 -05:00 — Codex (T3 Code) → next session
 
 **Current task:** S1.7 local image builds and startup checks.
@@ -247,6 +443,8 @@ no changes added to commit (use "git add" and/or "git commit -a")
 **Verified:** Built three local images with tag s17-3be5192. The Git Bash smoke passed with run ID d7a444fd517903e7, and Docker returned no containers for its run label after cleanup. The WSL daemon-free smoke suite passed 66 tests. The local change captures the curl response body and HTTP status on stdout, resolving the failed body assertion from the first run.
 
 **Next:** Review the local harness diff before any publication. A connected Go startup and the worker image remain outside this verification. Publication and provisioning require Tomiwa's approval.
+
+---
 
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: recheck of c110a8b, still local only)
 
@@ -291,6 +489,8 @@ CI wiring remain separate.
 **Open questions / gotchas:**
 - An ambiguous or refused create always costs up to 2 extra seconds of polling and ends with `UNCONFIRMED`; that is
   deliberate (a lost reply cannot be told from a refusal without the listing).
+
+---
 
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: second review round, still local only)
 
@@ -347,6 +547,8 @@ before building: the image contains HEAD, not edits. Worker image, Helm and CI w
   fake must be selected through an env override (`DOCKER`, `CURL`, `GIT`, `TIMEOUT_CMD`).
 - `make image-check` uses `python3.12`; this host has pytest only for 3.14, so I ran `python -m pytest infra/docker`.
 
+---
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: review fixes, still local only)
 
 **Timestamp:** 2026-12-20, local session (US Eastern)
@@ -395,6 +597,8 @@ first-build risks in the entry below still apply. Worker image, Helm and CI wiri
   copies are dirty. Commit first if you need the image to match a commit.
 - The `make image-check` target runs under `python3.12`; this host has pytest only for 3.14, so I ran
   `python -m pytest infra/docker`.
+
+---
 
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images, local only)
 

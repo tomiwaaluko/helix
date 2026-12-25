@@ -301,3 +301,26 @@ func TestCreateFinetuneJob_CountsCanaryUsesPerEvalSplit(t *testing.T) {
 		t.Errorf("CanaryUses on a fresh split = %d, want 1", got)
 	}
 }
+
+// The worker reports a failed result instead only when the store says the values themselves cannot
+// be written, so a real Postgres rejection has to keep matching IsDataError through the wrapping.
+func TestCompleteTask_UnstorableOutput_IsDataError(t *testing.T) {
+	s, _ := openStore(t)
+	ctx := context.Background()
+	_, task, err := s.CreateRun(ctx, store.CreateRunInput{
+		WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest",
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	w, err := s.RegisterWorker(ctx, "itest", nil, 1)
+	if err != nil {
+		t.Fatalf("RegisterWorker: %v", err)
+	}
+	_, err = s.CompleteTask(ctx, store.TaskResult{
+		TaskID: task.ID, AttemptNumber: 1, WorkerID: w.ID, Status: "succeeded", OutputJSON: []byte(`{"result":"a\u0000b"}`),
+	})
+	if !store.IsDataError(err) {
+		t.Fatalf("CompleteTask err = %v, want a Postgres data exception", err)
+	}
+}
