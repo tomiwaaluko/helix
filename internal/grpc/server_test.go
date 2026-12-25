@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -148,21 +149,34 @@ func TestCompleteTask_Idempotent_ReturnSuperseded(t *testing.T) {
 	}
 }
 
-func TestCompleteTask_StoreError_ReturnsInternal(t *testing.T) {
-	ms := &testutil.MockStore{
-		CompleteTaskFn: func(_ context.Context, _ store.TaskResult) (string, error) {
-			return "", fmt.Errorf("db gone")
-		},
+// The worker retries an UNAVAILABLE report until it lands, and gives up its result only on a code
+// that says the same report can never be stored.
+func TestCompleteTask_StoreError_StatusSaysWhetherARetryCanSucceed(t *testing.T) {
+	pgError := func(sqlstate string) error {
+		return fmt.Errorf("store: update task status: %w", &pgconn.PgError{Code: sqlstate})
 	}
-	client := startServer(t, ms)
-	_, err := client.CompleteTask(context.Background(), &helixv1.CompleteTaskRequest{
-		Result: &helixv1.TaskResult{TaskId: "task-x", Status: "succeeded", WorkerId: "w"},
-	})
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if status.Code(err) != codes.Internal {
-		t.Errorf("want codes.Internal, got %v", status.Code(err))
+	for name, tc := range map[string]struct {
+		err  error
+		want codes.Code
+	}{
+		"database unreachable":     {fmt.Errorf("store: begin CompleteTask tx: connection refused"), codes.Unavailable},
+		"database shutting down":   {pgError("57P01"), codes.Unavailable},
+		"too many connections":     {pgError("53300"), codes.Unavailable},
+		"serialization failure":    {pgError("40001"), codes.Unavailable},
+		"unknown task":             {fmt.Errorf("store: task %q: %w", "task-x", store.ErrNotFound), codes.NotFound},
+		"NUL in JSONB":             {pgError("22P05"), codes.InvalidArgument},
+		"worker ID is not a UUID":  {pgError("22P02"), codes.InvalidArgument},
+		"invalid byte in a string": {pgError("22021"), codes.InvalidArgument},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := startServer(t, &testutil.MockStore{
+				CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) { return "", tc.err },
+			})
+			_, err := client.CompleteTask(context.Background(), completeRequest("task-x", "succeeded", "{}"))
+			if status.Code(err) != tc.want {
+				t.Errorf("code = %v (%v), want %v", status.Code(err), err, tc.want)
+			}
+		})
 	}
 }
 
@@ -346,8 +360,8 @@ func TestCompleteTask_StoreError_DoesNotFinalize(t *testing.T) {
 		CompleteTaskFn: func(context.Context, store.TaskResult) (string, error) { return "", fmt.Errorf("db gone") },
 	}
 	srv := grpcserver.NewServer(ms, nil, quietLogger()).WithFinetuneJobs(jobs)
-	if _, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"promoted"}`)); status.Code(err) != codes.Internal {
-		t.Fatalf("CompleteTask err = %v, want codes.Internal", err)
+	if _, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"promoted"}`)); status.Code(err) != codes.Unavailable {
+		t.Fatalf("CompleteTask err = %v, want codes.Unavailable", err)
 	}
 	if len(jobs.calls) != 0 {
 		t.Errorf("finalizer ran after a failed CompleteTask: %+v", jobs.calls)

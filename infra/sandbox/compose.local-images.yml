@@ -7,6 +7,8 @@ services:
   qdrant: {pull_policy: never}
   redis: {pull_policy: never}
   minio: {pull_policy: never}
+  minio-permissions: {pull_policy: never}
+  minio-init: {pull_policy: never}
   postgres: {pull_policy: never}
   clickhouse: {pull_policy: never}
   nats: {pull_policy: never}

@@ -27,6 +27,8 @@ Running without a token is a loopback-only dev mode. The orchestrator refuses to
 
 **Limits.** The orchestrator rejects messages over `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4194304, 4 MiB) with `ResourceExhausted`. `CompleteTask` accepts only the statuses `succeeded` and `failed`; anything else returns `InvalidArgument` and writes nothing.
 
+**`CompleteTask` errors** say whether repeating the call can succeed. `NotFound`: unknown or malformed task id. `InvalidArgument`: Postgres cannot store these values (SQLSTATE class 22, e.g. `\u0000` in `output_json`). `Unavailable`: any other store error, including the database being down; retry with backoff.
+
 mTLS with per-worker certificates remains the target; it is not implemented.
 
 ### Orchestrator service

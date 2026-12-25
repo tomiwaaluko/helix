@@ -1,0 +1,21 @@
+{{- if and .Values.worker.enabled (not .Values.worker.finetune.models.existingClaim) .Values.worker.finetune.models.persistence.enabled }}
+# Writable models dir for the finetune-job pool (S1.6). Kept on uninstall: it holds checkpoints.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "helix.fullname" . }}-finetune-models
+  labels:
+    {{- include "helix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker-finetune
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  accessModes:
+    {{- toYaml .Values.worker.finetune.models.persistence.accessModes | nindent 4 }}
+  {{- with .Values.worker.finetune.models.persistence.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.worker.finetune.models.persistence.size }}
+{{- end }}

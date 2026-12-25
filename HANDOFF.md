@@ -5,6 +5,23 @@
 
 ---
 
+## 2026-12-25 04:00 EST — Claude Code → next session (PR #28: master merge after #37)
+
+**Shipped:** #38 (graceful-restart redelivery) and #37 (Helm chart hardening, with the Chainguard MinIO image the maintainer accepted) are on master. This commit merges master into #28 and profile-gates #37's two new compose services in the sandbox overlay.
+
+**Next:** CI, Codex and independent review on this head, then merge #28 with a **merge commit**; retarget #36 to master and squash it. Follow-ups: copy the Chainguard MinIO images into GHCR; the canary timer in #36; the chart's `deep_research`/`research` pool mismatch (ISSUES.md).
+
+**Local tests:** `infra/sandbox` and `infra/oci`: 1048 passed, 2 skipped, 2 failed (`test_verify.py` TLS tests; local Python 3.14 rejects the test CA). CI uses 3.12.
+
+**Last commit / working tree** (verbatim, before this merge was committed):
+
+```
+55448b1 Hand off SBX review fixes and the #28 merge-commit requirement
+On branch captain/pr28-merge: merging 736829f, conflicts in the notes files resolved
+```
+
+---
+
 ## 2026-12-25 00:00 -05:00 — Claude Code (T3 sub-agent) → next session (SBX PR #28/#36: master merge, review fixes)
 
 **Shipped (#28, unmerged):** merged master through #33; orchestrator metrics listener off in the sandbox
@@ -21,6 +38,59 @@ If it gets squashed anyway, set `PACK_COMMIT` to the squashed master commit in a
 6820c69 Merge remote-tracking branch 'origin/master' into t3/implement-sbx02-sandbox
 On branch wk/pr28
 Your branch is ahead of 'origin/t3/implement-sbx02-sandbox' by 10 commits.
+
+## 2026-12-25 — Claude Code → next session (PR #37: NATS permissions for the pull consumer)
+
+**Last commit / working tree:** this commit, on top of `6d75503`, on `infra/helm-auth-hardening`; tree clean after it.
+
+**Shipped:** the Codex P1 on `6d75503`: NATS permissions for #34's pull consumer in the chart and compose configs, and a smoke test that runs the worker's own consumer setup. Run against `nats:2.10-alpine` with the compose config, it fails before the change (pull times out) and passes after.
+
+**Next:** CI, Codex and independent review on the new head. The MinIO image choice is still the owner's.
+
+---
+
+## 2026-12-25 01:16 EST — Claude Code → next session (PR #37: review findings fixed)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+ed62319 Merge origin/master (#31) into infra/helm-auth-hardening
+```
+
+```
+HEAD detached from 8234c7d
+nothing to commit, working tree clean
+```
+
+**Current task:** fix the independent review findings on PR #37 (branch
+`infra/helm-auth-hardening`), keep CI green, request `@codex review`. Not to be merged by the agent.
+
+**Shipped:**
+- Upgrade crash loop: reproduced in CI for NATS, Qdrant and MinIO (not MinIO only), fixed with a
+  root `fix-ownership` init container; compose has `minio-permissions`.
+- `values-prod.yaml` refuses empty or default credentials; upgrade command passes all of them;
+  rollback documented and exercised by `helm-kind-upgrade`; worker `/tmp` capped.
+- ClickHouse/Qdrant auth is logged as an open issue in `ISSUES.md`, not fixed.
+
+**Next:** confirm CI on the pushed head (the fixes had not run when this was written), then review.
+
+**Open questions (owner):** keep the Chainguard MinIO images or choose another source.
+
+**Gotchas:** `helm lint` ignores `fail`. No Helm or Docker on this machine: chart and compose are
+verified only on GitHub runners. The chart's app pods are disabled in the kind jobs, so they have
+not run against the #31 worker image (its image user is 10001; the chart sets 1000).
+
+## 2026-12-25 — Claude Code → next session (graceful restart lost the shutdown redelivery)
+
+**Timestamp:** 2026-12-25 02:26 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+559ce1a fix(worker): stop pulling only when the delivery itself was cancelled
+```
+```
+On branch t3/fix-nats-graceful-redelivery
+Your branch is ahead of 'origin/t3/fix-nats-graceful-redelivery' by 1 commit.
   (use "git push" to publish your local commits)
 
 nothing to commit, working tree clean
@@ -36,6 +106,273 @@ heads, then the maintainer reviews. Launching the VM still needs their approval.
 - An `endpoint` set in `~/.oci/oci_cli_rc` still overrides `--region`.
 
 ---
+
+**Current task:** bug found in review of PR 34 fixed on this branch; PR against `master`, not merged.
+
+**What shipped:** the worker drops its pull subscription before the shutdown nak, so a restart uses
+one delivery and redelivers at once (see `ISSUES.md`). Unsubscribing only in `run()`'s `finally`
+was not enough: `asyncio.run` cancels deliveries directly, leaving the order to scheduling.
+
+**What's next / open:** still waits `ack_wait`, from reading the code only: SIGTERM inside a
+handler's synchronous code, or a message delivered in the same instant as the SIGTERM.
+
+**Gotchas:** the restart test needs a real SIGTERM, so it is skipped on Windows; run it in a Linux
+container or read the `worker-nats-integration` job. Locally 4 tests fail on this Windows host with
+or without the fix (CLI finetune loop, two `test_finetune_worker` path tests, one `test_trainer`
+checkpoint test). `make lint` was not run because its holdout check reads the holdout file; ruff
+and mypy were run directly.
+
+---
+
+## 2026-12-25 — Claude Code → next session (PR 34: Redis stall, outage-loses-result, master merges)
+
+**Timestamp:** 2026-12-25 00:01 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; the local
+branch `t3/nats-ack-redis-timeout` is pushed to `s5.1-nats-ack-after-report`):
+```
+9004937 Merge origin/master (PRs #29 and #33, container images)
+```
+```
+On branch t3/nats-ack-redis-timeout
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings on PR 34 addressed, `@codex review` requested, PR open (not merged).
+
+**What shipped:** master merged three times (#32, #35, #29/#33); every Redis call for a delivery has
+an `ack_wait/6` deadline; `CompleteTask` store errors are `NOT_FOUND` / `INVALID_ARGUMENT` /
+`UNAVAILABLE` instead of `INTERNAL`, and the worker retries outage codes without limit; rollback
+runbook in `infra/helm/README.md`.
+
+**What's next / open:** unreported results live only in worker memory (S5.2). A deterministic store
+error outside SQLSTATE class 22 now retries for good and holds a slot. The worker's heartbeat loop
+ends for good if the Heartbeat stream errors (already so on master, not touched).
+
+**Gotchas:** `pyproject.toml` silences mypy for `remote_engine` and `worker/__main__`. Plain `go test` skips the store
+integration tests; run `make test-store` against a local Postgres when touching `CompleteTask`
+(CI job `store` runs it). They caught three stale expectations here.
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 second review rework, PR 34)
+
+**Timestamp:** 2026-12-24 18:37 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+62691c0 fix(worker): cap unstorable-report retries and log lost at-most-once results (S5.1)
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is ahead of 'origin/s5.1-nats-ack-after-report' by 1 commit.
+
+## 2026-12-25 00:12 EST — Claude Code → next session (PR #31: merged the updated PR #27 branch)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; detached HEAD
+pushed to `t3/worker-image`):
+
+```
+37a8a26 Merge remote-tracking branch 'origin/t3/worker-model-policy' into HEAD
+```
+
+```
+HEAD detached from origin/t3/worker-image
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged `t3/worker-model-policy` (`9afcf30`, which carries `master` `09d4c43`: #29, #33)
+into `t3/worker-image`. `HANDOFF.md` and `ISSUES.md` conflicted; both sides' entries are kept. No
+code conflicts.
+
+**Verified on the merge commit:** `ruff check`, `ruff format --check` and `mypy --strict helix/`
+clean; `pytest` in `worker/` 418 passed, 120 skipped, 3 failed (the same 3 that fail on plain
+master on this Windows host); `go build` and `go test ./cmd/... ./internal/...` pass.
+
+**Not run here:** image build, real-model round trip and startup check (the `worker-image` workflow
+covers them), integration tests, holdout integrity script. `pytest infra/docker` did not finish
+within my 500s limit; #31 does not change `infra/docker` relative to master.
+
+**Open (not in these PRs):** `.github/workflows/images.yml` on master still moves `latest` and
+`X.Y` backwards when an older `vX.Y.Z` tag is pushed.
+
+**Next:** check `ci` and `worker-image` on the pushed head and the `@codex review` results.
+
+## 2026-12-24 23:53 EST — Claude Code → next session (PR #27: master merged again)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+01cb322 Merge remote-tracking branch 'origin/master' into t3/worker-model-policy
+```
+
+```
+On branch t3/worker-model-policy
+Your branch is ahead of 'origin/t3/worker-model-policy' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** second round of review findings on PR 34 addressed, PR open (not merged).
+
+**What shipped:** `INTERNAL`/`UNKNOWN`/`ABORTED`/`CANCELLED` report errors give up after 5 failures and send one `failed` fallback; only outages and auth retry without limit; lost at-most-once results are logged as `UNREPORTED`; rollback warning in docs; Helm worker Deployments use `Recreate`; fixed the finetune-worker test mock that turned CI red.
+
+**What's next / open:** durable recovery of unreported results and leases (S5.2); replay when `worker-{pool}-pull` is deleted or a pre-S5.1 worker is restarted.
+
+**Gotchas:** run the whole suite (`PYTHONPATH=. pytest tests/ --ignore=tests/integration`) before pushing; on Windows 4 tests fail the same way without this branch's changes (path separators in two `test_finetune_worker` `main` tests, a safetensors mmap error in `test_trainer` and `test_cli` finetune).
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 review rework, PR 34)
+
+**Timestamp:** 2026-12-24 18:26 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+cb4de70 fix(worker): at-most-once finetune_job and report-only retries (S5.1 review)
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is ahead of 'origin/s5.1-nats-ack-after-report' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** review findings on PR 34 addressed, PR open (not merged).
+
+**What shipped:** `finetune_job` is at-most-once (`register_workflow(..., at_most_once=True)`, acked with `ack_sync` before running); a failed report retries only the report, classified by gRPC code, and auth failures pause fetching; the legacy consumer `worker-{pool}` is deleted; a held claim is only nak'd; `release()` checks the owner.
+
+**What's next / open:** deleting `worker-{pool}-pull` on a live stream replays its history; no automatic retry of `finetune_job` until leases (S5.2 territory); permanent report errors and exhausted `max_deliver` leave tasks unfinished; a result unreported at shutdown is re-run; the `to_thread` training thread is not interrupted on shutdown.
+
+**Gotchas:** stop old workers before rollout; run local pytest with `PYTHONPATH=.` from `worker/`.
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.1 ack after report, PR 34)
+
+**Timestamp:** 2026-12-24 18:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+8458322 Run a task unguarded when the Redis claim fails
+```
+```
+On branch s5.1-nats-ack-after-report
+Your branch is up to date with 'origin/s5.1-nats-ack-after-report'.
+```
+
+**Current task:** S5.1 done, PR 34 open (not merged).
+
+**What shipped:** worker pulls from durable `worker-{pool}-pull` and acks only after `CompleteTask` returns; `in_progress` + Redis claim refresh every ack_wait/3; bounded redelivery (`max_deliver` 5); held/done/final-delivery claim handling; real `in_flight`; legacy push-consumer ack-floor migration; Redis outage runs unguarded. CI job `worker-nats-integration` (real NATS + Redis, fake orchestrator) covers a SIGKILLed worker whose task another worker completes.
+
+**What's next / open:** tasks whose `max_deliver` is exhausted stay non-terminal (needs an S5.2 reaper/lease); handlers that block the event loop longer than ack_wait can run twice; no E2E against the real Go orchestrator yet; stop old workers before rollout.
+
+**Gotchas:** the editable `helix` install on this machine points at another checkout, so run local pytest with `PYTHONPATH=.` from `worker/`.
+
+---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S5.6 Prometheus metrics, PR 35)
+
+**Timestamp:** 2026-12-24 18:10 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+e112dac feat: Prometheus metrics for the orchestrator and collector (S5.6)
+```
+```
+On branch s5.6-prometheus-metrics
+Your branch is up to date with 'origin/s5.6-prometheus-metrics'.
+```
+
+**Current task:** S5.6 done, PR 35 open (not merged).
+
+**What shipped:** `internal/metrics` with loopback-default `/metrics` (`HELIX_METRICS_ADDR`, 9464 orchestrator / 9465 collector, `off` disables); dispatch publish counter/histogram, `helix_task_completions_total{status,disposition}` via store decorator, JetStream queue gauges, collector written/dropped/flush-error/depth per table. client_golang v1.24.1 (v1.25 needs go 1.26).
+
+**What's next / open:** Helm scrape wiring (port, ServiceMonitor, non-loopback addr); worker-side metrics; rows lost in a failed flush count only as one flush error.
+
+**Shipped:** merged `origin/master` (`09d4c43`: #29, #33) into `t3/worker-model-policy`. Only
+`CHANGELOG.md` and `HANDOFF.md` conflicted; both sides' lines are kept. No code conflicts, no code
+changes.
+
+**Verified on the merge commit:** `ruff check`, `ruff format --check` and `mypy --strict helix/`
+clean; `pytest` in `worker/` 384 passed, 115 skipped, 3 failed; `go build`, `go vet` and
+`go test ./cmd/... ./internal/...` pass. The 3 failures (`test_cli_finetune_full_loop`, two
+`test_main_*` in `test_finetune_worker.py`) reproduce on plain master on this Windows host.
+
+**Not run here:** integration tests, image builds and the holdout integrity script (it opens the
+holdout file; CI runs it).
+
+**Next:** confirm the `ci` workflow is green on the pushed head, then merge forward into #31.
+
+## 2026-12-24 — Claude Code → next session (PR #31: input limit restored in image mode)
+
+**Timestamp:** 2026-12-24 23:44 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+1ab6c42 ci: move the worker image's latest tag only for the highest vX.Y.Z
+```
+
+```
+HEAD detached from origin/t3/worker-image
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged the updated `t3/worker-model-policy` (#27, which now carries `origin/master`
+`ccd7663`) into this branch; only `HANDOFF.md` conflicted and both sides are kept. Fixed the Codex
+P2: `apply_embedder_checkpoint` now restores `model_max_length` from the validated
+`tokenizer_config.json`, only ever lowering the baked limit. The image's `latest` tag now moves only
+for the highest `vX.Y.Z` tag.
+
+**Verified:** `ruff check`, `ruff format --check`, `mypy --strict helix/` clean; `pytest tests/
+--ignore=tests/integration` 418 passed, 104 skipped, 3 failed (the same three that fail on plain
+master on this Windows host). One earlier run also failed
+`test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]`; it passed on rerun (timing).
+The new parity test failed before the fix (vectors differed by up to 0.048). The workflow's tag step
+was run against a fake tag list.
+
+**Not run here:** the Docker image build, the real-Nomic round trip in
+`infra/worker/ci/checkpoint_roundtrip.py`, the startup check (all in `worker-image` CI), integration
+tests and the holdout integrity script.
+
+**Next:** check `ci` and `worker-image` on the pushed head; address the Codex re-review.
+
+**Branch note:** pushed from a detached HEAD; the local `t3/worker-image` in another worktree is
+behind `origin` and needs a fast-forward.
+
+## 2026-12-24 — Claude Code → next session (PR #37: Helm hardening, kind smoke fix)
+
+**Timestamp:** 2026-12-24 20:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+3b4a899 Merge origin/master (#35) and let the orchestrator list consumers
+```
+```
+HEAD detached from origin/infra/helm-auth-hardening
+nothing to commit, working tree clean
+```
+
+**Current task:** finish PR #37 (branch `infra/helm-auth-hardening`): green CI, then mark it ready.
+Not to be merged by the agent.
+
+**What shipped:**
+- Kind smoke: `nats-server` resets a refused connection, which killed `kubectl port-forward`.
+  `kind-smoke.sh` now restarts its forwards, and the refusal checks pass only on the server's
+  authorization error.
+- Both MinIO images are pinned by digest in the chart and compose; `lint` checks the two agree.
+- Merged `master` through #35. The orchestrator NATS user may now list `HELIX_TASKS` consumers,
+  which the new queue gauges need.
+
+**What's next:** check CI on the pushed head, update the PR body, mark ready, independent review.
+
+**Open questions / gotchas:**
+- Owner decision: `cgr.dev/chainguard/*` replaced `minio/*`, which left Docker Hub. To change it,
+  edit `minio.image`/`minio.mcImage` in `values.yaml` and the two images in compose.
+- The kind smoke leaves the orchestrator, collector and worker Deployments disabled.
 
 ## 2026-12-24 18:00 -05:00 — Devin (T3 Code) → next session (S1.7 images: PR #29 + stacked PR #33)
 
@@ -80,6 +417,91 @@ ee8faeb SBX-01/05: record the Arm64 fit and the Always Free provisioning runbook
 ```
 On branch t3/implement-sbx02-sandbox
 Your branch is ahead of 'origin/t3/implement-sbx02-sandbox' by 1 commit.
+
+## 2026-12-24 — Devin (T3 Code) → next session (S4.1 + S4.1b: gRPC token auth, optional TLS, limits)
+
+**Timestamp:** 2026-12-24 17:50 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+766b964 feat: shared-token auth and optional TLS for the worker gRPC API (S4.1)
+```
+```
+On branch s4.1-grpc-auth
+Your branch is ahead of 'origin/master' by 1 commit.
+nothing to commit, working tree clean
+```
+
+**Current task:** S4.1 / S4.1b on branch `s4.1-grpc-auth`, PR open, not merged.
+
+**What shipped:**
+- Orchestrator: `HELIX_GRPC_TOKEN` checked by unary + stream interceptors (`internal/grpc/auth.go`,
+  `authorization: Bearer`, constant-time compare, REST's error messages, `Unauthenticated`).
+  Optional server TLS (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, both or neither, TLS 1.2+).
+  `config.Load` refuses a non-loopback `BIND_ADDR` without the token; token without TLS on a
+  non-loopback bind only warns (Helm has no certs yet).
+- S4.1b: `grpc.MaxRecvMsgSize` from `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4 MiB);
+  `CompleteTask` accepts only `succeeded`/`failed` (`internal/grpc/validate.go`, 3-line call in
+  `server.go`), else `InvalidArgument` before any store write.
+- Worker: `RemoteEngine(grpc_token=, tls_ca_file=)`; `grpcs://` uses TLS, token added by client
+  interceptors; refuses a non-loopback target without a token and a CA file with `grpc://`.
+  Token is env-only (`HELIX_GRPC_TOKEN`), CA via `--grpc-tls-ca-file`/`HELIX_GRPC_TLS_CA_FILE`.
+- Helm: `secrets.grpcToken` (default `dev-grpc-token`) into the Secret and the orchestrator and
+  both worker containers. No TLS wiring in the chart. Docs: `docs/api.md`, Helm README, CHANGELOG.
+
+**Evidence:** new Go tests (auth table over unary + stream, size limit, real TLS round trip with
+a generated cert, status allow-list, config rules) pass locally with `go test`; new
+`worker/tests/test_remote_engine_auth.py` passes against an in-process grpc.aio server. CI on the PR
+is the gate for the rest.
+
+**What's next:** Helm TLS wiring (cert Secret + `grpcs://`), mTLS per worker (target state).
+
+**Open questions / gotchas:**
+- Rollout: set the token on workers before (or with) the orchestrator; old workers get
+  `Unauthenticated` once the orchestrator enforces it, and a rejected `CompleteTask` leaves the
+  task running until retry/reconciliation (S5.2). Switching to TLS breaks plaintext workers.
+- `pyproject.toml` has mypy `ignore_errors` for `remote_engine` and `worker.__main__`, so mypy does
+  not check the new worker code.
+- Two `test_finetune_worker.py` path assertions fail on Windows only (POSIX paths); not related.
+
+---
+
+
+## 2026-12-24 — Claude Code → next session (PR #26 review fixes)
+
+**Position:** S1.5 is open as PR #26. CodeRabbit's findings on `bc59bab` are addressed on the same
+branch; the PR still needs green CI and a review on the new head before a squash merge.
+
+**Git snapshot before this entry's commit:**
+
+    bc59bab docs: record S1.5 verification and publication gate
+    On branch t3/finalize-embedding-outcomes, fix commit pending
+
+**What shipped:** finalization runs on a detached 10-second context; explicit `null` recalls are
+`malformed_output`; checkpoints set only `mining`/`training`/`evaluating`; the orchestrator exits if
+the finetune job store cannot open; the live training test now rejects `no_failures`/`no_triplets`
+behind `archived`; CHANGELOG and `docs/api.md` wording corrected.
+
+**Checks:** `go test ./internal/grpc/... ./internal/store/... ./cmd/orchestrator/...` and `go vet`
+passed locally on Windows (no live Postgres; integration tests and `make lint` left to CI).
+
+**Open:** durable reconciliation of job rows is still S5.2 (plan: draft PR #30).
+
+---
+
+## 2026-12-24 — Claude Code → next session (PR #27: master merged)
+
+**Timestamp:** 2026-12-24 23:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+9895c76 merge: origin/master into t3/worker-model-policy (PR #27)
+```
+
+```
+On branch t3/worker-model-policy
+Your branch is ahead of 'origin/t3/worker-model-policy' by 4 commits.
   (use "git push" to publish your local commits)
 
 nothing to commit, working tree clean
@@ -118,6 +540,60 @@ SBX-06 needs launch approval; MinIO replacement for `make dev` is an owner decis
 
 ---
 
+**Shipped:** merged `origin/master` (`ccd7663`: #26, #32, #35) into `t3/worker-model-policy`. Only
+`CHANGELOG.md` and `HANDOFF.md` conflicted; both sides' entries are kept, newest first. No code
+conflicts, no code changes.
+
+**Verified on the merge commit:** `ruff check`, `ruff format --check` and `mypy --strict helix/`
+clean; `pytest tests/ --ignore=tests/integration` 384 passed, 99 skipped, 3 failed; `go build ./...`
+and `go test ./cmd/... ./internal/...` pass. The 3 failures (`test_cli_finetune_full_loop`, two
+`test_main_*` in `test_finetune_worker.py`) reproduce on plain master on this Windows host.
+
+**Not run here:** integration tests and the holdout integrity script (it opens the holdout file; CI
+runs it).
+
+**Next:** confirm the `ci` workflow is green on the pushed head, then merge forward into #31.
+
+## 2026-12-24 — Devin (T3 Code) → next session (S1.7 phase B: worker CPU image, strict checkpoints)
+
+**Timestamp:** 2026-12-24 18:45 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5bbc890 docs: changelog and issues for the worker image (S1.7 phase B)
+```
+```
+On branch t3/worker-image
+Your branch is ahead of 'origin/t3/worker-image' by 3 commits.
+  (use "git push" to publish your local commits)
+```
+
+**Current task:** worker image, stacked PR https://github.com/tomiwaaluko/helix/pull/31 on #27. Not merged.
+
+**What shipped:**
+- `infra/worker/Dockerfile` (linux/amd64, CPU), `infra/worker/worker_models.py` + `models.lock.json`
+  (pinned Hub revisions, every file checked against the live Hub tree and the lock),
+  `worker/requirements/linux-cpu.txt` (uv, hash-locked, `--exclude-newer 2026-12-17`).
+- `GOLDEN_CHECKPOINT_SCHEMA` generated from a real trainer run in the image (CI run 51684531474);
+  `apply_embedder_checkpoint` (strict load from the validated bytes), wired into `Embedder`.
+- `helix.worker.startup_check`, `.github/workflows/worker-image.yml` (verify on PRs; publish to
+  `ghcr.io/tomiwaaluko/helix-worker` from master and `v*` tags only).
+
+**Evidence:** worker-image run 51686328569: image layout (uid 10001; `/`, `/opt`, `/opt/helix`,
+`/opt/helix/policy` and the marker root-owned, no group/other write, worker cannot write `/opt/helix`),
+startup check with `--network none` (18 baked files re-hashed, dim 768), round trip with `--network none`
+(112 tensors reloaded equal to the trained ones, 108 layer tensors changed by training, probe embedding
+delta 0.0 vs trained and 1.49 vs base, a renamed-tensor copy refused). CI `python` on Linux: 505 passed.
+
+**What's next:** merge #27 then #31; the first master push exercises the publish job (not yet run).
+Helm: the worker chart sets no `securityContext`; the image's `USER 10001` applies. Bump
+`worker.image.tag` when a `v*` tag is published.
+
+**Open questions / gotchas:**
+- The image does not bake the eval corpus or datasets; workers that need them still read them at runtime.
+- Base image digest (python 3.12-slim-bookworm, 2026-12-19) was 5 days old when pinned.
+- Shell heredocs in this Windows environment mangle backslash escapes; write files with an editor tool.
+
 ## 2026-12-20 15:47 -05:00 — Codex (T3 Code) → next session
 
 2026-12-20 15:47 -05:00 | Measured | Local commit 2040496 removes ClickHouse URLs from success logs and masks connection credentials in tested ClickHouse, Postgres and NATS startup errors. Rebuilt Go images passed connected startup with Postgres 15, ClickHouse 24.3 and NATS. Dummy marker hits: 0 in both patched services and five failure cases; 1 per old-image control. Delegate confirmed isolated stack cleanup. Scoped Go tests and vet passed. Full lint unavailable; root go test ./... encounters the existing infra/docker/Dockerfile.go issue. No provisioning or publication.
@@ -136,6 +612,8 @@ Changes not staged for commit:
 
 no changes added to commit (use "git add" and/or "git commit -a")
 ```
+
+---
 
 ## 2026-12-20 14:47 -05:00 — Codex (T3 Code) → next session
 
@@ -160,6 +638,8 @@ no changes added to commit (use "git add" and/or "git commit -a")
 **Verified:** Built three local images with tag s17-3be5192. The Git Bash smoke passed with run ID d7a444fd517903e7, and Docker returned no containers for its run label after cleanup. The WSL daemon-free smoke suite passed 66 tests. The local change captures the curl response body and HTTP status on stdout, resolving the failed body assertion from the first run.
 
 **Next:** Review the local harness diff before any publication. A connected Go startup and the worker image remain outside this verification. Publication and provisioning require Tomiwa's approval.
+
+---
 
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: recheck of c110a8b, still local only)
 
@@ -204,6 +684,8 @@ CI wiring remain separate.
 **Open questions / gotchas:**
 - An ambiguous or refused create always costs up to 2 extra seconds of polling and ends with `UNCONFIRMED`; that is
   deliberate (a lost reply cannot be told from a refusal without the listing).
+
+---
 
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: second review round, still local only)
 
@@ -260,6 +742,8 @@ before building: the image contains HEAD, not edits. Worker image, Helm and CI w
   fake must be selected through an env override (`DOCKER`, `CURL`, `GIT`, `TIMEOUT_CMD`).
 - `make image-check` uses `python3.12`; this host has pytest only for 3.14, so I ran `python -m pytest infra/docker`.
 
+---
+
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: review fixes, still local only)
 
 **Timestamp:** 2026-12-20, local session (US Eastern)
@@ -308,6 +792,8 @@ first-build risks in the entry below still apply. Worker image, Helm and CI wiri
   copies are dirty. Commit first if you need the image to match a commit.
 - The `make image-check` target runs under `python3.12`; this host has pytest only for 3.14, so I ran
   `python -m pytest infra/docker`.
+
+---
 
 ## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images, local only)
 
@@ -451,6 +937,35 @@ passed locally on Windows (no live Postgres; integration tests and `make lint` l
 **Open:** durable reconciliation of job rows is still S5.2 (plan: draft PR #30).
 
 ---
+
+## 2026-12-24 — Devin (T3 Code) → next session (S1.7 phase A: published as PR #27)
+
+**Timestamp:** 2026-12-24 18:38 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+211dbbf Inspect the image marker by metadata before opening it
+```
+```
+On branch t3/worker-model-policy
+Your branch is up to date with 'origin/t3/worker-model-policy'.
+```
+
+**Current task:** publish the reviewed phase A branch. Pushed and opened as
+https://github.com/tomiwaaluko/helix/pull/27 (not merged). The image work is stacked on it (#31).
+
+**What shipped:** the review note (consider a metadata-only presence check before opening the marker
+under untrusted ancestors): `read_image_marker` now does a no-follow `stat` of the marker relative to its
+open parent, vets every directory above it and the file's metadata, and only then opens it; the opened
+inode must match. A FIFO, symlink or marker under a writable ancestor is refused without being opened.
+
+**Evidence:** CI `python` job on Linux, all checks green on #27. Windows: `test_model_policy.py` 43 passed,
+99 POSIX-only skipped; ruff and `mypy --strict` clean on the module.
+
+**What's next:** review and merge #27, then #31.
+
+**Open questions / gotchas:** no local Linux distro is installed now (WSL has only `docker-desktop`), so
+POSIX-only tests run in CI only.
 
 ## 2026-12-20 00:14 -05:00 — Codex CLI → next session
 
@@ -1028,6 +1543,163 @@ fixes any FAIL, then pushes and opens the PR.
 
 ---
 
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A: absent marker under a writable ancestor stays host)
+
+**Timestamp:** 2026-12-20 03:05 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+326e381 Keep host behavior when the image marker is confirmed absent under a writable ancestor
+```
+```
+On branch t3/worker-model-policy
+Changes not staged for commit:
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+```
+
+**Current task:** host-compatibility finding on 1f8c776. Local only, not pushed.
+
+**What shipped:**
+- `read_image_marker` now separates confirmed absence from presence. It still opens every component with
+  no-follow, descriptor-relative from `/`. A component that does not exist (`ENOENT`) returns host immediately,
+  whatever the ancestors' owner or mode (a group-writable `/opt` on a dev box is fine). Only after the marker
+  file is open are `/`, `opt`, `helix`, `policy` checked for owner uid 0 and no group/other write, then the
+  file checks (regular, single link, owner, mode, worker not the owner, exact content), all unchanged.
+- Anything present-but-unsafe or uninspectable (`EACCES`, `ELOOP`, `ENOTDIR`, dangling symlink) raises.
+- No change to the P1 to P3 behavior, the golden schema (still `None`, checkpoints still refused) or any API.
+
+**Evidence:** Linux (WSL Ubuntu, standard-library runner): `test_model_policy.py` 135 passed, 0 skipped
+(16 new: absent marker under 0775/0777 at each level and with the tree cut short, under foreign-owned
+ancestors; present marker under each 0775 ancestor and under foreign-owned ancestors still rejected; dangling
+symlink, file-for-directory and unsearchable directory fail closed). The new host tests failed before the change
+(13 red). Mutants (no directory checks, every `OSError` treated as absent, dir owner/writable checks dropped,
+invalid marker treated as host) each fail tests. Windows: `test_model_policy*.py`, `test_embedder.py`,
+`test_reranker.py` 61 passed, 92 skipped (POSIX-only). The hook tests need `sentence_transformers`, which the
+WSL Python does not have, so they ran on Windows only. `ruff check .` and `ruff format --check` clean; `mypy
+--strict helix/` shows only the 2 pre-existing errors. Not run: full worker suite again (no non-policy code
+changed since the last full run), `make lint` (holdout checksum), Docker, network, models.
+
+**What's next:** unchanged from the entry below (Go/web lane: marker, root-owned path, non-root `USER`, offline
+env, baked models; later: golden schema, `apply_checkpoint`, artifact lock).
+
+**Open questions / gotchas:** an unreadable ancestor on a host machine (for example `/opt` mode 0700 owned by
+another user) is uninspectable and now raises; that is deliberate (not confirmed absence) but would break a
+developer box that has such a directory. Say so if that should count as absent.
+
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A review fixes: fixed image marker, bounded reads, finite JSON)
+
+**Timestamp:** 2026-12-20 02:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+f4f4d10 Select the strict model policy by a fixed root-owned image marker (S1.7 phase A review)
+```
+```
+On branch t3/worker-model-policy
+Changes not staged for commit:
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+```
+
+**Current task:** review of 89a1edb (P1 to P3). Resumed after a quota interruption with the three modified
+files intact. Local only, not pushed. This entry supersedes the `HELIX_MODEL_POLICY` parts of the entry below.
+
+**What shipped:**
+- P1: the environment flag is gone. Strict mode is selected only by `/opt/helix/policy/strict`
+  (`read_image_marker`): opened descriptor-relative with no-follow from `/`; `/`, `opt`, `helix`, `policy` and the
+  file must be owned by uid 0 and not group/other writable; the file is regular, single-link, exactly
+  `image-strict-v1\n` (read with a bounded request); the worker must not run as uid 0. Any missing component
+  means host (constructor calls unchanged, no environment fallback); an existing marker that fails any check
+  raises `ModelPolicyError` and never falls back. Without `O_NOFOLLOW`/dir-fd support (Windows) no marker can
+  exist, so host. `HF_HUB_OFFLINE=1` and an absolute `HELIX_MODELS_DIR` are still required once the marker is
+  valid; they cannot enable or disable the mode. A leftover `HELIX_MODEL_POLICY` variable is ignored.
+- P2: each `os.read` asks for `min(chunk, remaining file budget, remaining total budget) + 1` bytes.
+- P3: JSON floats must be finite (`parse_float` rejects `1e999`; `_type_ok` also rejects non-finite floats and
+  ints too large for a float). `NaN`/`Infinity` were already rejected.
+- Golden schema still `None`, no applier: every checkpoint load is refused before any file is opened.
+
+**Evidence:** Linux (WSL Ubuntu, standard-library runner): `test_model_policy.py` 119 passed, 0 skipped.
+Windows: full worker suite 372 passed, 76 skipped (POSIX-only), 4 failed (the same 4 as on 304d906; see ISSUES.md
+"Windows host"; one extra timing flake in `test_promotion.py` appeared once while WSL ran in parallel and
+passes alone). Seventeen mutants (each marker check on its own, the owner checks separately for directories and
+the file, both read-budget terms, `parse_float`, both `_type_ok` branches, invalid-marker-is-host, an env flag
+enabling the mode) each fail at least one test. `ruff check .` and `ruff format --check` clean; `mypy --strict
+helix/` shows only the 2 pre-existing errors. Not run: `make lint` (holdout checksum), Go/web tests, Docker,
+network, models.
+
+**What's next (Go/web lane, not done here):** the worker image must contain `/opt/helix/policy/strict` with
+exactly `image-strict-v1` plus a newline, mode 0644 or stricter, and `/opt`, `/opt/helix`, `/opt/helix/policy` and
+`/` owned by root and not group/other writable (a plain `COPY` or `RUN printf ... >` as root, with no `--chown` to
+the worker user); the worker must run as a non-root numeric `USER`; set `HF_HUB_OFFLINE=1` and an absolute
+`HELIX_MODELS_DIR`; bake reviewed models at the provisional `BAKED_MODELS` paths. The marker must not be in a
+volume or tmpfs the worker can write. Host/dev images must not contain it. Later phases: real golden schema,
+`apply_checkpoint`, artifact lock.
+
+**Open questions / gotchas:**
+- `_MARKER_ROOT`/`_MARKER_OWNER_UID`/`_worker_uid` are module-private only so tests can aim them at a temp tree;
+  nothing reads them from the environment.
+- A root-owned marker with a worker running as uid 0 is refused (the worker could rewrite it).
+- Strict mode still opens `HELIX_MODELS_DIR` itself with `O_NOFOLLOW`; a symlinked models dir is refused.
+
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 phase A: worker model policy)
+
+**Timestamp:** 2026-12-20 01:15 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+176b0fa Add image-only model policy for worker model loading (S1.7 phase A)
+```
+```
+On branch t3/worker-model-policy
+Changes not staged for commit:
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+```
+
+**Current task:** phase A only, on 304d906 (this branch was fast-forwarded from the stale 1f435a4 to
+origin/master 304d906 first; no commits of its own were lost). Local only, not pushed.
+
+**What shipped:**
+- `worker/helix/tools/model_policy.py`: `policy_from_env` (unset means host; exactly `image-strict-v1`
+  means strict; any other value raises), `load_model` (host: `constructor(name, **host_kwargs)` as before;
+  image: constructor gets only `BAKED_MODELS[kind].path` + `trust_remote_code` from the baked spec +
+  `local_files_only=True`, and `HF_HUB_OFFLINE=1` is required), `read_checkpoint` (descriptor-relative
+  `O_NOFOLLOW` traversal from `HELIX_MODELS_DIR`, `fstat` regular and `st_nlink == 1`, each schema file read
+  once with per-file and total caps on bytes actually read, unknown entries rejected, JSON shape and
+  safetensors header validated in memory).
+- Hooks: `Embedder._load`, `Reranker._load` and the trainer's base-model load call `load_model`.
+- `GOLDEN_CHECKPOINT_SCHEMA = None` and there is no default `apply_checkpoint`, so every checkpoint load is
+  refused in image mode (before any file is opened, and before the constructor). No trainer format invented.
+
+**Evidence:** new tests are inert (constructor spies, synthetic fixtures with a test-owned schema). Windows:
+`test_model_policy*.py` 57 passed + 46 POSIX-only skipped; full worker suite 376 passed, 46 skipped, 4 failed
+(the same 4 fail on 304d906 without my change, see ISSUES.md "Windows host"). Linux (WSL Ubuntu, pure-stdlib
+runner, no pytest install): `test_model_policy.py` 94 passed, none skipped. Mutants (drop nlink, regular-file,
+no-follow on file/dir/root, actual-read per-file and total caps, size-changed, unknown-entry, O_NONBLOCK,
+validate-before-constructor, constructor-gets-name) each fail a test. `ruff check .` and `ruff format --check .`
+clean; `mypy --strict helix/` shows only the 2 pre-existing errors (`rate_limit.py:84`, `train.py` safe_open).
+Not run: `make lint` (holdout checksum), `make test` (Go/web), anything with Docker, network or models.
+
+**What's next (not done here):**
+- Go/web lane: the image must set `HELIX_MODEL_POLICY=image-strict-v1`, `HF_HUB_OFFLINE=1`, an absolute
+  `HELIX_MODELS_DIR`, and bake reviewed models at the provisional `BAKED_MODELS` paths
+  (`/opt/helix/models/nomic-embed-text-v1.5` with its reviewed modeling code and a `config.json` whose
+  `auto_map` points at local files, `/opt/helix/models/bge-reranker-base`). Confirm or change those paths.
+- Later phases: real golden schema from a real trainer output, an `apply_checkpoint` (state-dict from the
+  validated bytes), artifact lock, serving extraction in `embedder_resolver._checkpoint_dir`.
+
+**Open questions / gotchas:**
+- The brief's design document was not in the repo or the task, so marker name/value, env requirements,
+  baked paths and the `FileSpec` kinds are my reading of it; rename freely, tests parametrize on constants.
+- `serving/<job_id>` extraction (`embedder_resolver`) and `promote.py` still pass absolute checkpoint dirs
+  to `Embedder`; in image mode those now hit the refusal above until the golden schema lands.
+- Strict mode opens `HELIX_MODELS_DIR` itself with `O_NOFOLLOW`; a symlinked models dir is refused.
+- On Windows the traversal tests skip; run them on Linux (see ISSUES.md).
+
 ## 2026-12-19 — Devin (T3 Code) → captain (S1.5 correction: embedding outcome mapping and incomplete results)
 
 **Timestamp:** 2026-12-19 EST
@@ -1300,6 +1972,7 @@ propagation) is still open: a cancelled task keeps running until it reports, the
   `codes.Internal` (unchanged, to avoid changing worker retry behaviour).
 - Windows host: test binaries are sometimes blocked by an application-control policy; rerun
   (see ISSUES.md "Windows host").
+
 ## 2026-12-19 — Devin → next session (S2.4 test env fix + local dense run note)
 
 **Timestamp:** 2026-12-19 EST

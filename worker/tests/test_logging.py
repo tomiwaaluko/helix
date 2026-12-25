@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import helix
 import helix.logging as hlog
 
@@ -78,3 +80,10 @@ async def test_spans_propagate_across_gather(tmp_path: Path) -> None:
     for c in children:
         assert c["parent_span_id"] == parent["span_id"]
         assert c["trace_id"] == "t"
+
+
+def test_spans_path_env_overrides_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HELIX_SPANS_PATH", str(tmp_path / "env.jsonl"))
+    with hlog.SpanLogger().span("solo", "task"):
+        pass
+    assert len(_read(tmp_path / "env.jsonl")) == 1

@@ -548,9 +548,11 @@ async def _run(
         # Env only: a CLI flag would expose the token in the process list.
         grpc_token=os.environ.get("HELIX_GRPC_TOKEN"),
         tls_ca_file=grpc_tls_ca_file,
+        ack_wait_s=float(os.environ.get("HELIX_NATS_ACK_WAIT_S", "30")),
+        max_deliver=int(os.environ.get("HELIX_NATS_MAX_DELIVER", "5")),
     ) as engine:
         engine.register_workflow("deep_research", handle_deep_research)
-        engine.register_workflow("finetune_job", handle_finetune_job)
+        engine.register_workflow("finetune_job", handle_finetune_job, at_most_once=True)
         logger.info("worker ready — consuming from pool %s", pool)
         await engine.run()
 

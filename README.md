@@ -248,11 +248,12 @@ helm install helix infra/helm/helix \
   -n helix --create-namespace \
   --set secrets.apiToken=<your-token>
 
-# Production
+# Production: values-prod.yaml refuses to render without all four
 helm install helix infra/helm/helix \
   -n helix --create-namespace \
   -f infra/helm/helix/values-prod.yaml \
   --set secrets.apiToken=<your-token> \
+  --set secrets.grpcToken=<strong-token> \
   --set secrets.postgresPassword=<password> \
   --set secrets.minioRootPassword=<password>
 ```
