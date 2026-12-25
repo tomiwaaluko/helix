@@ -118,14 +118,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # `latest` follows the highest vX.Y.Z tag only, so pushing an older tag cannot move it back.
+      - id: newest
+        run: |
+          newest=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          latest=false
+          if [ "$GITHUB_REF" = "refs/tags/$newest" ]; then latest=true; fi
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/tomiwaaluko/helix-worker
+          flavor: latest=false
           tags: |
             type=sha,format=long
             type=ref,event=branch
             type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ steps.newest.outputs.latest }}
       # Same context, Dockerfile and cache as the verified build, so the layers are the ones the
       # checks above ran against.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
