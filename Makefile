@@ -1,7 +1,8 @@
 .PHONY: seed eval eval-full eval-final finetune test test-eval-smoke lint fmt dev dev-down \
         seed-bright check-bright proto build orchestrator collector worker test-integration test-store \
         web web-install web-build web-lint web-test web-gate \
-        sandbox-check sandbox-pack sandbox-pack-check sandbox-replay-check sandbox-rehearse sandbox-down
+        sandbox-check sandbox-pack sandbox-pack-check sandbox-replay-check sandbox-rehearse sandbox-down \
+        images image-orchestrator image-collector image-web image-check image-smoke
 
 # Boot Qdrant + Postgres + NATS (M1 stack)
 dev:
@@ -172,6 +173,37 @@ web-test: web-install
 
 # Full dashboard gate: types, lint, typecheck, unit tests, production build.
 web-gate: web-lint web-test web-build
+
+# ── Container images (infra/docker/; see infra/docker/README.md) ──────────────
+# Local tags only (helix-<name>:$(IMAGE_TAG)); nothing here logs in or pushes. Builds go
+# through scripts/image_build.sh, which builds from the git objects of the resolved HEAD commit
+# (a verified snapshot of the files each image needs; uncommitted and untracked files cannot
+# reach a build) and forces BuildKit; do not run `docker build` on the checkout directly. They
+# need a Docker daemon. image-check is static: Python and pytest only, no daemon.
+IMAGE_TAG ?= local
+# POSIX bash for the image scripts. On Windows a bare `bash` can be the WSL launcher in
+# C:\Windows\System32, which cannot run them: run make from Git Bash, or pass
+# IMAGE_BASH="C:/Program Files/Git/bin/bash.exe". Nothing global needs to change.
+IMAGE_BASH ?= bash
+GO_IMAGE_ROOTS = go.mod go.sum cmd internal gen migrations
+
+images: image-orchestrator image-collector image-web
+
+image-orchestrator:
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.golang orchestrator helix-orchestrator:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+
+image-collector:
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.golang collector helix-collector:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+
+image-web:
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.web web helix-web:$(IMAGE_TAG) web
+
+image-check:
+	python3.12 -m pytest infra/docker -q
+
+# Runs the built images (needs a daemon and `make images`); needs no external services.
+image-smoke:
+	IMAGE_TAG=$(IMAGE_TAG) "$(IMAGE_BASH)" scripts/image_smoke.sh
 
 # BRIGHT biology mini-experiment
 # Downloads BRIGHT, builds corpus (~10.5k docs) and BM25 index, indexes into Qdrant.

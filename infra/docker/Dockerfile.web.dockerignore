@@ -1,0 +1,35 @@
+# Build context for the dashboard image (Dockerfile.web, repo root).
+# Deny everything, allow web/ only, then deny dependencies, build output and anything
+# credential-shaped. Needs BuildKit (a per-Dockerfile ignore file is ignored by the legacy
+# builder). `make image-check` also fails when an untracked file would still enter the
+# context.
+*
+!web/
+
+web/node_modules
+web/.next
+web/out
+web/coverage
+web/next-env.d.ts
+**/*.tsbuildinfo
+**/.env
+**/.env.*
+**/*.env
+**/.envrc
+**/.npmrc
+**/.yarnrc
+**/.yarnrc.yml
+**/.pnpmrc
+**/.netrc
+**/.vercel
+**/.git
+**/.aws
+**/.ssh
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.crt
+**/*credentials*
+**/*secret*
+**/.DS_Store
