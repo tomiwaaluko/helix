@@ -132,12 +132,49 @@ jobs:
       - name: Install chart and run smoke checks
         run: bash infra/helm/ci/kind-smoke.sh
 
+  # Installs the pre-hardening chart (datastores as root), seeds data, upgrades to this chart
+  # and checks that every datastore starts again with its data (infra/helm/ci/kind-upgrade.sh).
+  helm-kind-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: lint
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.14.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the datastore clients
+        run: pip install "nats-py>=2.3" "boto3>=1.34"
+      - name: Create kind cluster
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          cluster_name: helix
+      - name: Upgrade from the pre-hardening chart
+        run: bash infra/helm/ci/kind-upgrade.sh
+
   # The compose dev stack enforces the same NATS users, Redis requirepass and scoped MinIO user.
   compose-auth:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A minio_data volume from the old root-running image: MinIO as root writes an object.
+      - name: Seed a root-written MinIO volume
+        run: |
+          set -x
+          compose() { docker compose -f infra/compose/docker-compose.yml "$@"; }
+          mc_image=$(compose config --format json | jq -er '.services["minio-init"].image')
+          compose run -d --name old-minio --user 0:0 --service-ports --no-deps minio \
+            server /data --console-address ":9001"
+          mc="docker run --rm -i --network host --entrypoint sh -e MC_HOST_root=http://helix:helixhelix@127.0.0.1:9100 $mc_image -ec"
+          $mc 'i=0; until mc ready root >/dev/null 2>&1; do i=$((i+1)); [ $i -lt 60 ] || exit 1; sleep 2; done
+               mc mb root/helix-blobs; echo old | mc pipe root/helix-blobs/from-root'
+          docker stop old-minio && docker rm old-minio
       - name: Boot NATS, Redis and MinIO
         run: |
           docker compose -f infra/compose/docker-compose.yml up -d --wait nats redis
@@ -160,6 +197,7 @@ jobs:
             | jq -er '.services["minio-init"].image')
           mc="docker run --rm -i --network host --entrypoint mc -e MC_HOST_app=http://helix-app:helix-app-dev@127.0.0.1:9100 $mc_image"
           $mc ls app/helix-blobs
+          [ "$($mc cat app/helix-blobs/from-root)" = old ]
           echo hi | $mc pipe app/helix-blobs/compose-smoke
           must_fail $mc mb app/not-allowed
           must_fail $mc admin info app
