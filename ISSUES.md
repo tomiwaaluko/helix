@@ -400,9 +400,10 @@
   intended: the operator curates a new canary split. Jobs that never finalize (a cancelled run, a
   failed dispatch, a dead worker) stay `pending` and keep counting. The CLI counts only jobs that
   recorded a `canary_sha256`, so its count starts at 1 on an existing `--db`.
-- **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
-  phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
-  (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
+- **Where the count runs low:** a `failed` job counts only when its linked embedding job had
+  reached `evaluating`: still `evaluating` (the shape a failure left before S1.5) or `failed` with
+  `metrics.reached_evaluating = true` (written by `FinalizeFinetuneJob` since S1.5), so a failure
+  after the gate (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
   creation is best-effort). A redelivered task that judges twice counts once. (Earlier, two jobs
   created at the same instant could share a count; S1.4 follow-up serialized creation per eval
   split with `pg_advisory_xact_lock`, see "Before deploying S1.4".)
@@ -613,10 +614,19 @@
   Windows path (`file://C:\...`), which is not a valid URL.
 - **Fix:** the store test helper uses the relative source `file://../../migrations` (the same
   form `cmd/orchestrator/main.go` uses), which works on every OS. For the policy block: retry the
-  package until it runs. `go build` and `go vet` were not blocked in this session.
+  package until it runs. `go build` and `go vet` were not blocked in this session. In S1.5 the
+  store package's test binary was blocked on 15+ consecutive plain retries of the same source
+  (PowerShell hit the same block, and the Postgres-tagged binary was blocked every time), while
+  other packages ran. That is evidence, not a fix: do not work around the policy (no rebuilding
+  to change the executable, no moving it). Treat a package whose tests will not run here as
+  unverified and verify it on the approved Linux runner: the CI `go` job (`go test ./cmd/...
+  ./internal/...`) and the `store` job (`make test-store` against a Postgres 15 service), both in
+  `.github/workflows/ci.yml`. `go build` and `go vet` (with and without `-tags integration`)
+  are not blocked and still type-check the tagged tests locally.
 - **Guard:** none; the relative URL is covered by every store integration test.
-- **Watch for:** a test run that fails with `Application Control` is not a test failure. Rerun it
-  before reading anything into it.
+- **Watch for:** a test run that fails with `Application Control` is not a test failure, and a
+  plain rerun sometimes passes. If it keeps failing, say so in the handoff and leave verification
+  of that package to the approved Linux runner.
 
 ### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
 
@@ -779,6 +789,64 @@
 ---
 
 ## Pipeline / design traps
+
+### A finished finetune task was matched to its embedding job by a worker-supplied ID and could half-apply
+
+- **Date / session:** 2026-12-19, Devin (S1.5)
+- **Symptom:** `CompleteTask` finalized the finetune job through the task's run, but the embedding
+  job through `output_json.job_id`, a value the worker writes. An output naming another job (or
+  none) updated the wrong embedding row or none, and the two updates were separate statements, so
+  a failure between them left a finalized finetune job with an in-flight embedding job. An
+  outcome the `embedding_job_status` enum does not have failed the cast and was only logged,
+  stranding the embedding job in flight, and an empty outcome was finalized as `done`. A failed
+  task left the embedding job in its last phase, and the canary count relied on that phase being
+  `evaluating`.
+- **Root cause:** finalization read its target from the payload instead of the stored linkage,
+  and wrote the two rows in two independent statements outside any transaction.
+- **Fix:** `internal/store/finalize.go`, `finetune.go`, `internal/grpc/server.go`.
+  `FinalizeFinetuneJob` runs once after an accepted completion and does everything in one short
+  transaction: lock run, task, finetune job, embedding job (the S1.4 order), find both jobs through
+  task -> run -> `finetune_jobs.run_id` -> `embedding_jobs.finetune_job_id`, then write them.
+  Valid outcomes keep their finetune status and raw `outcome`; the embedding job is `promoted` for
+  `promoted` and `archived` for `archived`, `no_failures` and `no_triplets`, with the worker's
+  metrics plus the raw `outcome`. Treatment of incomplete or unrecognized returns (no new
+  statuses): an accepted `succeeded` result that is not a usable outcome fails both jobs, so none is
+  left pending. The embedding job's `metrics.reason` is `missing_output` (no bytes or JSON
+  `null`), `malformed_output` (valid JSON that is not an object, a field of the wrong type, or a
+  `failures` or `triplets` outside 0..2147483647, the range of the Postgres `INTEGER` columns, so
+  the projection cannot fail on range after the completion was accepted),
+  `missing_outcome` (absent, null or empty) or `unsupported_outcome` (anything but the four
+  outcomes, including `done`); the finetune job's `error` is `incomplete result: <code>`. The
+  outcome is decoded once, from the exact `outcome` key (Go's decoder is case-insensitive, so a
+  `Outcome` key used to be able to set the status and promotion while another value was stored as
+  the raw outcome); case-variant keys are ignored. The raw outcome is kept wherever it can be read
+  (`finetune_jobs.outcome`, `metrics.outcome`), worker numbers and metrics are kept only when the
+  whole output parsed, and a worker `reason` moves to `metrics.worker_reason`. `config`, `gate`,
+  `paired` and `deltas` are opaque by design: any valid JSON is stored as sent, and a wrong-shaped
+  one is not a malformed output. Invalid JSON and whitespace-only bytes never reach the finalizer
+  through a completion: `tasks.output` is JSONB, so `CompleteTask` fails before accepting, the
+  worker gets an error and may retry, and nothing is written (the finalizer still handles such
+  bytes if a caller passes them directly). A failed task, or a failed embedding job from an
+  incomplete result, records `metrics.reached_evaluating` from the embedding job's stored phase
+  before the write. The canary count counts that marker alongside the legacy `evaluating` shape.
+  The gRPC server no longer parses the output or writes embedding outcomes itself.
+  `UpdateEmbeddingJobOutcome` stays on the store but is no longer called by the server.
+- **Guard:** `internal/store/finalize_test.go` (planning, enum mapping, count range, exact-key
+  outcome, opaque metrics; no database) and `internal/store/finalize_integration_test.go` (linkage,
+  every outcome, unusable results through the real completion path including out-of-range counts and
+  case-variant keys, invalid JSON rejected before acceptance, failed-task marker, canary counts,
+  transaction rollback, duplicate and concurrent completion, cancel, unlinked tasks, lock order
+  against cancel and phase updates), plus the server tests in `internal/grpc`.
+- **Watch for:** the write is still a second transaction after `CompleteTask` commits. If it
+  fails (logged as `FinalizeFinetuneJob failed (non-fatal)`) the task is complete and its jobs stay
+  in flight; nothing retries it. A superseded or duplicate completion never finalizes. Durable
+  reconciliation (lease, sweeper, outbox) is S5.2. A status other than `succeeded` or `failed`
+  (a task still running) is not a completion and changes no job. Canary accounting for an
+  incomplete result follows the failed-job rule (it counts only if the embedding job had reached
+  `evaluating`), where the former `done` always counted. Finalization writes a finetune job only
+  while its status is `pending`, `mining`, `training` or `promoting`, so every status it writes
+  is final. Rows written before S1.5 can still hold `done` or an unrecognised status, and embedding
+  rows `no_failures`, `no_triplets` or `done`.
 
 ### Before deploying S1.4 (cancel correctness): rollout checklist
 

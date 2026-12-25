@@ -48,10 +48,13 @@ type FinetuneTaskOutput struct {
 	AfterRecall  float64         `json:"after_recall"`
 	Failures     int             `json:"failures"`
 	Triplets     int             `json:"triplets"`
-	Config       json.RawMessage `json:"config,omitempty"`       // TrainConfig as JSON; empty when no training ran
+	Config       json.RawMessage `json:"config,omitempty"`       // TrainConfig as JSON; empty when no training ran; opaque
 	ArtifactURI  string          `json:"artifact_uri,omitempty"` // s3:// URI of the uploaded checkpoint; empty when S3 unset
 	Error        string          `json:"error,omitempty"`
-	// The promotion gate's decision (S3.1), copied into embedding_jobs.metrics as-is.
+	// The promotion gate's decision (S3.1), copied into embedding_jobs.metrics as-is. Config, Gate,
+	// Paired and Deltas are opaque on purpose: any valid JSON value is stored as the worker sent
+	// it, and the store does not check its shape. Outcome is decoded only from the exact
+	// "outcome" key by planFinalization; Failures and Triplets must fit a Postgres INTEGER.
 	Reason string          `json:"reason,omitempty"` // why a candidate was archived
 	Gate   json.RawMessage `json:"gate,omitempty"`   // rule, parameters, checks, verdict
 	Paired json.RawMessage `json:"paired,omitempty"` // paired CI, p-values, flip counts
@@ -72,9 +75,10 @@ type FinetuneJobStore interface {
 	// ListFinetuneJobs returns the 50 most recent finetune jobs.
 	ListFinetuneJobs(ctx context.Context) ([]FinetuneJob, error)
 
-	// FinalizeFinetuneJob updates a finetune job when its task completes.
-	// It looks up the job via the task_id → run_id → finetune_jobs.run_id chain.
-	// No-op when no matching job exists (safe to call for non-finetune tasks).
+	// FinalizeFinetuneJob writes a completed task's outcome to its finetune job and embedding
+	// job in one transaction. Both are found via the task -> run -> finetune_jobs.run_id ->
+	// embedding_jobs.finetune_job_id linkage, never through the output. No-op when no matching
+	// job exists (safe to call for non-finetune tasks) or the job is cancelled.
 	FinalizeFinetuneJob(ctx context.Context, taskID string, outputJSON []byte, taskStatus string) error
 }
 
@@ -142,10 +146,11 @@ func createFinetuneJob(ctx context.Context, tx pgx.Tx, in FinetuneJobInput) (Fin
 	// Counts every earlier job on the split except those that ended before the gate. In-flight
 	// jobs count, so jobs queued together see each other; one never finalized (cancelled,
 	// undispatched, dead worker) keeps counting (high). A failed job counts when its embedding
-	// job had reached the evaluating phase, which a failed task leaves in place. It counts low
-	// when a redelivered task judges twice and for a failed job with no linked embedding job.
-	// Jobs created at the same instant on one split no longer both count low: creation is
-	// serialized above.
+	// job had reached the evaluating phase: either still marked evaluating (a failure recorded
+	// before the marker existed left the phase in place) or failed with metrics.reached_evaluating
+	// set by FinalizeFinetuneJob. It counts low when a redelivered task judges twice and for a
+	// failed job with no linked embedding job. Jobs created at the same instant on one split no
+	// longer both count low: creation is serialized above.
 	var prior int
 	if err := tx.QueryRow(ctx,
 		`SELECT count(*) FROM finetune_jobs fj
@@ -153,7 +158,9 @@ func createFinetuneJob(ctx context.Context, tx pgx.Tx, in FinetuneJobInput) (Fin
 		   AND (fj.status NOT IN ('failed', 'no_failures', 'no_triplets')
 		        OR (fj.status = 'failed' AND EXISTS (
 		              SELECT 1 FROM embedding_jobs ej
-		              WHERE ej.finetune_job_id = fj.id AND ej.status = 'evaluating')))`,
+		              WHERE ej.finetune_job_id = fj.id
+		                AND (ej.status = 'evaluating'
+		                     OR (ej.status = 'failed' AND ej.metrics->>'reached_evaluating' = 'true')))))`,
 		in.EvalSplit,
 	).Scan(&prior); err != nil {
 		return FinetuneJob{}, fmt.Errorf("finetune store: count canary uses: %w", err)
@@ -265,84 +272,6 @@ func (s *PostgresFinetuneJobStore) ListFinetuneJobs(ctx context.Context) ([]Fine
 		return nil, fmt.Errorf("finetune store: iterate jobs: %w", err)
 	}
 	return jobs, nil
-}
-
-func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(
-	ctx context.Context,
-	taskID string,
-	outputJSON []byte,
-	taskStatus string,
-) error {
-	if taskStatus == "failed" {
-		// Mark failed; no metrics to extract.
-		_, err := s.pool.Exec(ctx, `
-			UPDATE finetune_jobs fj
-			SET    status     = 'failed',
-			       error      = 'task failed',
-			       updated_at = now()
-			FROM   tasks   t
-			JOIN   runs    r  ON r.id   = t.run_id
-			JOIN   workflows w ON w.id  = r.workflow_id
-			WHERE  t.id   = $1
-			  AND  w.name = 'finetune_job'
-			  AND  fj.run_id = r.id
-			  AND  fj.status <> 'cancelled'`,
-			taskID,
-		)
-		if err != nil {
-			return fmt.Errorf("finetune store: finalize failed job: %w", err)
-		}
-		return nil
-	}
-
-	if len(outputJSON) == 0 {
-		return nil
-	}
-
-	var out FinetuneTaskOutput
-	if err := json.Unmarshal(outputJSON, &out); err != nil {
-		return fmt.Errorf("finetune store: unmarshal task output: %w", err)
-	}
-	if out.JobID == "" {
-		// Not a finetune task output.
-		return nil
-	}
-
-	finalStatus := out.Outcome
-	if finalStatus == "" {
-		finalStatus = "done"
-	}
-
-	_, err := s.pool.Exec(ctx, `
-		UPDATE finetune_jobs fj
-		SET    status       = $2,
-		       failures     = $3,
-		       triplets     = $4,
-		       before_recall = $5,
-		       after_recall  = $6,
-		       outcome      = $7,
-		       error        = $8,
-		       updated_at   = now()
-		FROM   tasks   t
-		JOIN   runs    r  ON r.id   = t.run_id
-		JOIN   workflows w ON w.id  = r.workflow_id
-		WHERE  t.id   = $1
-		  AND  w.name = 'finetune_job'
-		  AND  fj.run_id = r.id
-		  AND  fj.status <> 'cancelled'`,
-		taskID,
-		finalStatus,
-		out.Failures,
-		out.Triplets,
-		out.BeforeRecall,
-		out.AfterRecall,
-		out.Outcome,
-		out.Error,
-	)
-	if err != nil {
-		return fmt.Errorf("finetune store: finalize job: %w", err)
-	}
-	return nil
 }
 
 // FinetuneSubmitInput describes one finetune job to create, link and make dispatchable.
