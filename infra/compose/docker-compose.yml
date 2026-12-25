@@ -95,7 +95,9 @@ services:
       retries: 5
 
   # The MinIO server now runs as uid 65532; hand it a minio_data volume written by the old
-  # root-running image. Changes nothing when the owner is already right.
+  # root-running image. Changes nothing when the owner is already right. `up` can run this again
+  # beside a live server, whose temp files vanish mid-walk, so success is judged by what is left
+  # with the wrong owner, not by find's exit status.
   minio-permissions:
     image: cgr.dev/chainguard/minio-client:latest-dev@sha256:683c16c80ccf9d4dfc137a6746edf533eafcc38e82145d69410cc153c47dfd0a
     user: "0:0"
@@ -103,7 +105,11 @@ services:
       - minio_data:/data
     entrypoint: ["sh", "-ec"]
     command:
-      - find /data \( ! -user 65532 -o ! -group 65532 \) -exec chown -h 65532:65532 {} +
+      - |
+        wrong() { find /data \( ! -user 65532 -o ! -group 65532 \) "$$@"; }
+        wrong -exec chown -h 65532:65532 {} + || true
+        left=$$(wrong || true)
+        [ -z "$$left" ] || { echo "not owned by 65532: $$left" >&2; exit 1; }
 
   minio:
     # MinIO stopped publishing to Docker Hub. Both MinIO images here are pinned by digest and

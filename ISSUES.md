@@ -37,7 +37,10 @@
   were unaffected: their entrypoints already dropped to the uid the new chart uses. A fresh
   install never shows this, so the first kind smoke test passed.
 - **Fix:** `helix.fixOwnership` root init container (`templates/_helpers.tpl`), compose
-  `minio-permissions` service.
+  `minio-permissions` service. That service first failed in CI with `find:
+  /data/.minio.sys/tmp-old: No such file or directory`: `docker compose up minio-init` runs it a
+  second time beside a live server, so it now checks for leftovers instead of trusting `find`'s
+  exit status.
 - **Guard:** CI `helm-kind-upgrade` (`infra/helm/ci/kind-upgrade.sh`) and the seeded root-owned
   volume in `compose-auth`; the upgrade job failed and the compose job hung on `2f5886b`, before
   the fix.
