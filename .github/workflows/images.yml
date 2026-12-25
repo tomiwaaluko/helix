@@ -1,0 +1,211 @@
+name: images
+
+# Builds the orchestrator, collector and dashboard images natively on linux/amd64 and
+# linux/arm64 runners, runs the offline image smoke (scripts/image_smoke.sh) and a connected
+# startup test against Postgres 15, ClickHouse 24.3 and NATS 2.10 that sends one OTLP span
+# through the collector into ClickHouse (scripts/image_connected_smoke.sh). The images that
+# passed those checks are the ones published, as multi-arch manifests on ghcr.io, and only for
+# pushes to master or v* tags: pull requests never get a token that can write packages.
+# The worker image has its own workflow. Third-party actions are pinned by commit SHA.
+
+on:
+  pull_request:
+    paths:
+      - "cmd/**"
+      - "internal/**"
+      - "gen/**"
+      - "migrations/**"
+      - "web/**"
+      - "go.mod"
+      - "go.sum"
+      - "infra/docker/**"
+      - "scripts/image_*.sh"
+      - "Makefile"
+      - ".github/workflows/images.yml"
+  push:
+    branches: [master]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build and smoke (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    # Throwaway dummy credentials (public, CI-only). The connected smoke asserts that none of
+    # them appears in any container log. Service env cannot read the job env, so they repeat.
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: helix
+          POSTGRES_PASSWORD: ci-dummy-pg-Zq81
+          POSTGRES_DB: helix
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U helix" --health-interval 5s --health-timeout 5s --health-retries 20
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.3
+        env:
+          CLICKHOUSE_USER: helix
+          CLICKHOUSE_PASSWORD: ci-dummy-ch-Wv52
+        ports:
+          - 127.0.0.1:9000:9000
+          - 127.0.0.1:8123:8123
+        options: >-
+          --health-cmd "wget -qO- http://localhost:8123/ping" --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      IMAGE_TAG: ci-${{ github.sha }}
+      PG_PASSWORD: ci-dummy-pg-Zq81
+      CH_PASSWORD: ci-dummy-ch-Wv52
+      NATS_PASSWORD: ci-dummy-nats-Ky37
+      API_TOKEN: ci-dummy-api-Rt64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Offline image checks (infra/docker)
+        run: |
+          python -m pip install --disable-pip-version-check -q pytest==8.4.2
+          python -m pytest infra/docker -q
+      - name: Build images from the checked-out commit
+        run: make images IMAGE_TAG="$IMAGE_TAG"
+      - name: Offline image smoke
+        run: make image-smoke IMAGE_TAG="$IMAGE_TAG"
+      # A service container cannot take command arguments, and JetStream needs -js.
+      - name: Start NATS 2.10 (JetStream, password auth)
+        run: |
+          docker run -d --name helix-ci-nats -p 127.0.0.1:4222:4222 nats:2.10 \
+            -js --user helix --pass "$NATS_PASSWORD" >/dev/null
+          for _ in $(seq 30); do
+            (exec 3<>/dev/tcp/127.0.0.1/4222) 2>/dev/null && exit 0
+            sleep 1
+          done
+          echo "NATS did not open 127.0.0.1:4222" >&2
+          exit 1
+      - name: Connected startup smoke
+        run: |
+          {
+            echo "### ${{ matrix.arch }} images (${{ matrix.runner }})"
+            echo
+          } >>"$GITHUB_STEP_SUMMARY"
+          REPORT="$GITHUB_STEP_SUMMARY" scripts/image_connected_smoke.sh
+          echo >>"$GITHUB_STEP_SUMMARY"
+        env:
+          ORCHESTRATOR_IMAGE: helix-orchestrator:${{ env.IMAGE_TAG }}
+          COLLECTOR_IMAGE: helix-collector:${{ env.IMAGE_TAG }}
+          WEB_IMAGE: helix-web:${{ env.IMAGE_TAG }}
+          DATABASE_URL: postgres://helix:${{ env.PG_PASSWORD }}@127.0.0.1:5432/helix?sslmode=disable
+          NATS_URL: nats://helix:${{ env.NATS_PASSWORD }}@127.0.0.1:4222
+          CLICKHOUSE_URL: clickhouse://helix:${{ env.CH_PASSWORD }}@127.0.0.1:9000/default
+          CLICKHOUSE_USER: helix
+          CLICKHOUSE_PASSWORD: ${{ env.CH_PASSWORD }}
+          HELIX_API_TOKEN: ${{ env.API_TOKEN }}
+          SECRET_MARKERS: ${{ env.PG_PASSWORD }},${{ env.CH_PASSWORD }},${{ env.NATS_PASSWORD }},${{ env.API_TOKEN }}
+      - name: Stop NATS
+        if: always()
+        run: docker rm -f helix-ci-nats >/dev/null 2>&1 || true
+      - name: Save the tested images for publishing
+        if: github.event_name == 'push'
+        run: |
+          docker save "helix-orchestrator:$IMAGE_TAG" "helix-collector:$IMAGE_TAG" "helix-web:$IMAGE_TAG" \
+            | gzip -1 >"$RUNNER_TEMP/images-${{ matrix.arch }}.tar.gz"
+      - name: Upload the tested images
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images-${{ matrix.arch }}
+          path: ${{ runner.temp }}/images-${{ matrix.arch }}.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: publish to ghcr.io
+    needs: build
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_TAG: ci-${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: images-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      # master -> master, sha-<12>; vX.Y.Z -> X.Y.Z (what infra/helm/helix references), X.Y, latest;
+      # a prerelease tag vX.Y.Z-rc.N gets only X.Y.Z-rc.N.
+      - name: Compute tags
+        id: tags
+        run: |
+          case $GITHUB_REF in
+            refs/heads/master) tags="master sha-${GITHUB_SHA::12}" ;;
+            refs/tags/v*)
+              v=${GITHUB_REF_NAME#v}
+              [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a semver tag: $GITHUB_REF_NAME" >&2; exit 1; }
+              tags=$v
+              [[ $v == *-* ]] || tags="$tags ${v%.*} latest"
+              ;;
+            *) echo "unexpected ref $GITHUB_REF" >&2; exit 1 ;;
+          esac
+          echo "tags=$tags" >>"$GITHUB_OUTPUT"
+          echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >>"$GITHUB_OUTPUT"
+      - name: Log in to ghcr.io
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Push per-arch images and multi-arch manifests
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+          REGISTRY: ${{ steps.tags.outputs.registry }}
+        run: |
+          set -euo pipefail
+          staging=sha-${GITHUB_SHA::12}
+          for arch in amd64 arm64; do
+            docker load -q -i "$RUNNER_TEMP/images/images-$arch.tar.gz"
+            for name in orchestrator collector web; do
+              src=helix-$name:$IMAGE_TAG
+              got=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$src")
+              [[ $got == linux/$arch ]] || { echo "$src is $got, want linux/$arch" >&2; exit 1; }
+              docker tag "$src" "$REGISTRY/helix-$name:$staging-$arch"
+              docker push -q "$REGISTRY/helix-$name:$staging-$arch"
+            done
+          done
+          for name in orchestrator collector web; do
+            args=()
+            for t in $TAGS; do args+=(-t "$REGISTRY/helix-$name:$t"); done
+            docker buildx imagetools create "${args[@]}" \
+              "$REGISTRY/helix-$name:$staging-amd64" "$REGISTRY/helix-$name:$staging-arm64"
+            for t in $TAGS; do
+              echo "### $REGISTRY/helix-$name:$t"
+              docker buildx imagetools inspect "$REGISTRY/helix-$name:$t" | sed -n '1,20p'
+            done | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Log out of ghcr.io
+        if: always()
+        run: docker logout ghcr.io

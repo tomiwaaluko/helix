@@ -84,6 +84,129 @@
 
 ---
 
+## Container images
+
+### `infra/docker/Dockerfile.go` was parsed as Go source
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** Root `go build ./...`, `go vet ./...`, `go test ./...` and golangci-lint failed on `infra/docker/Dockerfile.go`; CI's go job runs the first two and the linter.
+- **Root cause:** Go tooling treats any `*.go` file in the module as source, whatever its content.
+- **Fix:** Renamed to `infra/docker/Dockerfile.golang` (and its `.dockerignore`); updated Makefile, scripts, README and tests.
+- **Guard:** `test_no_go_suffixed_files_in_infra_docker` in `infra/docker/test_dockerfiles.py`; CI `go build ./...`.
+- **Watch for:** any new helper file under the module tree ending in `.go`.
+
+### Redaction missed credentials in NATS server lists
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `NATS_URL=nats://u:PW@h1:1,nats://u:PW@h2:notaport` produced `parse "nats://u:PW@h2:notaport": invalid port` with the password intact.
+- **Root cause:** `redact.URLError` masked the whole value and one userinfo found by the last `@`, but nats.go quotes the single list entry that failed to parse.
+- **Fix:** `internal/redact` now masks each comma-separated entry, the userinfo within the authority only, raw and percent-decoded passwords, and credential-like query values. `minio.FromEnv` also redacts `S3_ENDPOINT` from client-init errors.
+- **Guard:** `internal/redact/redact_test.go`, `internal/dispatch/redaction_test.go`, `internal/minio/redaction_test.go`.
+- **Watch for:** new error paths that wrap a connection string without `redact.URLError`.
+
+### Go services log ClickHouse URL credentials at startup
+
+- **Date / session:** 2026-12-20, Devin and Codex (T3 Code)
+- **Symptom:** A dummy ClickHouse password appeared once in each service's Docker logs.
+- **Root cause:** Collector and orchestrator pass the ClickHouse connection URL directly to startup logging.
+- **Fix:** Fixed locally in 2040496. Removed startup URL fields and verified zero dummy marker hits in the rebuilt images.
+- **Guard:** The connected startup rehearsal reproduced the issue using only dummy credentials.
+
+### Git Bash image smoke received 403 but could not read the response body
+
+- **Date / session:** 2026-12-20, Codex (T3 Code)
+- **Symptom:** The dashboard returned HTTP 403 for an untrusted Host, but the smoke script could not find the expected Host-guard message in its temporary output file.
+- **Root cause:** The split capture depended on passing a shell-created temporary path to curl. The status reached stdout while the Bash-side file lacked the required response. The exact path translation was not isolated.
+- **Fix:** Capture the response body and three-digit HTTP status through one stdout stream. The script still asserts both the rejection status and the response message.
+- **Guard:** Daemon-free curl fixture plus a loopback Docker smoke run under Git Bash.
+
+### Untracked files could reach an image build (context guard not wired in; then working-tree reads)
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first version passed the live checkout to BuildKit, and the directory allow-lists in
+  `Dockerfile.*.dockerignore` admit untracked files under allowed paths. The second version took pathnames from the
+  git index but read bytes from the working tree, so a tracked file replaced by a directory (or reached through a
+  symlinked parent) pulled untracked files into the snapshot.
+- **Root cause:** a `.dockerignore` filters a directory; it cannot know what git tracks, and index paths do not
+  describe working-tree bytes. The legacy builder also ignores `<Dockerfile>.dockerignore` entirely.
+  `core.autocrlf=true` (the Windows default) also makes `git archive` emit CRLF, which no longer matches the blobs.
+- **Fix:** `make image-*` call `scripts/image_build.sh`, which resolves HEAD once and builds from
+  `git archive <commit> -- <paths>` (roots plus the Dockerfile and its ignore file) with `DOCKER_BUILDKIT=1`
+  and `core.autocrlf=false`. Before docker runs it requires every tree entry to be a regular blob (symlinks and
+  submodules refused), every archive member to be a regular file or directory with a safe name, the extracted
+  directories to be exactly the parents of the commit's files, and the extracted files to match the commit's blob
+  IDs. Uncommitted edits are not built; the script says so.
+- **Guard:** `infra/docker/test_build.py` runs the real wrapper against a fake `docker` in throwaway repos and on
+  this checkout: no untracked or ignored files, a tracked path replaced by a directory, a symlinked parent,
+  staged-only and working-tree edits, `core.autocrlf=true`, symlink and submodule entries in the commit, and forged
+  archives (extra member, symlink, hardlink, traversal names, altered bytes, extra or empty directories) injected through a `GIT` shim, all
+  refused before docker is called. `test_dockerfiles.py` asserts the Makefile never calls `docker build` directly.
+- **Watch for:** a direct `docker build` on the checkout, a Makefile target that bypasses the wrapper, or a
+  wrapper edit that reads the working tree again.
+
+### Smoke containers could outlive the run
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first `scripts/image_smoke.sh` ran Go containers unbounded without `timeout`, sent only
+  TERM when it existed, and removed the web container by name. The second version bounded calls and removed
+  recorded IDs, but a failed or timed-out `rm` dropped the ID so the exit trap could not retry; a `create` that timed
+  out after the daemon made the container left an ID the client never saw; `SMOKE_TIMEOUT=0` or `KILL_GRACE=0`
+  silently disabled GNU timeout's deadline or kill.
+- **Root cause:** killing the `docker run` client does not stop the container, a name is not an identity, and
+  forgetting an ID is not the same as removing the container.
+- **Fix:** GNU `timeout -k` is required and bounds every docker call; the four timing overrides must be positive
+  integers. Each run labels its containers `io.helix.image-smoke=<random id>`; a removal first checks the label
+  (a mismatch is refused, never removed), a failed removal keeps the ID for 3 bounded rounds at exit, a lost
+  `create` reply is recovered by listing the run label, and any survivor is printed as `UNRECOVERED` with a
+  non-zero exit even when every check passed. Recovery used to suppress listing failures and scan once, so a
+  transient daemon error or a late-visible container left a container behind unreported; discovery now shares
+  the 3-round cleanup budget (failed listings are counted and retried, an ambiguous create keeps polling until
+  the container appears) and anything unconfirmed is printed as `UNCONFIRMED` with the run-label `docker ps`
+  command and a non-zero exit.
+- **Guard:** `infra/docker/test_smoke.py` (fake docker): hung container deadline, failed-then-succeeding removal,
+  permanently failing removal (reported, bounded, non-zero), label mismatch (no `rm`), ambiguous create recovered,
+  transient, persistent and delayed-visibility listing failures, zero and malformed deadlines rejected before any
+  docker call, ownership check precedes every removal, a
+  non-GNU `timeout` stops the run, and no `build`, `pull`, `push`, `login`, `run` or name-based `rm` is issued.
+- **Watch for:** a `docker run`, a `--name`, or a bare `rm -f` in the script.
+
+### Test fixtures inherited `DOCKER` and `CURL` from the caller; bare `bash` is the WSL shim on Windows
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in reviews of S1.7
+- **Symptom:** (design trap) the smoke test put fakes first on `PATH` but the script honours `DOCKER` and `CURL`, so a
+  caller with either set would run the real tools from the "offline" test; a proxy variable or `~/.curlrc` could
+  redirect the real loopback check. Separately, on Windows `bash` resolved to `C:\Windows\System32\bash.exe` (the
+  WSL launcher), which cannot run the scripts or the tests that spawn them. A `git` shim on `PATH` is also not
+  found first from Git Bash, which prepends its own directories, so a fake `timeout` on `PATH` was never
+  selected (one test failed on the captain's Git Bash run) until the script gained `TIMEOUT_CMD`.
+- **Root cause:** overrides were not pinned in the fixture, curl ran with its ambient configuration, and the harness
+  trusted a bare executable name.
+- **Fix:** the fixture sets `DOCKER`, `CURL`, `TIMEOUT_CMD` and (for the build wrapper) `GIT` to the fakes explicitly; the script
+  calls `curl -q -s --noproxy '*'` against `127.0.0.1` only and creates containers with `--pull never`.
+  `infra/docker/gitbash.py` selects Git Bash for the harness (`HELIX_GIT_BASH`, the `bash` next to `git`, standard
+  install paths; each probed with `uname -s`) and never the WSL launcher; the Makefile uses `$(IMAGE_BASH)`
+  (default `bash`; pass `IMAGE_BASH="C:/Program Files/Git/bin/bash.exe"`). No global setting changes.
+- **Guard:** `test_ambient_docker_and_curl_variables_cannot_replace_the_fakes`, a test that every curl call starts
+  with `-q`, carries `--noproxy *`, targets loopback and sends only a `Host` header, and `test_gitbash.py`.
+- **Watch for:** new fixtures that rely on `PATH` alone, or a skipped test suite on Windows (the skip reason names
+  `HELIX_GIT_BASH`).
+
+### A published port cannot reach `next start -H 127.0.0.1`
+
+- **Date / session:** 2026-12-20, Devin (T3 Code)
+- **Symptom:** (design trap) `web/package.json` `start` binds `127.0.0.1`; inside a container that is the
+  container's own loopback, so `docker run -p ...` yields a connection reset.
+- **Root cause:** Docker forwards published ports to the container interface, not its loopback.
+- **Fix:** the web image's entrypoint runs `next start -H 0.0.0.0 -p 3000` directly (no app change); exposure is
+  limited on the host side with `-p 127.0.0.1:3000:3000`, with the Host-header guard in `web/middleware.ts` as
+  the second line. The Go services keep their `127.0.0.1` default and need `BIND_ADDR=0.0.0.0` in a container
+  (as Helm already sets).
+- **Guard:** `infra/docker/test_dockerfiles.py` pins the entrypoint flags; `scripts/image_smoke.sh` (run by the
+  captain, needs a daemon) checks `docker port` is loopback only and that untrusted `Host` values get 403.
+- **Watch for:** `-p 3000:3000` (all interfaces) in docs or compose files, or `--network host`.
+
+---
+
 ## Dashboard
 
 ### A request header skipped the whole Next.js middleware

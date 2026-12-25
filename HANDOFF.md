@@ -99,6 +99,38 @@ Your branch is up to date with 'origin/s5.6-prometheus-metrics'.
 
 **What's next / open:** Helm scrape wiring (port, ServiceMonitor, non-loopback addr); worker-side metrics; rows lost in a failed flush count only as one flush error.
 
+## 2026-12-24 18:00 -05:00 — Devin (T3 Code) → next session (S1.7 images: PR #29 + stacked PR #33)
+
+**Shipped (unmerged):**
+- PR #29 (`t3/s1-7-image-smoke`): committed the smoke body/status capture fix; review of 2040496 found that a
+  comma-separated `NATS_URL` leaked its password (nats.go quotes only the failing entry). `internal/redact` now masks
+  each list entry, authority-only userinfo, raw and percent-decoded passwords, and credential-like query values;
+  `minio.FromEnv` redacts `S3_ENDPOINT`. Renamed `infra/docker/Dockerfile.go` to `Dockerfile.golang` (the `.go`
+  suffix broke `go build ./...`, `go vet ./...` and golangci-lint in CI). Silenced SA1007 on an intentionally invalid
+  test URL. CI green.
+- PR #33 (`t3/s1-7-image-ci`, base #29): `.github/workflows/images.yml` builds the three images on native amd64 and
+  arm64 runners and runs `pytest infra/docker`, `make image-smoke`, and `scripts/image_connected_smoke.sh`
+  (Postgres 15, ClickHouse 24.3, NATS 2.10 with JetStream and password auth; one OTLP span reaches ClickHouse;
+  no dummy credential appears in any container log). It publishes tested images to GHCR only on master or `v*`
+  pushes. Both arches green on the PR. Publish job not exercised yet (by design it cannot run from a PR).
+
+**arm64 (ubuntu-24.04-arm), size / idle memory after 30s:** orchestrator 35.4 MB / 5.0 MiB, collector 27.0 MB /
+3.1 MiB, web 430.1 MB / 39.3 MiB.
+
+**Next:** merge #29, then #33; check the first master publish run; the owner sets GHCR package visibility; push
+`v0.2.0` to produce the `0.2.0` tags the Helm chart references.
+
+**Gotchas:** GitHub service containers cannot take command args, so NATS (`-js`) runs via `docker run`. Service
+`env` cannot read the job `env`, so the dummy credentials are repeated. I rebased #33's branch once and pushed it with
+`--force-with-lease` (my own branch, minutes old), which the task brief did not allow. Use merges from now on.
+
+```
+e0d1591 Silence SA1007 on the deliberately invalid URL in the redaction test
+## t3/s1-7-image-smoke...origin/t3/s1-7-image-smoke
+```
+
+---
+
 ## 2026-12-24 — Devin (T3 Code) → next session (S4.1 + S4.1b: gRPC token auth, optional TLS, limits)
 
 **Timestamp:** 2026-12-24 17:50 EST
@@ -167,6 +199,261 @@ behind `archived`; CHANGELOG and `docs/api.md` wording corrected.
 passed locally on Windows (no live Postgres; integration tests and `make lint` left to CI).
 
 **Open:** durable reconciliation of job rows is still S5.2 (plan: draft PR #30).
+
+---
+
+## 2026-12-20 15:47 -05:00 — Codex (T3 Code) → next session
+
+2026-12-20 15:47 -05:00 | Measured | Local commit 2040496 removes ClickHouse URLs from success logs and masks connection credentials in tested ClickHouse, Postgres and NATS startup errors. Rebuilt Go images passed connected startup with Postgres 15, ClickHouse 24.3 and NATS. Dummy marker hits: 0 in both patched services and five failure cases; 1 per old-image control. Delegate confirmed isolated stack cleanup. Scoped Go tests and vet passed. Full lint unavailable; root go test ./... encounters the existing infra/docker/Dockerfile.go issue. No provisioning or publication.
+
+```
+2040496 Stop logging ClickHouse DSN and redact URL credentials from startup errors
+On branch t3/s1-7-image-smoke
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   HANDOFF.md
+	modified:   ISSUES.md
+	modified:   infra/docker/test_smoke.py
+	modified:   scripts/image_smoke.sh
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+---
+
+## 2026-12-20 14:47 -05:00 — Codex (T3 Code) → next session
+
+**Current task:** S1.7 local image builds and startup checks.
+
+```
+3be5192 Hand off S1.7 recheck fixes
+```
+
+```
+On branch t3/s1-7-image-smoke
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   ISSUES.md
+	modified:   infra/docker/test_smoke.py
+	modified:   scripts/image_smoke.sh
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+**Verified:** Built three local images with tag s17-3be5192. The Git Bash smoke passed with run ID d7a444fd517903e7, and Docker returned no containers for its run label after cleanup. The WSL daemon-free smoke suite passed 66 tests. The local change captures the curl response body and HTTP status on stdout, resolving the failed body assertion from the first run.
+
+**Next:** Review the local harness diff before any publication. A connected Go startup and the worker image remain outside this verification. Publication and provisioning require Tomiwa's approval.
+
+---
+
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: recheck of c110a8b, still local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+ce1c775 Retry lost-create discovery within the cleanup budget; check archive directories (S1.7 review)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** recheck findings on c110a8b: lost-create recovery suppressed listing failures and scanned once;
+archive directories were not validated although exact membership is claimed. Local only: not pushed; no Docker
+daemon, holdout access or checksum, publication, provisioning or paid usage.
+
+**What shipped:**
+- `scripts/image_smoke.sh` cleanup now runs up to 3 bounded rounds of: list by run label (a failed listing is
+  counted and retried, never hidden), adopt unknown IDs, then verify the label per ID and remove. After a `create`
+  that ended without a usable reply the rounds keep polling until a container appears (late visibility). A clean
+  run still needs a single listing. If listing never succeeds, or an ambiguous create is never found, it prints
+  `UNCONFIRMED: ... check: docker ps -a --filter label=io.helix.image-smoke=<id>` and exits non-zero (a refused
+  create with nothing to find is reported the same way; the command shows whether anything remains). Per-ID
+  ownership checks, retry-until-removed and `UNRECOVERED` reporting are unchanged.
+- `scripts/image_build.sh` also requires the extracted directories to be exactly the parents of the commit's files
+  (forged empty or extra directory members are refused) and refuses tab characters in tree paths.
+- Docs: README, CHANGELOG, `ISSUES.md` entries updated in place.
+
+**Evidence:** `python -m pytest infra/docker` 218 passed (~13.5 min; each smoke test spawns bash). New fake-docker
+tests: transient listing failure (2 listings, recovered), persistent failure (exactly 3 listings, UNCONFIRMED with
+the label command, nothing removed), failure after a clean run, delayed visibility (found on the 3rd listing, ID
+ownership check precedes removal), visibility beyond the budget (UNCONFIRMED, not assumed absent), refused create,
+failed per-ID check retried, clean run needs one listing; plus 3 forged-directory archive cases. Mutations that
+failed the intended test: removing the directory comparison, removing the ambiguous-create flag, suppressing listing
+failures. `ruff check` and `ruff format --check` (worker config), `bash -n` and `git diff --check` clean.
+
+**What's next (captain):** unchanged: commit, `make images`, `make image-smoke` from Git Bash. Worker image, Helm and
+CI wiring remain separate.
+
+**Open questions / gotchas:**
+- An ambiguous or refused create always costs up to 2 extra seconds of polling and ends with `UNCONFIRMED`; that is
+  deliberate (a lost reply cannot be told from a refusal without the listing).
+
+---
+
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: second review round, still local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern); resumed after a quota interruption
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+bfee07f Build images from commit objects, harden smoke cleanup, select Git Bash (S1.7 review)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** two review findings on 0e0086b plus the Windows Git Bash harness issue. Local only: not pushed;
+no Docker daemon, build or run, network service, security probe, holdout access or checksum was used. The
+uncommitted edits and untracked fixtures left by the interrupted session were inspected, kept and finished.
+
+**What shipped:**
+- `scripts/image_build.sh` now builds from the git objects of one resolved commit: `git archive <commit>` of the roots
+  plus the tracked Dockerfile and `.dockerignore`, with `core.autocrlf` neutralised. Before docker runs it requires
+  regular blobs only (symlinks and submodules refused), regular-file/directory archive members with safe names, and
+  extracted files that match the commit's blob IDs (`git hash-object --no-filters`). Working-tree reads are gone, so a
+  tracked path replaced by a directory or symlinked parent cannot add files; uncommitted edits are not built (the
+  script says so and prints the commit). `GIT` and `DOCKER` override the binaries.
+- `scripts/image_smoke.sh`: each run labels its containers `io.helix.image-smoke=<random id>`; removal verifies the
+  label first (mismatch refused, never removed); a failed removal keeps the ID for 3 bounded rounds at exit; a create
+  whose reply is lost is recovered by listing the label; survivors print `UNRECOVERED ...` and force a non-zero
+  exit; `SMOKE_TIMEOUT`, `CALL_TIMEOUT`, `KILL_GRACE`, `WEB_READY_TIMEOUT` must be positive integers (0 rejected
+  before any docker call); `TIMEOUT_CMD` selects the timeout binary.
+- Git Bash: `infra/docker/gitbash.py` picks Git Bash for the harness (`HELIX_GIT_BASH`, the `bash` beside `git`,
+  standard install paths; probed with `uname -s`, never the WSL launcher); Makefile `IMAGE_BASH ?= bash`
+  (`IMAGE_BASH="C:/Program Files/Git/bin/bash.exe"` per command). The captain's one failing test (fake `timeout` not
+  selected) was the same Git Bash `PATH` ordering that hides fakes on `PATH`; the fixture now pins `TIMEOUT_CMD`,
+  `DOCKER`, `CURL` (and `GIT` for the build wrapper) explicitly.
+- Docs: README (commit-object contexts, Windows, cleanup semantics), CHANGELOG bullet, three `ISSUES.md` entries
+  updated in place.
+
+**Evidence:** `python -m pytest infra/docker` 207 passed (~10.5 min on this host; the smoke tests each spawn bash).
+New regressions: tracked path replaced by a directory, symlinked parent, staged and working-tree edits,
+`core.autocrlf=true`, symlink and submodule entries in the commit, forged archives (extra member, symlink,
+hardlink, three traversal names, altered bytes via a `GIT` shim), failed-then-successful removal, permanently
+failing removal, label mismatch, ambiguous create, zero/malformed deadlines (24 cases), non-GNU timeout, Git Bash
+selection. Mutations that failed the intended test: dropping the blob-ID compare, dropping label adoption,
+forgetting IDs after a failed removal, bare `timeout` in the probe. `ruff check` and `ruff format --check` (worker
+config), `bash -n` on both scripts and `git diff --check` are clean. Dockerfiles are still only parsed by the test
+helper, never by Docker.
+
+**What's next (captain):** `make images IMAGE_BASH=...` from Git Bash if needed, then `make image-smoke`. Commit
+before building: the image contains HEAD, not edits. Worker image, Helm and CI wiring remain separate.
+
+**Open questions / gotchas:**
+- Under Git Bash a fake on `PATH` is not found first (it prepends its own directories); anything the tests need to
+  fake must be selected through an env override (`DOCKER`, `CURL`, `GIT`, `TIMEOUT_CMD`).
+- `make image-check` uses `python3.12`; this host has pytest only for 3.14, so I ran `python -m pytest infra/docker`.
+
+---
+
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images: review fixes, still local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+1a17bb8 Build images from tracked-file snapshots and bound the smoke run (S1.7 review)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** review of 0cf71a5 (six findings). Follow-up commit on `t3/s1-7-image-smoke`; not pushed;
+no Docker daemon, build, run, network service, security probe, holdout access or checksum was used. This
+supersedes the "What shipped" and smoke details of the entry below.
+
+**What shipped:**
+- P1 CI: `test_context.py` uses the synthetic `evals/datasets/synthetic_private_split.jsonl`; a test fails if any
+  Python file in `infra/docker` spells the protected dataset filename (the CI guard rejects it).
+- P1 tracked-only: new `scripts/image_build.sh`; `make image-*` call it and never `docker build` directly. It copies
+  tracked files under each image's roots plus the tracked Dockerfile and `.dockerignore` into a temp context, forces
+  BuildKit, fails closed before docker (empty root, tracked file missing, untracked ignore file, submodule), removes
+  the snapshot. `data/`, `evals/`, `worker/` are never copied. Working-tree edits of tracked files are included.
+- P2 smoke bounds: GNU `timeout -k` required and applied to every docker call (Go containers `SMOKE_TIMEOUT`);
+  containers are created (`--pull never`), IDs verified as 64 hex, and the EXIT trap removes exactly those IDs.
+- P2 probe: the crafted-header request is gone from the script, README and my ISSUES entries; a test fails if the
+  header name appears in any file this work owns. Only trusted/untrusted `Host` checks remain.
+- P2 pinning: test fixture pins `DOCKER` and `CURL` to the fakes; real curl runs `-q -s --noproxy '*'` straight at
+  `127.0.0.1`, sending only a `Host` header.
+- P3 README: quoted-variable examples on a shared `helix-local` network (web reaches the orchestrator by name,
+  host ports on loopback), build section rewritten around the wrapper.
+- Docs: CHANGELOG bullet, three new `ISSUES.md` entries (context guard not wired, smoke containers outliving the
+  run, fixtures inheriting `DOCKER`/`CURL`), BuildKit entry folded into the first.
+
+**Evidence:** `python -m pytest infra/docker` 151 passed (~3 min, each smoke test spawns bash on Windows). Mutations
+that failed the intended test: `--others` in the snapshot, dropping `--pull never`, dropping `curl -q`, removing the
+cleanup loop, removing the Go container deadline. `ruff check`/`format --check` (worker config), `bash -n` on both
+scripts and `git diff --check` are clean. The Dockerfiles themselves are still only parsed by the test helper.
+
+**What's next (captain):** `make images` then `make image-smoke` (needs GNU `timeout`; Git Bash has it). The
+first-build risks in the entry below still apply. Worker image, Helm and CI wiring remain separate.
+
+**Open questions / gotchas:**
+- `image_build.sh` builds uncommitted edits to tracked files; it prints "with uncommitted edits" when the paths it
+  copies are dirty. Commit first if you need the image to match a commit.
+- The `make image-check` target runs under `python3.12`; this host has pytest only for 3.14, so I ran
+  `python -m pytest infra/docker`.
+
+---
+
+## 2026-12-20 — Devin (T3 Code) → next session (S1.7 Go + web images, local only)
+
+**Timestamp:** 2026-12-20, local session (US Eastern)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5c3e740 Add local orchestrator, collector and web images with an offline-tested smoke script (S1.7)
+```
+```
+On branch t3/s1-7-image-smoke
+nothing to commit, working tree clean
+```
+
+**Current task:** S1.7 Go and web image portion on origin/master 304d906 (the worktree started on
+1f435a4 and was fast-forwarded to 304d906). Local only: not pushed, no Docker daemon, build or run
+was used. The worker image is a separate part of the four-image plan.
+
+**What shipped:**
+- `infra/docker/Dockerfile.go` (targets `orchestrator`, `collector`) and `Dockerfile.web`: multi-stage,
+  digest-pinned bases (`golang:1.25-alpine3.24`, `alpine:3.24`, `node:22-alpine3.24`, index digests
+  read from Docker Hub on 2026-12-20), `USER 10001:10001`, exec-form entrypoints
+  (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`), `/app/migrations` with
+  `WORKDIR /app` for the orchestrator.
+- Per-Dockerfile allow-list ignore files (`Dockerfile.go.dockerignore`, `Dockerfile.web.dockerignore`):
+  tracked source only, no `data/`, `evals/`, `worker/`, tests or credential-shaped files.
+- Makefile: `images`, `image-orchestrator|collector|web` (BuildKit, local `helix-<name>:$(IMAGE_TAG)` tags,
+  default `local`), `image-check` (static pytest), `image-smoke`.
+- `scripts/image_smoke.sh`: real entrypoints fail fast without services (`--network none --read-only
+  --cap-drop ALL`), web published on `127.0.0.1` only, Host guard 403s, non-root uid. Docs:
+  `infra/docker/README.md`, `CHANGELOG.md`, two `ISSUES.md` entries.
+
+**Evidence:** `python -m pytest infra/docker` 124 passed (Python 3.14, pytest 9; ~55s because each smoke test
+starts bash). Mutations were caught: web publish on all interfaces, no `--network none`, `USER node`,
+an unpinned base, and a missing cleanup trap each failed a test. `ruff check` and `ruff format --check`
+(worker config) are clean; `make -n images image-check image-smoke` prints the expected commands. The
+Dockerfiles have only been parsed by the test helper, not by Docker.
+
+**What's next (captain):**
+1. `make images`, then `make image-smoke`. Expected first-build risks: `npm run build` runs `next lint`
+   and a type check inside the image on Node 22 (CI uses Node 20); `npm ci --ignore-scripts` skips
+   esbuild, fsevents and unrs-resolver install scripts (all dev-only); `adduser -S -D -H -u 10001` flags on
+   busybox; the cache mounts. The lockfile pins `@next/swc-*` 14.2.33 while `next` is 14.2.35 (untouched).
+2. Worker image (separate), then wire the image names into Helm and CI (not done here: Helm values still
+   point at `ghcr.io/tomiwaaluko/helix-*:0.2.0`, and `ci.yml` does not run `make image-check`).
+
+**Open questions / gotchas:**
+- `make image-check` also fails on any untracked file that would enter a build context (for example a
+  scratch file under `web/`); that is intentional.
+- `infra/helm/README.md` mentions `/app/orchestrator migrate`, which does not exist in the binary
+  (migrations run at startup). Not changed here (Helm is out of scope).
+- Windows host: run the smoke script from Git Bash; it sets `MSYS_NO_PATHCONV=1`.
 
 ---
 
