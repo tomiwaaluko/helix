@@ -5,6 +5,39 @@
 
 ---
 
+## 2026-12-25 — Claude Code → next session (graceful restart lost the shutdown redelivery)
+
+**Timestamp:** 2026-12-25 02:26 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+559ce1a fix(worker): stop pulling only when the delivery itself was cancelled
+```
+```
+On branch t3/fix-nats-graceful-redelivery
+Your branch is ahead of 'origin/t3/fix-nats-graceful-redelivery' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Current task:** bug found in review of PR 34 fixed on this branch; PR against `master`, not merged.
+
+**What shipped:** the worker drops its pull subscription before the shutdown nak, so a restart uses
+one delivery and redelivers at once (see `ISSUES.md`). Unsubscribing only in `run()`'s `finally`
+was not enough: `asyncio.run` cancels deliveries directly, leaving the order to scheduling.
+
+**What's next / open:** still waits `ack_wait`, from reading the code only: SIGTERM inside a
+handler's synchronous code, or a message delivered in the same instant as the SIGTERM.
+
+**Gotchas:** the restart test needs a real SIGTERM, so it is skipped on Windows; run it in a Linux
+container or read the `worker-nats-integration` job. Locally 4 tests fail on this Windows host with
+or without the fix (CLI finetune loop, two `test_finetune_worker` path tests, one `test_trainer`
+checkpoint test). `make lint` was not run because its holdout check reads the holdout file; ruff
+and mypy were run directly.
+
+---
+
 ## 2026-12-25 — Claude Code → next session (PR 34: Redis stall, outage-loses-result, master merges)
 
 **Timestamp:** 2026-12-25 00:01 EST

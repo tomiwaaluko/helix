@@ -1,6 +1,6 @@
-"""Worker subprocess for test_redelivery.py, so that the test can kill it mid-task.
+"""Worker subprocess for test_redelivery.py, so that the test can stop it mid-task.
 
-Usage: ``python _redelivery_worker.py <orchestrator_url> <pool> slow|fast [once]``
+Usage: ``python _redelivery_worker.py <orchestrator_url> <pool> slow|fast [once] [ack_wait_s]``
 """
 
 from __future__ import annotations
@@ -8,13 +8,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import signal
 import sys
 
 from helix.runtime.remote_engine import RemoteEngine, emit_task_checkpoint
 from helix.tools.redis_conn import get_redis
 
 
-async def main(orchestrator_url: str, pool: str, mode: str, once: str = "") -> None:
+async def main(
+    orchestrator_url: str, pool: str, mode: str, once: str = "", ack_wait_s: str = "3"
+) -> None:
     async def workflow() -> dict[str, str]:
         if mode == "slow":
             await emit_task_checkpoint("started")
@@ -26,7 +29,7 @@ async def main(orchestrator_url: str, pool: str, mode: str, once: str = "") -> N
         nats_url=os.environ.get("NATS_URL", "nats://localhost:4222"),
         pool=pool,
         redis=get_redis(os.environ.get("REDIS_URL")),
-        ack_wait_s=3,
+        ack_wait_s=float(ack_wait_s),
     ) as engine:
         engine.register_workflow("wf", workflow, at_most_once=once == "once")
         await engine.run()
@@ -34,4 +37,5 @@ async def main(orchestrator_url: str, pool: str, mode: str, once: str = "") -> N
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    asyncio.run(main(*sys.argv[1:5]))
+    signal.signal(signal.SIGTERM, signal.default_int_handler)  # as helix.worker does
+    asyncio.run(main(*sys.argv[1:6]))
