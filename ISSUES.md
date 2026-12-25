@@ -25,6 +25,15 @@
 
 ## Helm chart
 
+### A ":" in the MinIO root password broke the setup Job
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from a Codex review of PR #37
+- **Symptom:** the `minio-setup` hook times out waiting for MinIO, so install or upgrade fails, although the server accepted the password.
+- **Root cause:** the Job built `MC_HOST_helix=http://user:password@host`. `mc` reads a third `:` field as a session token.
+- **Fix:** pass the root keys to `mc alias set` on stdin (`minio-setup-job.yaml`), which also keeps them out of the process arguments.
+- **Guard:** `infra/helm/ci/values-kind.yaml` installs with a root password containing `:` and `@` (`helm-kind` job).
+- **Watch for:** credentials pasted into a URL. The compose `minio-init` uses `MC_HOST_` with a fixed password.
+
 ### NATS allow-list refused the pull consumer, and CI did not see it
 
 - **Date / session:** 2026-12-25, Claude Code (T3 Code)

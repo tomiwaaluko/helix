@@ -35,10 +35,11 @@ spec:
             - sh
             - -ec
             - |
-              export MC_HOST_helix="http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@{{ include "helix.fullname" . }}-minio:{{ .Values.minio.apiPort }}"
+              url="http://{{ include "helix.fullname" . }}-minio:{{ .Values.minio.apiPort }}"
               i=0
-              until mc ready helix >/dev/null 2>&1; do
-                i=$((i+1)); [ "$i" -lt 60 ] || { echo "MinIO not ready after 5 minutes" >&2; exit 1; }
+              # The root keys go to mc on stdin: in an MC_HOST_ URL a ":" in the password is misread.
+              until printf '%s\n%s\n' "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" | mc alias set helix "$url" >/dev/null 2>&1 && mc ready helix >/dev/null 2>&1; do
+                i=$((i+1)); [ "$i" -lt 60 ] || { echo "MinIO not ready, or it rejected the root keys, after 5 minutes" >&2; exit 1; }
                 sleep 5
               done
               {{- range .Values.minio.buckets }}
