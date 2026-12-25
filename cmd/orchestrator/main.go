@@ -105,12 +105,13 @@ func main() {
 	// Finetune job store (reuses the same DATABASE_URL; shares the connection pool).
 	fjs, fjsErr := store.NewPostgresFinetuneJobStore(ctx, cfg.DatabaseURL)
 	if fjsErr != nil {
-		log.Warn("finetune job store init failed — finetune endpoints disabled", "err", redact.URLError(fjsErr, cfg.DatabaseURL))
-	} else {
-		defer fjs.Close()
-		h = h.WithFinetuneJobs(fjs)
-		log.Info("finetune-jobs endpoints enabled")
+		// Without this store an accepted completion would leave its jobs in flight for good.
+		log.Error("finetune job store init failed", "err", redact.URLError(fjsErr, cfg.DatabaseURL))
+		os.Exit(1)
 	}
+	defer fjs.Close()
+	h = h.WithFinetuneJobs(fjs)
+	log.Info("finetune-jobs endpoints enabled")
 
 	// Embedding job store (reuses the same DATABASE_URL; shares the connection pool).
 	ejs, ejsErr := store.NewPostgresEmbeddingJobStore(ctx, cfg.DatabaseURL)
@@ -130,11 +131,25 @@ func main() {
 		os.Exit(1)
 	}
 
-	grpcSrv := grpc.NewServer()
-	grpcHandler := grpcserver.NewServer(pg, nc, log)
-	if fjs != nil {
-		grpcHandler = grpcHandler.WithFinetuneJobs(fjs)
+	grpcOpts, err := grpcserver.ServerOptions(grpcserver.ServerConfig{
+		Token:           cfg.GRPCToken,
+		TLSCertFile:     cfg.GRPCTLSCertFile,
+		TLSKeyFile:      cfg.GRPCTLSKeyFile,
+		MaxRecvMsgBytes: cfg.GRPCMaxRecvMsgBytes,
+	})
+	if err != nil {
+		log.Error("grpc server options", "err", err)
+		os.Exit(1)
 	}
+	tlsEnabled := cfg.GRPCTLSCertFile != ""
+	log.Info("grpc security", "auth_enabled", cfg.GRPCToken != "", "tls_enabled", tlsEnabled)
+	if cfg.GRPCToken != "" && !tlsEnabled && !cfg.BindsLoopback() {
+		log.Warn("grpc token sent in plaintext; set HELIX_GRPC_TLS_CERT_FILE/KEY_FILE")
+	}
+
+	grpcSrv := grpc.NewServer(grpcOpts...)
+	grpcHandler := grpcserver.NewServer(pg, nc, log)
+	grpcHandler = grpcHandler.WithFinetuneJobs(fjs)
 	if ejs != nil {
 		grpcHandler = grpcHandler.WithEmbeddingJobs(ejs)
 	}

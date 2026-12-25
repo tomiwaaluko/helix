@@ -41,6 +41,7 @@ helm install helix infra/helm/helix \
   --create-namespace \
   -f infra/helm/helix/values-prod.yaml \
   --set secrets.apiToken=<your-token> \
+  --set secrets.grpcToken=<strong-token> \
   --set secrets.postgresPassword=<strong-password> \
   --set secrets.minioRootPassword=<strong-password>
 ```
@@ -103,7 +104,8 @@ kubectl port-forward -n helix svc/helix-minio 9101:9101
 helm upgrade helix infra/helm/helix \
   -n helix \
   -f infra/helm/helix/values-prod.yaml \
-  --set secrets.apiToken=<your-token>
+  --set secrets.apiToken=<your-token> \
+  --set secrets.grpcToken=<strong-token>
 ```
 
 ## Uninstalling
@@ -119,6 +121,7 @@ kubectl delete pvc -n helix -l app.kubernetes.io/instance=helix
 | Key | Default | Description |
 |-----|---------|-------------|
 | `secrets.apiToken` | `dev-token` | HELIX_API_TOKEN (required) |
+| `secrets.grpcToken` | `dev-grpc-token` | HELIX_GRPC_TOKEN shared by orchestrator and workers (required; override in production) |
 | `secrets.postgresPassword` | `helix` | PostgreSQL password |
 | `secrets.minioRootPassword` | `helixhelix` | MinIO root password |
 | `orchestrator.replicaCount` | `1` | Orchestrator pod count |
