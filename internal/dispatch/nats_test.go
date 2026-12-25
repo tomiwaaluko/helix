@@ -25,6 +25,7 @@ func TestRedactURL(t *testing.T) {
 		{"nats://worker:s3cret@helix-nats:4222", "nats://worker:xxxxx@helix-nats:4222"},
 		{"nats://a:p1@h1:4222, nats://b:p2@h2:4222", "nats://a:xxxxx@h1:4222,nats://b:xxxxx@h2:4222"},
 		{"nats://u:p@[::1", "<unparseable NATS URL>"},
+		{"nats://s3cret-token@h1:4222", "nats://xxxxx@h1:4222"},
 	}
 	for _, tt := range tests {
 		if got := redactURL(tt.in); got != tt.want {
