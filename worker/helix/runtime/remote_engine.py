@@ -18,7 +18,7 @@ Usage (via ``make worker`` / ``python -m helix.worker``):
     async with RemoteEngine(
         orchestrator_url="grpc://localhost:50051",
         nats_url="nats://localhost:4222",
-        pool="research",
+        pool="deep_research",
     ) as engine:
         engine.register_workflow("deep_research", deep_research_handler)
         await engine.run()

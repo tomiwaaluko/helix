@@ -10,12 +10,15 @@ fixVolumeOwnership: true
 # ---------------------------------------------------------------------------
 # Orchestrator (Go control plane: REST + gRPC)
 # ---------------------------------------------------------------------------
+# The three application images default to the builds of one master commit, because no v* tag has
+# been pushed yet, so no release tag (0.2.0) exists on GHCR. After a release, set each tag to the
+# version. To move them, change all three tags together; helm-lint checks that they can be pulled.
 orchestrator:
   image:
     repository: ghcr.io/tomiwaaluko/helix-orchestrator
-    tag: "0.2.0"
+    tag: "sha-078b00395bb3"
     pullPolicy: IfNotPresent
-  # false skips the Deployment, HPA and PDB (the kind CI job, until the images exist).
+  # false skips the Deployment, HPA and PDB (the kind CI job does).
   enabled: true
   replicaCount: 1
   port: 8080
@@ -59,7 +62,7 @@ orchestrator:
 collector:
   image:
     repository: ghcr.io/tomiwaaluko/helix-collector
-    tag: "0.2.0"
+    tag: "sha-078b00395bb3"
     pullPolicy: IfNotPresent
   enabled: true
   replicaCount: 1
@@ -86,12 +89,14 @@ collector:
 worker:
   image:
     repository: ghcr.io/tomiwaaluko/helix-worker
-    tag: "0.2.0"
+    # linux/amd64 only. The worker image tags the full commit SHA.
+    tag: "sha-078b00395bb3291a4df578d1f9beb97e46eb08a9"
     pullPolicy: IfNotPresent
   # false skips both worker pools.
   enabled: true
   replicaCount: 1
-  pool: research
+  # REST runs are dispatched to the pool named after their workflow.
+  pool: deep_research
   resources: {}
   # Pod/container security context (S4.4). The app images are expected to run as an
   # unprivileged numeric user; 65532 is forced so a root-default image still runs non-root.
@@ -262,10 +267,11 @@ redis:
 # ---------------------------------------------------------------------------
 minio:
   # MinIO no longer publishes images to Docker Hub (minio/minio and minio/mc are gone), so the
-  # chart uses Chainguard's free builds, pinned by digest (their free tier only has moving tags,
-  # so the tag is informational). `image` and `mcImage` must match infra/compose/
-  # docker-compose.yml; helm-lint checks this. To bump or replace them, change both files.
-  image: "cgr.dev/chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7"
+  # chart uses Chainguard's free builds, mirrored unchanged into this project's GHCR by the
+  # mirror-images workflow (AGPLv3, see infra/mirror/NOTICE.md) and pinned by digest; the tag is
+  # informational. `image` and `mcImage` must match infra/compose/docker-compose.yml and the
+  # workflow's digests; helm-lint checks this. To bump them, mirror first (NOTICE.md).
+  image: "ghcr.io/tomiwaaluko/helix-minio:RELEASE.2026-12-21T00-09-29Z@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7"
   pullPolicy: IfNotPresent
   apiPort: 9100
   consolePort: 9101
@@ -284,7 +290,7 @@ minio:
     - helix-datasets
     - helix-evals
   # mc client for the provisioning Job; the -dev variant ships the shell the Job script needs.
-  mcImage: "cgr.dev/chainguard/minio-client:latest-dev@sha256:683c16c80ccf9d4dfc137a6746edf533eafcc38e82145d69410cc153c47dfd0a"
+  mcImage: "ghcr.io/tomiwaaluko/helix-minio-client:RELEASE.2025-08-13T08-35-41Z@sha256:683c16c80ccf9d4dfc137a6746edf533eafcc38e82145d69410cc153c47dfd0a"
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 1000

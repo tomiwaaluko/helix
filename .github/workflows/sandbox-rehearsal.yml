@@ -85,8 +85,8 @@ jobs:
             nginx:1.30-alpine alpine/openssl:3.5.4 golang:1.25-alpine3.22 node:20-alpine3.22
             python:3.12-slim-bookworm"
           optional="qdrant/qdrant:v1.12.0 redis:7
-            cgr.dev/chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
-            cgr.dev/chainguard/minio-client:latest-dev@sha256:683c16c80ccf9d4dfc137a6746edf533eafcc38e82145d69410cc153c47dfd0a"
+            ghcr.io/tomiwaaluko/helix-minio:RELEASE.2026-12-21T00-09-29Z@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
+            ghcr.io/tomiwaaluko/helix-minio-client:RELEASE.2025-08-13T08-35-41Z@sha256:683c16c80ccf9d4dfc137a6746edf533eafcc38e82145d69410cc153c47dfd0a"
           missing=0
           echo "[" > out/images.json
           first=1

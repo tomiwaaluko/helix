@@ -97,7 +97,7 @@ worker: data/datasets
 	  python3.12 -m helix.worker \
 	  --orchestrator grpc://localhost:50051 \
 	  --nats nats://worker:worker-dev@localhost:4222 \
-	  --pool research
+	  --pool deep_research
 
 test: web-test
 	cd worker && python3.12 -m pytest tests/ -x -q --ignore=tests/integration

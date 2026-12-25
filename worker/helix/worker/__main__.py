@@ -4,7 +4,7 @@ Usage:
     python -m helix.worker \\
       --orchestrator grpc://localhost:50051 \\
       --nats nats://localhost:4222 \\
-      --pool research
+      --pool deep_research
 
 The worker registers with the Go orchestrator, subscribes to NATS for task
 envelopes, executes the deep_research workflow in local mode (no current_engine),
@@ -406,7 +406,11 @@ async def _run_finetune_job(
 @click.option(
     "--nats", "nats_url", default="nats://localhost:4222", envvar="NATS_URL", help="NATS URL"
 )
-@click.option("--pool", default="research", help="Worker pool name")
+@click.option(
+    "--pool",
+    default="deep_research",
+    help="Worker pool; REST runs go to the pool named after their workflow",
+)
 @click.option("--qdrant-url", default="http://localhost:6333", envvar="QDRANT_URL")
 @click.option("--qdrant-path", default=None, envvar="QDRANT_PATH")
 @click.option(

@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **MinIO mirror, installable chart defaults, REST pool fix.** The two pinned Chainguard MinIO
+  images are copied unchanged into `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client`
+  (`mirror-images.yml`, AGPLv3 notice in `infra/mirror/`), and chart, compose and rehearsal pull
+  from there. The chart's app images default to published `sha-*` tags instead of the
+  non-existent `0.2.0`. The worker's default pool is now `deep_research`, so REST runs execute;
+  **upgrading runs any that were left queued** (`infra/helm/README.md`).
 - **Sandbox follow-ups from the PR #28 merge review.** The dev-default audit now also rejects the
   NATS and MinIO passwords added by the Helm hardening change, and the rehearsal's image
   availability step checks the pinned Chainguard MinIO images (a test keeps the list in step with

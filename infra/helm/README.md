@@ -9,7 +9,7 @@ components that are defined in `infra/compose/docker-compose.yml`.
 |-----------|------|-------|
 | orchestrator | Deployment | Go REST + gRPC control plane |
 | collector | Deployment | Go OTel/OTLP span ingestion |
-| worker (research) | Deployment | Python deep_research pool |
+| worker (deep_research) | Deployment | Python deep_research pool |
 | worker (finetune_job) | Deployment | Python finetune-job pool |
 | postgresql | StatefulSet | Run/task/embedding state |
 | nats | StatefulSet | JetStream task dispatch |
@@ -23,6 +23,14 @@ components that are defined in `infra/compose/docker-compose.yml`.
 - Kubernetes 1.25+
 - Helm 3.10+
 - PersistentVolume provisioner available in the cluster (for StatefulSet PVCs)
+
+## Images
+
+The orchestrator, collector and worker default to the images built from one `master` commit
+(`sha-*` tags in `values.yaml`). No `v*` git tag has been pushed, so there is no release image
+yet; pushing `vX.Y.Z` publishes `X.Y.Z` of all of them (`.github/workflows/images.yml` and
+`worker-image.yml`). The worker image is linux/amd64 only. The workers also need
+`worker.data.existingClaim`, or they fail at startup.
 
 ## Quick start (dev/local)
 
@@ -80,7 +88,7 @@ After all pods are running:
 ## Security defaults
 
 What the chart enforces out of the box. The `helm-kind` CI job checks each item on a kind
-cluster (datastores only, until the application images are published; see the job comment in
+cluster (datastores only, without the application Deployments; see the job comment in
 `.github/workflows/helm-lint.yml`).
 
 - **NATS users (S4.2).** `nats.conf` (in the release Secret) defines an `orchestrator` and a
@@ -133,7 +141,7 @@ cluster (datastores only, until the application images are published; see the jo
   (`<release>-finetune-models`, kept on uninstall). Otherwise it is an emptyDir, as before;
   every checkpoint is uploaded to MinIO before the job completes. With more than one replica,
   a ReadWriteOnce claim needs all pods on one node.
-- The research pool now gets a writable emptyDir `/models` too (`HELIX_MODELS_DIR`): it extracts
+- The deep_research pool now gets a writable emptyDir `/models` too (`HELIX_MODELS_DIR`): it extracts
   promoted checkpoints there. It used to resolve to `<data dir>/models`, which is read-only
   once the data claim is mounted.
 
@@ -228,10 +236,29 @@ Read this before you run `helm upgrade` on a release installed before this chang
    (a dashboard in another namespace, backups, metrics scraping on NATS 8222 or ClickHouse),
    add a policy for it, or set `networkPolicy.enabled=false` while you do.
 6. **MinIO image.** `minio/minio` and `minio/mc` are no longer on Docker Hub. The chart
-   defaults to Chainguard's `minio` and `minio-client` images, pinned by digest (`minio.image`,
-   `minio.mcImage`). Override both to use another registry or your own mirror.
+   defaults to Chainguard's `minio` and `minio-client` images, mirrored unchanged to
+   `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client` and pinned by digest
+   (`minio.image`, `minio.mcImage`). They are AGPLv3: see `infra/mirror/NOTICE.md`. Override
+   both to use another registry.
 7. **Worker data.** Set `worker.data.existingClaim`. `HELIX_MODELS_DIR` stays `/models` for the
-   finetune pool and is new for the research pool.
+   finetune pool and is new for the deep_research pool.
+
+### Upgrading from the `research` worker pool
+
+`worker.pool` now defaults to `deep_research`, the pool the orchestrator publishes REST runs to.
+The old default, `research`, matched nothing, so those runs sat unexecuted. If your values set
+`worker.pool: research`, remove it.
+
+The `HELIX_TASKS` stream has no age limit, so **the new workers execute every REST run still
+queued there**, at LLM cost. To drop that backlog instead, run this before upgrading; the purged
+runs stay unfinished:
+
+```bash
+nats stream purge HELIX_TASKS --subject helix.tasks.dispatch.deep_research
+```
+
+The old `worker-research` and `worker-research-pull` consumers are left behind and can be deleted
+(`nats consumer rm HELIX_TASKS <name>`).
 
 ### Rolling back past the hardened chart
 
@@ -258,7 +285,7 @@ If the old revision's worker image predates S5.1, follow
 A worker image from before S5.1 (ack after report) recreates the push consumer `worker-<pool>`,
 which replays every task the pool ever received, `finetune_job` included. Do this first, with the
 [`nats` CLI](https://github.com/nats-io/natscli) pointed at the cluster's NATS. Pools are
-`research` (`worker.pool`) and `finetune_job`.
+`deep_research` (`worker.pool`) and `finetune_job`.
 
 1. Stop submitting runs and finetune jobs.
 2. Drain: wait until `nats consumer info HELIX_TASKS worker-<pool>-pull` shows no unprocessed

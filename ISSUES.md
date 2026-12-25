@@ -388,12 +388,28 @@
 - **Guard:** the `helm-lint` job checks the rendered `workingDir`. No job trains inside the chart.
 - **Watch for:** the kind jobs disable the app pods, so a green run says nothing about what the workers can write.
 
-### Open: REST runs go to a pool the chart's worker does not listen on
+### The chart's default image tags did not exist
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** a default `helm install` leaves the orchestrator, collector and workers in
+  `ImagePullBackOff`: `ghcr.io/tomiwaaluko/helix-*:0.2.0` returns `manifest unknown`.
+- **Root cause:** `images.yml` and `worker-image.yml` publish version tags only for a pushed
+  `v*` git tag, and none has been pushed. A `master` push publishes `master` and `sha-*`.
+  Kind CI never pulled them, because it disables the three Deployments.
+- **Fix:** the chart defaults to the `sha-*` tags of one `master` commit. A release (`vX.Y.Z`
+  git tag) is still missing.
+- **Guard:** the helm-lint `lint` job resolves every default `ghcr.io/tomiwaaluko` image with no
+  registry login.
+- **Watch for:** `sha-*` tags do not move on their own, so the default app images age until a
+  release or a manual bump.
+
+### REST runs go to a pool the chart's worker does not listen on
 
 - **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
 - **Symptom:** a `deep_research` run created over REST stays pending.
 - **Root cause:** `internal/api/handler.go` publishes to a pool named after the workflow (`deep_research`); the chart and `make worker` run pool `research`. It predates this chart.
-- **Fix:** not fixed yet.
+- **Fix:** 2026-12-25, the default pool is now `deep_research` (see "Runs never reach a
+  `make worker` worker" under Worker).
 
 ### A ":" in the MinIO root password broke the setup Job
 
@@ -998,10 +1014,13 @@
   shell, which the setup scripts need. Chainguard's free tier only has moving tags. The plain
   image has no `mc` either, so compose dropped the MinIO healthcheck: `minio-init` waits with
   `mc ready` instead. Whether to keep Chainguard is still an owner decision.
-- **Guard:** the helm-lint `lint` job requires the chart and compose refs to match and carry a
-  digest; `compose-auth` and `helm-kind` pull both images.
-- **Watch for:** the free registry dropping an old digest (bump both files together), or changed
-  behaviour after a bump (e.g. `mc admin` syntax). For production, mirror the images.
+- **Follow-up (2026-12-25):** both digests are now mirrored unchanged into
+  `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client` (`.github/workflows/mirror-images.yml`,
+  notice in `infra/mirror/NOTICE.md`), and chart, compose and rehearsal point there.
+- **Guard:** the helm-lint `lint` job requires the chart and compose refs to match, carry a
+  digest and be one the mirror workflow copies; `compose-auth` and `helm-kind` pull both images.
+- **Watch for:** changed behaviour after a bump (e.g. `mc admin` syntax). A new digest must be
+  mirrored before anything points at it (`infra/mirror/NOTICE.md`).
 
 ### `kubectl port-forward` exits when the server resets a connection
 
@@ -1502,9 +1521,13 @@
 - **Root cause:** `createRun` publishes to `helix.tasks.dispatch.<workflow_name>`
   (`deep_research`), but `make worker`, the worker's `--pool` default and the chart all use
   `research`.
-- **Fix:** none yet (needs a choice: map workflows to pools in the orchestrator, or rename the
-  pool). Workaround: run the worker with `--pool deep_research`.
-- **Watch for:** the symptom above; `curl localhost:8222/jsz?consumers=true` shows which
+- **Fix:** 2026-12-25, the pool was renamed: the worker's `--pool` default, `make worker`, the
+  chart's `worker.pool` and the compose NATS delete permission say `deep_research`. No API, proto
+  or message change. The stream has no age limit, so the renamed worker also runs every REST run
+  left queued; see "Upgrading from the `research` worker pool" in `infra/helm/README.md`.
+- **Guard:** `worker/tests/test_pool_routing.py`.
+- **Watch for:** a second workflow with a REST entry point needs a worker on a pool of its name.
+  The symptom above; `curl localhost:8222/jsz?consumers=true` shows which
   subjects have consumers.
 
 ### Collector dropped every retrieval and LLM-call row; the integration tests hid it

@@ -42,7 +42,8 @@ Image availability for `linux/arm64` (native pulls, architecture checked after t
   registry problem, not an Arm64 one, and it does not affect the lean sandbox (MinIO is
   profile-gated off). It does break `make dev` (M3 stack) for anyone without a cached image; a
   replacement image is an owner decision. Since decided: the compose stack and chart now pin
-  Chainguard MinIO images by digest, and the rehearsal records those instead.
+  Chainguard MinIO images by digest (now mirrored to GHCR), and the rehearsal records
+  those instead.
 
 Verdict: the lean sandbox fits an Always Free A1 VM with a wide margin. Under 0.5 GB of container
 memory, about 2.2 GB of host memory in use at peak on the runner and about 2.6 GB of images,

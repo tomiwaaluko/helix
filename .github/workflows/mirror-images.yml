@@ -8,7 +8,7 @@ name: mirror-images
 on:
   workflow_dispatch:
   push:
-    branches: [master, t3/mirror-minio-followups]
+    branches: [master]
     paths: [infra/mirror/**, .github/workflows/mirror-images.yml]
 
 permissions:
