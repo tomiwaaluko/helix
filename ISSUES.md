@@ -475,6 +475,47 @@
   pipelines.
 - **Watch for:** any new `! ...` line in workflow `run:` blocks.
 
+### Host machine with a group-writable `/opt`: the image marker probe must not turn absence into an error
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A review)
+- **Symptom:** `read_image_marker` (first version, 1f8c776) raised `ModelPolicyError: 'opt' is writable by
+  group or others` on any developer machine whose `/opt` (or `/opt/helix`) was group-writable, even though
+  `/opt/helix/policy/strict` does not exist. Every `Embedder`/`Reranker` load on that host would have failed
+  instead of keeping host behavior.
+- **Root cause:** the ownership and mode checks ran on each directory while descending, before the marker was
+  known to exist.
+- **Fix:** `worker/helix/tools/model_policy.py` walks down with no-follow opens only; a missing component
+  (`ENOENT`) returns host straight away, whatever the ancestors' mode or owner. The directory checks run once
+  the marker file is open. Present but unsafe (owner, mode, links, type, content, running as the owner) or
+  uninspectable (`EACCES`, `ELOOP`, `ENOTDIR`, dangling symlink) still raises, never host.
+- **Guard:** `test_a_confirmed_absent_marker_under_a_writable_ancestor_is_host` (0775 and 0777 at every level,
+  also with the tree cut short), `..._under_foreign_owned_ancestors_is_host`,
+  `test_a_present_marker_under_a_writable_ancestor_is_still_rejected`,
+  `test_an_uninspectable_marker_path_fails_closed`, `test_a_marker_directory_that_cannot_be_searched_fails_closed`
+  (POSIX only; run on Linux).
+- **Watch for:** a trusted-looking ancestor check added back above the open of the marker; or a broad
+  `except OSError` that returns host (an unreadable path is not confirmed absence).
+
+### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A)
+- **Symptom:** on a Windows checkout `pytest tests --ignore=tests/integration` fails 4 tests before any
+  change: `test_cli_finetune_full_loop` (canary file hash differs: CRLF vs LF),
+  `test_main_reads_orchestrator_and_nats_from_env` and `test_main_resolves_models_dir_to_absolute`
+  (`Path("/models")` resolves to `C:/models`), `test_normalize_nomic_checkpoint_dedoubles_prefix`
+  (safetensors os error 1224, file still mapped). `mypy --strict helix/` also reports 2 errors on this
+  host's library versions (`rate_limit.py:84`, `train.py` `safe_open`), unrelated to the model policy.
+  `os.open(..., dir_fd=)` and `O_NOFOLLOW` do not exist on Windows.
+- **Root cause:** the suite and CI target Linux; this host has Python 3.14 and newer library versions.
+- **Fix:** none needed for the failures. `model_policy.read_checkpoint` refuses on a platform without
+  `O_NOFOLLOW`/`O_DIRECTORY` and dir-fd opens (`PLATFORM_SUPPORTED`), so strict mode cannot degrade to
+  path-based opens. Its traversal tests skip on Windows; run them on Linux, e.g. through WSL with a
+  stub `helix`/`helix.tools` package (the module imports only the standard library).
+- **Guard:** `test_reading_is_refused_on_platforms_without_nofollow_dir_fd` (runs everywhere).
+- **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
+  run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
+  while WSL tests ran in parallel; it is timing-sensitive and passes alone.
+
 ### Windows host: `go test` binaries are intermittently blocked, and golang-migrate rejects `file://C:\...`
 
 - **Date / session:** 2026-12-19, Devin (S1.4)
