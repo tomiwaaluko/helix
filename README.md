@@ -18,7 +18,7 @@ The central thesis: systematically mining retrieval failures from production tra
                                        │ NATS JetStream (task dispatch)
                ┌───────────────────────┼───────────────────────┐
                ▼                       ▼                       ▼
-        Worker: research        Worker: finetune_job    Worker: indexer
+        Worker: deep_research   Worker: finetune_job    Worker: indexer
         (Python)                (Python)                (Python)
                │                       │
                └───────────┬───────────┘

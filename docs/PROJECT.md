@@ -146,7 +146,7 @@ Helix splits responsibility across **three planes**:
                                        │ NATS JetStream (task dispatch)
                ┌───────────────────────┼───────────────────────┐
                ▼                       ▼                       ▼
-        Worker: research        Worker: finetune_job    Worker: indexer
+        Worker: deep_research   Worker: finetune_job    Worker: indexer
         (Python)                (Python)                (Python)
                │                       │
                └───────────┬───────────┘
@@ -200,7 +200,7 @@ Workers are killable at any point. If a worker dies mid-task, the NATS unacked
 message redelivers after the visibility timeout (default 30s). The orchestrator
 deduplicates by `(task_id, attempt_number)`.
 
-Two pools ship in the reference deployment: **`research`** (handles the
+Two pools ship in the reference deployment: **`deep_research`** (handles the
 `deep_research` workflow) and **`finetune_job`** (handles the mine→train→promote
 workflow).
 
@@ -858,7 +858,7 @@ Go services: `make build`, `make orchestrator`, `make collector`, `make worker`.
 ### 13.2 Production (Kubernetes + Helm)
 
 The `infra/helm/helix/` chart deploys all nine components: orchestrator, collector,
-worker×2 (research + finetune_job pools), postgresql, nats, clickhouse, redis, minio,
+worker×2 (deep_research + finetune_job pools), postgresql, nats, clickhouse, redis, minio,
 qdrant.
 
 ```bash

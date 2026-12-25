@@ -250,15 +250,42 @@ The old default, `research`, matched nothing, so those runs sat unexecuted. If y
 `worker.pool: research`, remove it.
 
 The `HELIX_TASKS` stream has no age limit, so **the new workers execute every REST run still
-queued there**, at LLM cost. To drop that backlog instead, run this before upgrading; the purged
-runs stay unfinished:
+queued there**, at LLM cost. That includes **runs you cancelled while they were queued**: the
+worker does not check a run's status before running it (ISSUES.md).
+
+To skip that backlog, create the new workers' consumer yourself **before upgrading**, set to start
+at new messages. Skipped runs stay unfinished; runs submitted after this command still execute.
+You need the [`nats` CLI](https://github.com/nats-io/natscli). Keep a port-forward running in
+another terminal:
 
 ```bash
-nats stream purge HELIX_TASKS --subject helix.tasks.dispatch.deep_research
+kubectl port-forward -n helix svc/helix-nats 4222:4222
 ```
 
-The old `worker-research` and `worker-research-pull` consumers are left behind and can be deleted
-(`nats consumer rm HELIX_TASKS <name>`).
+Then create the consumer as the `worker` user:
+
+```bash
+nats --server nats://127.0.0.1:4222 --user worker \
+  --password "$(kubectl get secret -n helix helix-secrets -o 'jsonpath={.data.NATS_WORKER_PASSWORD}' | base64 -d)" \
+  consumer add HELIX_TASKS worker-deep_research-pull --pull --deliver new \
+  --filter helix.tasks.dispatch.deep_research --ack explicit --wait 30s --max-deliver 5 --defaults
+```
+
+A release from before the hardened chart has no NATS auth: leave out `--user` and `--password`.
+The workers take `--wait` and `--max-deliver` from the consumer, so change them if you set
+`HELIX_NATS_ACK_WAIT_S` or `HELIX_NATS_MAX_DELIVER`.
+
+With Docker Compose the `nats_data` volume keeps the backlog too. With the stack up, and before
+starting a new worker:
+
+```bash
+nats --server nats://worker:worker-dev@127.0.0.1:4222 \
+  consumer add HELIX_TASKS worker-deep_research-pull --pull --deliver new \
+  --filter helix.tasks.dispatch.deep_research --ack explicit --wait 30s --max-deliver 5 --defaults
+```
+
+The old `worker-research-pull` consumer (or `worker-research`) is left behind and does no harm.
+Neither NATS user may delete it or purge the stream.
 
 ### Rolling back past the hardened chart
 
@@ -286,6 +313,9 @@ A worker image from before S5.1 (ack after report) recreates the push consumer `
 which replays every task the pool ever received, `finetune_job` included. Do this first, with the
 [`nats` CLI](https://github.com/nats-io/natscli) pointed at the cluster's NATS. Pools are
 `deep_research` (`worker.pool`) and `finetune_job`.
+
+Steps 4 and 5 need a NATS user that may purge and delete consumers. Neither chart user may,
+and the chart defines no other (open item in ISSUES.md).
 
 1. Stop submitting runs and finetune jobs.
 2. Drain: wait until `nats consumer info HELIX_TASKS worker-<pool>-pull` shows no unprocessed

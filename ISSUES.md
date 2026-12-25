@@ -511,6 +511,35 @@
 
 ## Worker
 
+### A run cancelled while queued still executes (open)
+
+- **Date / session:** 2026-12-25, Claude Code (T3 sub-agent), from the independent review of PR #39
+- **Symptom:** `POST /api/v1/runs/{run_id}/cancel` marks a queued run `cancelled`, yet the worker
+  later runs its workflow and pays for the LLM calls.
+- **Root cause:** cancel only writes Postgres. The task message stays in `HELIX_TASKS`, and the
+  worker never asks for the run's status: the gRPC service has no call for it and the heartbeat
+  response carries only `drain`. `CompleteTask` then discards the result as superseded. It
+  predates PR #39, but renaming the pool exposes every run cancelled while nothing consumed it.
+- **Fix:** none yet; it needs a proto or dispatch change, so a plan first. For the upgrade
+  backlog, "Upgrading from the `research` worker pool" in `infra/helm/README.md` skips the queue.
+- **Guard:** none.
+- **Watch for:** `llm_calls` rows for a `cancelled` run.
+
+### The NATS users cannot purge the stream or delete the pull consumers (rollback open)
+
+- **Date / session:** 2026-12-25, Claude Code (T3 sub-agent), from the independent review of PR #39
+- **Symptom:** `nats stream purge` and `nats consumer rm` end in "Permissions Violation" and a
+  timeout, for both the `orchestrator` and the `worker` user; the messages stay.
+- **Root cause:** neither role may publish to `$JS.API.STREAM.PURGE`, and `worker` may delete only
+  the old push consumers `worker-<pool>`. No admin user exists. The commands in
+  `infra/helm/README.md` were written without running them as either user.
+- **Fix:** the pool-rename note now creates `worker-deep_research-pull` with `--deliver new`
+  instead, which the `worker` user may do (tested with `nats` 0.5.1 on nats-server 2.10.29 and
+  2.15.4, with `infra/compose/nats.conf`). **Open:** steps 4 and 5 of "Rolling back the workers"
+  still need purge and delete rights that nobody has.
+- **Guard:** none.
+- **Watch for:** any documented `nats` command that changes the stream: run it as a chart user.
+
 ### A graceful restart redelivered the shutdown nak to the exiting worker
 
 - **Date / session:** 2026-12-25, Claude Code (review of PR 34)
@@ -1546,7 +1575,8 @@
 - **Fix:** 2026-12-25, the pool was renamed: the worker's `--pool` default, `make worker`, the
   chart's `worker.pool` and the compose NATS delete permission say `deep_research`. No API, proto
   or message change. The stream has no age limit, so the renamed worker also runs every REST run
-  left queued; see "Upgrading from the `research` worker pool" in `infra/helm/README.md`.
+  left queued, cancelled ones included; "Upgrading from the `research` worker pool" in
+  `infra/helm/README.md` says how to skip them.
 - **Guard:** `worker/tests/test_pool_routing.py`.
 - **Watch for:** a second workflow with a REST entry point needs a worker on a pool of its name.
   The symptom above; `curl localhost:8222/jsz?consumers=true` shows which
