@@ -184,7 +184,12 @@ ONE_OFF_SERVICES = frozenset({"tlsgen", "verifier"})
 # The only compose command shapes a local-images run may use: per subcommand, its flags (with
 # how many values each takes), whether positionals are required, and which names they may be.
 LOCAL_COMMANDS: dict[str, tuple[dict[str, int], str, frozenset[str] | None]] = {
-    "up": ({"-d": 0, "--wait": 0, "--no-build": 0, "--pull": 1, "--wait-timeout": 1}, "none", None),
+    # `up` may name only the canary worker (the hourly timer adds it to a running stack).
+    "up": (
+        {"-d": 0, "--wait": 0, "--no-build": 0, "--pull": 1, "--wait-timeout": 1, "--no-deps": 0},
+        "optional-services",
+        frozenset({"canary"}),
+    ),
     "run": ({"--rm": 0, "-T": 0, "--no-deps": 0}, "service+command", ONE_OFF_SERVICES),
     "exec": ({"-T": 0}, "service+command", LOCAL_SERVICES),
     "stop": ({}, "services", LOCAL_SERVICES),
@@ -321,6 +326,9 @@ def run_compose(
     local = local_images_enabled(env_file)
     if local:
         check_local_images_args(args)
+        # The canary worker writes a workers row when it starts; a restored pack stays as restored.
+        if is_pack_run(env_file) and runstate.compose_subcommand(args) == "up" and "canary" in args:
+            raise SandboxError("a pack run never starts the canary worker")
         if is_pack_run(env_file) and is_seed_call(args):
             claim_seed(env_file)
         if runstate.compose_subcommand(args) in ("up", "run"):

@@ -5,6 +5,26 @@
 
 ---
 
+## 2026-12-25 05:43 -05:00 — Claude Code (T3 sub-agent) → next session (follow-ups to PR #36)
+
+**Last commit:** `7779f62`. **Task position:** the #36 review follow-ups are done on `t3/synthetic-canary-followups`; PR open, not merged.
+
+**Shipped:** the canary stops cleanly on SIGTERM (was exit 137, now 0); the hourly unit starts the worker, checks and stops it, and cloud-init installs it disabled; rehearsal path filters cover every file in the canary image; `ocisbx.py` no longer truncates errors; SSH lockout recovery is documented. On a local `--local-images --canary --keep` stack the unit's three Exec commands passed twice, and failed without restarting anything while the orchestrator was stopped.
+
+**Not verified:** the units under real systemd on a VM (only `systemd-analyze verify` and `cloud-init schema` in an Ubuntu 24.04 container), and the serial-console recovery steps. Nothing was run against OCI.
+
+**Next:** CI and Codex on the PR. **Open question:** what the hourly check should be on a pack deployment (ISSUES.md). Still open from before: #30 approval; OCI region, API key and SBX-06 launch approval.
+
+**Gotchas:** on local Python 3.14 two TLS tests in `test_verify.py` fail, and on Windows four worker tests fail in `test_cli.py`, `test_finetune_worker.py` and `test_trainer.py` (files this branch does not touch). `ruff format` is not applied to `infra/` (`make fmt` covers `worker/` only).
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+7779f62 SBX follow-ups: clean canary stop, a working hourly unit, and the PR #36 review fixes
+On branch t3/synthetic-canary-followups
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 04:39 EST — Claude Code → next session (#36 retargeted to master)
 
 **Last commit:** `b80b017`. **Task position:** #26 to #38 are on master except #36 (SBX-04, this branch) and #30 (S5 plan, waiting for Tomiwa's approval).

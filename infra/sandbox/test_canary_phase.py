@@ -121,6 +121,65 @@ def test_every_file_the_canary_image_copies_is_in_the_context() -> None:
         assert ignore.included(path, rules), path
 
 
+def test_a_change_to_any_file_in_the_canary_image_runs_the_rehearsal() -> None:
+    docker = (HERE / "Dockerfile").read_text()
+    stage = docker[docker.index("AS canary") :]
+    copied = {
+        t
+        for ln in re.findall(r"^COPY (.+?) \./", stage, re.M | re.S)
+        for t in ln.split()
+        if t.startswith("worker/")
+    }
+    workflow = (ROOT / ".github" / "workflows" / "sandbox-rehearsal.yml").read_text()
+    paths = workflow[workflow.index("    paths:") : workflow.index("workflow_dispatch:")]
+    assert {p for p in re.findall(r'^      - "(worker/[^"]+)"$', paths, re.M)} == copied
+
+
+def unit_calls() -> list[tuple[str, list[str]]]:
+    """The hourly unit's Exec lines, as (key, compose arguments)."""
+    unit = (ROOT / "infra" / "oci" / "systemd" / "helix-canary@.service").read_text()
+    lines = re.findall(r"^(Exec\w+)=(.+)$", unit, re.M)
+    assert all("verify.py compose --env-file ${HELIX_SANDBOX_ENV} -- " in c for _, c in lines)
+    return [(k, c.split(" -- ", 1)[1].split()) for k, c in lines]
+
+
+def test_the_hourly_unit_starts_the_worker_checks_and_stops_it() -> None:
+    calls = unit_calls()
+    assert [k for k, _ in calls] == ["ExecStartPre", "ExecStart", "ExecStopPost"]
+    start, check, stop = (args for _, args in calls)
+    # Every line is a shape a local-images run accepts.
+    for args in (start, check, stop):
+        verify.check_local_images_args(args)
+    assert start[:3] == ["--profile", "canary", "up"] and start[-1] == "canary"
+    # A check never starts or restarts another service: that would hide an outage.
+    assert "--no-deps" in start and "--no-deps" in check
+    assert check[-3:] == ["live", "--phases", "canary"]
+    assert stop == ["stop", "canary"]
+
+
+def test_a_local_images_up_may_name_only_the_canary() -> None:
+    up = ["up", "-d", "--no-deps", "--no-build", "--pull", "never"]
+    verify.check_local_images_args([*up, "canary"])
+    for other in ("postgres", "orchestrator", "verifier"):
+        with pytest.raises(verify.SandboxError):
+            verify.check_local_images_args([*up, "canary", other])
+
+
+@pytest.mark.parametrize("profile", ["canary", "*"])
+def test_a_pack_run_never_starts_the_canary_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
+    env = tmp_path / "sandbox.env"
+    env.write_text("SANDBOX_PACK_MODE=pack\nSANDBOX_LOCAL_IMAGES=1\n")
+    monkeypatch.setattr(verify.runstate, "pinned_endpoint", lambda _: "unix:///x")
+    monkeypatch.setattr(verify.runstate, "pinned_env", lambda *_: {})
+    monkeypatch.setattr(verify, "project_of", lambda *_: "p")
+    monkeypatch.setattr(verify.subprocess, "run", lambda *a, **k: pytest.fail("compose ran"))
+    args = ["--profile", profile, *unit_calls()[0][1][2:]]
+    with pytest.raises(verify.SandboxError, match="pack run never starts the canary"):
+        verify.run_compose(env, args, validate=False)
+
+
 def test_rehearse_refuses_canary_with_a_pack_and_stops_it_before_the_error_path() -> None:
     assert 'if [ "$CANARY" = 1 ] && [ -n "$PACK" ]; then' in REHEARSE
     canary_at = REHEARSE.index("verifier live --phases canary")

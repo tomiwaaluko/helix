@@ -1,5 +1,6 @@
-# SBX-06 template, not installed by anything in this repo. Runs one synthetic canary check
-# (infra/sandbox/README.md, "Synthetic canary") against the deployment's env file. The worker
+# SBX-06. cloud-init installs this on a new VM and leaves it off. Runs one synthetic canary
+# check (infra/sandbox/README.md, "Synthetic canary") against a smoke stack that `rehearse.sh
+# --canary --keep` set up; %i is that run's id. It refuses a pack stack (ISSUES.md). The worker
 # image has no provider code, so this costs nothing beyond the VM.
 [Unit]
 Description=Helix sandbox synthetic canary (no model, not a live workflow)
@@ -11,6 +12,11 @@ Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/helix
 Environment=HELIX_SANDBOX_ENV=/opt/helix/infra/sandbox/.local/runs/%i/sandbox.env
+# The worker is profile-gated, so start it for this check and stop it after. --no-deps: a check
+# must never restart a stopped service and hide the outage it exists to report.
+ExecStartPre=/usr/bin/python3.12 infra/sandbox/verify.py compose --env-file ${HELIX_SANDBOX_ENV} -- --profile canary up -d --no-deps --no-build --pull never --wait --wait-timeout 300 canary
 ExecStart=/usr/bin/python3.12 infra/sandbox/verify.py compose --env-file ${HELIX_SANDBOX_ENV} -- run --rm -T --no-deps verifier live --phases canary
+ExecStopPost=/usr/bin/python3.12 infra/sandbox/verify.py compose --env-file ${HELIX_SANDBOX_ENV} -- stop canary
+TimeoutStartSec=900
 NoNewPrivileges=true
 PrivateTmp=true
