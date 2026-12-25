@@ -5,6 +5,36 @@
 
 ---
 
+## 2026-12-24 23:53 EST — Claude Code → next session (PR #27: master merged again)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+01cb322 Merge remote-tracking branch 'origin/master' into t3/worker-model-policy
+```
+
+```
+On branch t3/worker-model-policy
+Your branch is ahead of 'origin/t3/worker-model-policy' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged `origin/master` (`09d4c43`: #29, #33) into `t3/worker-model-policy`. Only
+`CHANGELOG.md` and `HANDOFF.md` conflicted; both sides' lines are kept. No code conflicts, no code
+changes.
+
+**Verified on the merge commit:** `ruff check`, `ruff format --check` and `mypy --strict helix/`
+clean; `pytest` in `worker/` 384 passed, 115 skipped, 3 failed; `go build`, `go vet` and
+`go test ./cmd/... ./internal/...` pass. The 3 failures (`test_cli_finetune_full_loop`, two
+`test_main_*` in `test_finetune_worker.py`) reproduce on plain master on this Windows host.
+
+**Not run here:** integration tests, image builds and the holdout integrity script (it opens the
+holdout file; CI runs it).
+
+**Next:** confirm the `ci` workflow is green on the pushed head, then merge forward into #31.
+
 ## 2026-12-24 18:00 -05:00 — Devin (T3 Code) → next session (S1.7 images: PR #29 + stacked PR #33)
 
 **Shipped (unmerged):**
