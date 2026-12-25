@@ -23,6 +23,11 @@
   Windows use Git Bash (`IMAGE_BASH` selects it per command; the tests find it themselves). Local tags only: no
   registry login, push, Helm or app/API/dependency changes, and the worker image
   is not part of this change. See `infra/docker/README.md`.
+- **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
+  `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
+  task publishes and completions, task queue depth per consumer, and collector rows written,
+  dropped, failed flushes and buffer depth. New dependency `prometheus/client_golang` v1.24.1.
+  Workers, Helm and dashboards are not covered.
 
 - **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
   `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional

@@ -18,6 +18,7 @@ type Config struct {
 	HTTPPort      int
 	APIToken      string
 	ClickHouseURL string // optional; enables GET /api/v1/runs/{id}/trace when set
+	MetricsAddr   string // Prometheus listen address; "off" disables
 
 	GRPCToken           string // shared worker token; empty disables gRPC auth (loopback only)
 	GRPCTLSCertFile     string // optional; set together with GRPCTLSKeyFile
@@ -42,6 +43,7 @@ func (c Config) BindsLoopback() bool {
 //   - GRPC_PORT     (default: 50051)
 //   - HTTP_PORT     (default: 8080)
 //   - HELIX_API_TOKEN (required)
+//   - HELIX_METRICS_ADDR (default: 127.0.0.1:9464; "off" disables; unauthenticated)
 //   - HELIX_GRPC_TOKEN (required unless BIND_ADDR is a loopback address)
 //   - HELIX_GRPC_TLS_CERT_FILE, HELIX_GRPC_TLS_KEY_FILE (optional; set both or neither)
 //   - HELIX_GRPC_MAX_RECV_MSG_BYTES (default: 4194304)
@@ -53,6 +55,7 @@ func Load() (Config, error) {
 		BindAddr:    envOrDefault("BIND_ADDR", "127.0.0.1"),
 		GRPCPort:    50051,
 		HTTPPort:    8080,
+		MetricsAddr: envOrDefault("HELIX_METRICS_ADDR", "127.0.0.1:9464"),
 
 		GRPCMaxRecvMsgBytes: 4 << 20,
 	}
