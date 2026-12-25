@@ -232,6 +232,7 @@ These do not apply yet. They will apply when the corresponding milestone lands.
 - **ClickHouse async inserts can lose data on shutdown.** Span writes are async (acceptable). Eval results are synchronous (required for the research thesis).
 - **Qdrant collections cannot be renamed.** Embedding promotions flip the `corpus.active` alias. Never write to a specific collection name from production code; always go through the alias.
 - **OTel collector queue drops on backpressure silently.** Monitor `otelcol_exporter_send_failed_spans`. If it climbs, scale the collector before debugging "missing spans."
+- **`/metrics` is unauthenticated and loopback-only by default.** Orchestrator `127.0.0.1:9464`, collector `127.0.0.1:9465` (`HELIX_METRICS_ADDR`, `off` disables). Keep labels to fixed sets: no task IDs, run IDs or user strings.
 - **Replay tokens are not cryptographic.** They identify recorded calls by `(input_hash, model_id, tool_name)`. Do not use them for auth.
 - **`@helix.task` retries are at-least-once.** Tasks must be idempotent on `task_id` or use the SDK's exactly-once helper (Redis sentinel).
 - **The dashboard hydrates blobs via signed MinIO URLs.** Local dev uses path-style; production uses virtual-host style. Do not hardcode URL shapes.

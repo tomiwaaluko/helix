@@ -43,6 +43,8 @@ type RetrievalWriter struct {
 	conn   batchConn
 	logger *slog.Logger
 	done   chan struct{}
+
+	counters writerCounters
 }
 
 // NewRetrievalWriter creates a RetrievalWriter backed by conn.
@@ -61,6 +63,7 @@ func (rw *RetrievalWriter) Write(row RetrievalRow) {
 	select {
 	case rw.rows <- row:
 	default:
+		rw.counters.dropped.Add(1)
 		rw.logger.Warn("retrieval writer buffer full, dropping row", "span_id", row.SpanID)
 	}
 }
@@ -130,10 +133,11 @@ func (rw *RetrievalWriter) Stop() {
 }
 
 // flush writes a batch of rows to ClickHouse using a prepared batch insert.
-func (rw *RetrievalWriter) flush(batch []RetrievalRow) error {
+func (rw *RetrievalWriter) flush(batch []RetrievalRow) (err error) {
 	if len(batch) == 0 {
 		return nil
 	}
+	defer rw.counters.flushed(len(batch), &err)
 
 	ctx := context.Background()
 	pb, err := rw.conn.PrepareBatch(ctx, insertRetrievals)

@@ -2,6 +2,57 @@
 
 - **Worker model policy for the image (S1.7 phase A).** New `helix/tools/model_policy.py`; `Embedder`, `Reranker` and the trainer's base-model load now go through `load_model`. The strict policy is selected only by the fixed image marker `/opt/helix/policy/strict` (no environment variable selects or relaxes it): opened descriptor-relative with no-follow from `/`, every directory and the file owned by uid 0 and closed to group/other writers, a regular single-link file with exactly `image-strict-v1\n`, and the worker must not run as uid 0. A missing path component means host behavior even under a writable or foreign-owned ancestor (constructor calls unchanged); a marker that exists but fails any check raises. In image mode the constructor gets only a fixed baked location plus `trust_remote_code` from the baked spec and `local_files_only=True`, and `HF_HUB_OFFLINE=1` and an absolute `HELIX_MODELS_DIR` are required. A checkpoint is validated as fixed-schema data before any constructor (no-follow reads from `HELIX_MODELS_DIR`, regular single-link files, each read request bounded by the remaining per-file and total budgets, finite JSON numbers only, unknown entries rejected) and is never reopened by the loader. The golden checkpoint schema and a checkpoint applier do not exist yet, so every checkpoint load is refused in image mode. No Dockerfile, Makefile or dependency change.
 
+- **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
+  `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
+  task publishes and completions, task queue depth per consumer, and collector rows written,
+  dropped, failed flushes and buffer depth. New dependency `prometheus/client_golang` v1.24.1.
+  Workers, Helm and dashboards are not covered.
+
+- **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
+  `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
+  (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, `grpcs://` plus `HELIX_GRPC_TLS_CA_FILE` on the worker).
+  Behaviour change: the orchestrator no longer starts on a non-loopback `BIND_ADDR` without the
+  token, and workers need it to reach a non-loopback orchestrator, so set it on both sides before
+  upgrading (Helm: `secrets.grpcToken`). Received messages are capped at
+  `HELIX_GRPC_MAX_RECV_MSG_BYTES` (4 MiB), and `CompleteTask` accepts only `succeeded` or `failed`.
+- **Fix: a finished finetune task is finalized from its stored linkage, in one transaction (S1.5).**
+  After `CompleteTask` accepts a result, `FinalizeFinetuneJob` resolves the finetune job through
+  task -> run -> `finetune_jobs.run_id` and the embedding job through
+  `embedding_jobs.finetune_job_id`, and writes both in one short transaction (run, task, finetune
+  job, embedding job lock order, as in S1.4). Before, the embedding job was found through
+  `output_json.job_id`, which the worker controls, and the two writes were separate statements
+  that could half-apply. Valid outcomes keep their finetune status and raw `outcome`
+  (`promoted`, `archived`, `no_failures`, `no_triplets`); the embedding job becomes `promoted` for
+  `promoted` and `archived` for the other three, with the worker's metrics plus the raw `outcome`.
+  An accepted `succeeded` result that is not a usable outcome (no output, valid JSON that is not
+  an output object or has a field of the wrong type, a `failures` or `triplets` outside the
+  Postgres `INTEGER` range 0..2147483647, a missing or empty outcome, or an unsupported one,
+  including the former default `done`) no longer leaves either job pending: both become `failed`
+  (no new status), the embedding job's `metrics.reason` is a store-owned code
+  (`missing_output`, `malformed_output`, `missing_outcome`, `unsupported_outcome`), the finetune
+  job's `error` is `incomplete result: <code>`, and a readable raw outcome is kept. Worker metrics
+  are kept only when the whole output is well-typed, and then a `reason` the worker sent moves to
+  `metrics.worker_reason`. An explicit `null` `before_recall` or `after_recall` is malformed, not
+  zero. The outcome is read once, from
+  the exact `outcome` key (case-variant keys such as `Outcome` are ignored), and sets the
+  status, raw outcome, metrics and promotion together. `config`, `gate`, `paired` and `deltas` stay
+  opaque: any valid JSON is stored as sent, except that a `null` or absent `config` is stored as
+  `{}`. Invalid JSON is rejected by the JSONB `tasks.output`
+  column before the completion is accepted (the worker gets an error and may retry), so it never
+  reaches the finalizer. Behaviour change: an empty
+  outcome used to finish as `done`, and an unrecognised one was stored as the finetune status.
+  Every failed embedding job (failed task or incomplete result) records
+  `metrics.reached_evaluating`, true when its stored phase before the write was `evaluating`. The
+  canary count counts a failed job whose embedding job is `failed` with
+  `reached_evaluating = true`, alongside the legacy `evaluating` shape, so existing rows count as
+  before. A repeat or late finalization changes nothing, a cancelled job is still refused, and a
+  result with no linked finetune job is a no-op. The write is still after the completion commits,
+  so if it fails the task stays complete and the jobs stay in flight (logged); durable
+  reconciliation is S5.2. It runs on its own 10-second context, so a worker that disconnects
+  after the commit cannot cancel it. A checkpoint sets an embedding job's status only to `mining`,
+  `training` or `evaluating`. The orchestrator now exits at startup if it cannot open the finetune
+  job store, instead of running without finalization. No migration, proto, REST or worker
+  change.
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a
