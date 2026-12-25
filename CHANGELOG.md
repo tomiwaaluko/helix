@@ -19,7 +19,13 @@
   `test-integration` use them. `dispatch.NewClient` no longer prints the NATS password in its
   connect error. New `helm-kind` and `compose-auth` CI jobs; upgrade notes in
   `infra/helm/README.md` ("Upgrading to the hardened chart").
-
+- **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
+  `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
+  (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, `grpcs://` plus `HELIX_GRPC_TLS_CA_FILE` on the worker).
+  Behaviour change: the orchestrator no longer starts on a non-loopback `BIND_ADDR` without the
+  token, and workers need it to reach a non-loopback orchestrator, so set it on both sides before
+  upgrading (Helm: `secrets.grpcToken`). Received messages are capped at
+  `HELIX_GRPC_MAX_RECV_MSG_BYTES` (4 MiB), and `CompleteTask` accepts only `succeeded` or `failed`.
 - **Fix: a finished finetune task is finalized from its stored linkage, in one transaction (S1.5).**
   After `CompleteTask` accepts a result, `FinalizeFinetuneJob` resolves the finetune job through
   task -> run -> `finetune_jobs.run_id` and the embedding job through

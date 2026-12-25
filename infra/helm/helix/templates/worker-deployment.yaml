@@ -50,6 +50,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: HELIX_API_TOKEN
+            - name: HELIX_GRPC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: HELIX_GRPC_TOKEN
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -179,6 +184,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: HELIX_API_TOKEN
+            - name: HELIX_GRPC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "helix.secretName" . }}
+                  key: HELIX_GRPC_TOKEN
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

@@ -4,7 +4,7 @@ Helix exposes four surfaces. Each is small on purpose; the platform is opinionat
 
 | Surface | Audience | Transport | Stability |
 |---|---|---|---|
-| gRPC | Workers ↔ control plane | gRPC over mTLS | Internal. Breaking changes allowed with proto version bump. |
+| gRPC | Workers ↔ control plane | gRPC, shared bearer token, optional TLS | Internal. Breaking changes allowed with proto version bump. |
 | REST + SSE | Dashboard, external tooling | HTTPS, JSON, ISO-8601 UTC | Public. Semver under `/api/v1/`. |
 | Python SDK | Workflow authors | In-process + REST/gRPC underneath | Public. Semver. |
 | CLI | Operators, demos | Wraps REST | Public. Semver. |
@@ -19,7 +19,15 @@ Codes are stable enums documented per endpoint. Lists are cursor-paginated with 
 
 ## gRPC (workers ↔ control plane)
 
-Defined in `proto/helix/v1/`. Workers dial the orchestrator over mTLS using a worker certificate issued at provisioning time. Generated Python stubs live under `worker/helix_proto/`.
+Defined in `proto/helix/v1/`. Generated Python stubs live under `worker/helix/v1/`.
+
+**Authentication and transport.** Every call, unary and streaming, carries `authorization: Bearer <token>` metadata, where the token is `HELIX_GRPC_TOKEN` set to the same value on the orchestrator and the workers. A missing or wrong token returns `Unauthenticated`. Server TLS is optional: set `HELIX_GRPC_TLS_CERT_FILE` and `HELIX_GRPC_TLS_KEY_FILE` on the orchestrator (both or neither), and give workers a `grpcs://` orchestrator URL, plus `HELIX_GRPC_TLS_CA_FILE` (`--grpc-tls-ca-file`) when the certificate is not signed by a system root. Without TLS the token travels in plaintext, and the orchestrator logs a warning on a non-loopback bind.
+
+Running without a token is a loopback-only dev mode. The orchestrator refuses to start when `HELIX_GRPC_TOKEN` is empty and `BIND_ADDR` is not a loopback address, and a worker refuses to connect to a non-loopback orchestrator without one. A worker also rejects `HELIX_GRPC_TLS_CA_FILE` with a URL that is not `grpcs://`.
+
+**Limits.** The orchestrator rejects messages over `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4194304, 4 MiB) with `ResourceExhausted`. `CompleteTask` accepts only the statuses `succeeded` and `failed`; anything else returns `InvalidArgument` and writes nothing.
+
+mTLS with per-worker certificates remains the target; it is not implemented.
 
 ### Orchestrator service
 
@@ -396,7 +404,7 @@ All commands accept `--json` for machine-readable output and `--endpoint` / `--t
 
 **v1:**
 - REST: bearer token in `Authorization` header. Tokens are issued via `helix-admin token create` (a separate binary that talks to Postgres directly). Tokens are opaque, scoped to the cluster, and have a `created_by`, `name`, and `expires_at`.
-- gRPC: mTLS. Worker certs are issued at provisioning time by a private CA whose root is bundled with the orchestrator.
+- gRPC: one shared bearer token (`HELIX_GRPC_TOKEN`) in `authorization` metadata, with optional server TLS; see [gRPC](#grpc-workers--control-plane). Target/future: mTLS, with worker certs issued at provisioning time by a private CA whose root is bundled with the orchestrator.
 - SSE: same bearer token as REST, passed in the `Authorization` header.
 
 **v2 (post-launch):**

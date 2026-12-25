@@ -41,6 +41,7 @@ helm install helix infra/helm/helix \
   --create-namespace \
   -f infra/helm/helix/values-prod.yaml \
   --set secrets.apiToken=<your-token> \
+  --set secrets.grpcToken=<strong-token> \
   --set secrets.postgresPassword=<strong-password> \
   --set secrets.minioRootPassword=<strong-password>
 ```
@@ -163,7 +164,8 @@ kubectl port-forward -n helix svc/helix-minio 9101:9101
 helm upgrade helix infra/helm/helix \
   -n helix \
   -f infra/helm/helix/values-prod.yaml \
-  --set secrets.apiToken=<your-token>
+  --set secrets.apiToken=<your-token> \
+  --set secrets.grpcToken=<strong-token>
 ```
 
 ### Upgrading to the hardened chart (S4.2-S4.5b, S1.6)
@@ -210,6 +212,7 @@ kubectl delete pvc -n helix -l app.kubernetes.io/instance=helix
 | Key | Default | Description |
 |-----|---------|-------------|
 | `secrets.apiToken` | `dev-token` | HELIX_API_TOKEN (required) |
+| `secrets.grpcToken` | `dev-grpc-token` | HELIX_GRPC_TOKEN shared by orchestrator and workers (required; override in production) |
 | `secrets.postgresPassword` | `helix` | PostgreSQL password |
 | `secrets.minioRootPassword` | `helixhelix` | MinIO root password (server and setup Job only) |
 | `secrets.natsOrchestratorPassword` / `natsWorkerPassword` | generated | NATS role passwords |

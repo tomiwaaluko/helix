@@ -353,6 +353,8 @@ networkPolicy:
 # ---------------------------------------------------------------------------
 secrets:
   apiToken: "dev-token"
+  # Override in production; the orchestrator refuses to start on 0.0.0.0 without it.
+  grpcToken: "dev-grpc-token"
   postgresPassword: "helix"
   minioRootPassword: "helixhelix"
   clickhousePassword: ""
