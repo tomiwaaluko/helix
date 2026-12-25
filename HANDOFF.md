@@ -5,6 +5,38 @@
 
 ---
 
+## 2026-12-24 — Claude Code → next session (PR #27: master merged)
+
+**Timestamp:** 2026-12-24 23:20 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+9895c76 merge: origin/master into t3/worker-model-policy (PR #27)
+```
+
+```
+On branch t3/worker-model-policy
+Your branch is ahead of 'origin/t3/worker-model-policy' by 4 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged `origin/master` (`ccd7663`: #26, #32, #35) into `t3/worker-model-policy`. Only
+`CHANGELOG.md` and `HANDOFF.md` conflicted; both sides' entries are kept, newest first. No code
+conflicts, no code changes.
+
+**Verified on the merge commit:** `ruff check`, `ruff format --check` and `mypy --strict helix/`
+clean; `pytest tests/ --ignore=tests/integration` 384 passed, 99 skipped, 3 failed; `go build ./...`
+and `go test ./cmd/... ./internal/...` pass. The 3 failures (`test_cli_finetune_full_loop`, two
+`test_main_*` in `test_finetune_worker.py`) reproduce on plain master on this Windows host.
+
+**Not run here:** integration tests and the holdout integrity script (it opens the holdout file; CI
+runs it).
+
+**Next:** confirm the `ci` workflow is green on the pushed head, then merge forward into #31.
+
 ## 2026-12-24 — Devin (T3 Code) → next session (S5.6 Prometheus metrics, PR 35)
 
 **Timestamp:** 2026-12-24 18:10 EST
