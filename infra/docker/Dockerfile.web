@@ -1,0 +1,40 @@
+# Dashboard image. Build from the repo root with BuildKit:
+#   DOCKER_BUILDKIT=1 docker build -f infra/docker/Dockerfile.web --target web .
+# (`make image-web`). The context is filtered by Dockerfile.web.dockerignore, an allow-list
+# of web/ that also denies credential-shaped files.
+#
+# The base is pinned by tag and digest (the multi-arch index digest from the official Docker
+# Hub library/node repository, read 2026-12-20). Node 22 is the maintained LTS line; CI still
+# builds the dashboard on Node 20, which reached end of life in 2026-04.
+#
+# Runtime configuration is read from the environment when the container starts, never at
+# build time: ORCHESTRATOR_URL, HELIX_API_TOKEN, HELIX_TRUSTED_HOSTS.
+
+FROM node:22-alpine3.24@sha256:c61d3350ca158f233d0089b94230c2225bbad04cf25d7c7b9f7dd1a113ff8a75 AS build
+ENV NEXT_TELEMETRY_DISABLED=1
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --no-audit --no-fund
+COPY web ./
+RUN npm run build \
+    && npm prune --omit=dev --ignore-scripts --no-audit --no-fund \
+    && rm -rf .next/cache
+
+FROM node:22-alpine3.24@sha256:c61d3350ca158f233d0089b94230c2225bbad04cf25d7c7b9f7dd1a113ff8a75 AS web
+LABEL org.opencontainers.image.title="helix-web" \
+      org.opencontainers.image.source="https://github.com/tomiwaaluko/helix"
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
+WORKDIR /web
+RUN addgroup -g 10001 -S helix \
+    && adduser -S -D -H -u 10001 -G helix -s /sbin/nologin helix
+COPY --from=build /web/package.json /web/next.config.mjs ./
+COPY --from=build /web/node_modules ./node_modules
+COPY --from=build /web/.next ./.next
+# The app tree stays root-owned and read-only to the server; only Next's runtime cache is writable.
+RUN chmod -R a+rX /web \
+    && install -d -o 10001 -g 10001 .next/cache
+USER 10001:10001
+EXPOSE 3000
+# Binds 0.0.0.0 inside the container so a published port can reach it. Keep the host side on
+# loopback (`-p 127.0.0.1:3000:3000`); the Host-header guard in middleware.ts is the second line.
+ENTRYPOINT ["node", "node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "3000"]

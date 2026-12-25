@@ -1,5 +1,28 @@
 ## Unreleased
 
+- Omit ClickHouse connection URLs from startup logs and mask credentials in tested database and NATS startup errors.
+  Redaction also covers each entry of a comma-separated `NATS_URL`, percent-decoded passwords, credential-like query
+  values and `S3_ENDPOINT` in MinIO client errors.
+- Rename `infra/docker/Dockerfile.go` to `Dockerfile.golang` so `go build ./...`, `go vet ./...` and golangci-lint stop
+  parsing it as Go source.
+
+- **Add: local container images for the orchestrator, collector and dashboard (S1.7, Go and web part).**
+  `infra/docker/Dockerfile.golang` (targets `orchestrator`, `collector`) and `Dockerfile.web` build static Go
+  binaries and a pruned `next start` runtime from digest-pinned official bases (`golang:1.25-alpine3.24`,
+  `alpine:3.24`, `node:22-alpine3.24`). Each runs as numeric `10001:10001` with an exec-form entrypoint
+  (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`); the orchestrator image carries
+  `/app/migrations` with `WORKDIR /app`. Per-Dockerfile allow-list ignore files keep `data/`, `evals/`, `worker/` and
+  credentials out of the build contexts, and builds run through `scripts/image_build.sh`, which resolves HEAD once
+  and builds from `git archive` of that commit (roots plus the Dockerfile and its ignore file), verifying regular
+  blobs, safe archive members, exact directories and exact blob IDs before docker runs, with BuildKit forced; uncommitted and
+  untracked files cannot reach a build. New `make images`, `image-orchestrator|collector|web`, `image-check`
+  (static and offline, no daemon) and `image-smoke` (`scripts/image_smoke.sh`: the real entrypoints fail fast
+  without services, loopback-only web publish, ordinary Host checks; positive-integer deadlines, per-run
+  ownership labels, verified and retried removals, bounded retried discovery of lost creates by run label, unrecovered or
+  unconfirmed containers reported with a non-zero exit). On
+  Windows use Git Bash (`IMAGE_BASH` selects it per command; the tests find it themselves). Local tags only: no
+  registry login, push, Helm or app/API/dependency changes, and the worker image
+  is not part of this change. See `infra/docker/README.md`.
 - **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
   `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
   task publishes and completions, task queue depth per consumer, and collector rows written,

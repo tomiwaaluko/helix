@@ -8,6 +8,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
+	"github.com/tomiwaaluko/helix/internal/redact"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -42,7 +43,7 @@ type Client struct {
 func NewClient(url string) (*Client, error) {
 	conn, err := nats.Connect(url, connectOptions...)
 	if err != nil {
-		return nil, fmt.Errorf("dispatch: connect to NATS at %q: %w", url, err)
+		return nil, fmt.Errorf("dispatch: connect to NATS: %w", redact.URLError(err, url))
 	}
 
 	js, err := conn.JetStream()
