@@ -81,6 +81,50 @@
   recreates the legacy consumer, which the next new worker deletes again.
   On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
   `localhost` can exceed the client's 2s connect timeout.
+## Worker image
+
+### A strict checkpoint load kept the base model's input limit, so long inputs embedded differently
+
+- **Date / session:** 2026-12-24, Claude Code (Codex P2 on PR #31)
+- **Symptom:** the same checkpoint gave different vectors in host and image modes for inputs over
+  512 tokens. Short inputs matched, so the image round trip passed.
+- **Root cause:** the trainer lowers `max_seq_length` to 512 before saving. Sentence Transformers
+  persists that only as `model_max_length` in `tokenizer_config.json`. `apply_embedder_checkpoint`
+  loaded tensors into the baked model and nothing else, so the baked 8192 limit survived.
+- **Fix:** the applier reads `model_max_length` from the validated `tokenizer_config.json` bytes and
+  sets it on the baked model. It must be an integer from 1 to the baked limit, otherwise the
+  checkpoint is refused before any weight is loaded.
+- **Guard:** `test_a_long_input_embeds_the_same_in_host_and_image_modes` (tiny local BERT, no
+  download) and the over-512-token probe in `infra/worker/ci/checkpoint_roundtrip.py`.
+- **Watch for:** any other load setting the trainer starts changing. Weights are not the whole model.
+
+### pip ignored the PyTorch CPU index for a locked `torch==X+cpu`
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the image build failed with `No matching distribution found for torch==2.16.0+cpu`;
+  the listed versions were PyPI's only.
+- **Root cause:** the lock file started with `--index-url https://pypi.org/simple` (uv
+  `--emit-index-url`), and pip let it replace the indexes from the command line, so
+  `--extra-index-url https://download.pytorch.org/whl/cpu` was never consulted.
+- **Fix:** the lock no longer carries index lines; the Dockerfile passes both indexes explicitly.
+  Every file is still checked by `--require-hashes`.
+- **Guard:** the worker-image workflow builds the image on every PR touching `worker/` or `infra/worker/`.
+- **Watch for:** regenerating the lock with `--emit-index-url`.
+
+### Every trainer checkpoint contains executable model code
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the captured checkpoint of a real `train_embedding` run holds
+  `configuration_hf_nomic_bert.py` and `modeling_hf_nomic_bert.py`, and `modules.json` is a
+  top-level JSON array (the strict JSON kind only described objects).
+- **Root cause:** `save_pretrained` copies a remote-code model's modules into every save.
+- **Fix:** `FileSpec.sha256` pins those files to the reviewed baked bytes (they are read as data
+  and never run: the model is always constructed from the baked path), and `FileSpec.equals_json`
+  pins `modules.json` as an exact document.
+- **Guard:** `infra/worker/ci/checkpoint_roundtrip.py` re-runs the trainer in the image and fails if
+  its output differs from `GOLDEN_CHECKPOINT_SCHEMA`; unit tests check the pins against the lock.
+- **Watch for:** a dependency bump changing the saved files or keys: regenerate the schema from a
+  new capture (the workflow uploads it as the `checkpoint-report` artifact), never by hand.
 
 ---
 

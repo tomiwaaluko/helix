@@ -48,6 +48,37 @@ integration tests; run `make test-store` against a local Postgres when touching 
 On branch s5.1-nats-ack-after-report
 Your branch is ahead of 'origin/s5.1-nats-ack-after-report' by 1 commit.
 
+## 2026-12-25 00:12 EST — Claude Code → next session (PR #31: merged the updated PR #27 branch)
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed; detached HEAD
+pushed to `t3/worker-image`):
+
+```
+37a8a26 Merge remote-tracking branch 'origin/t3/worker-model-policy' into HEAD
+```
+
+```
+HEAD detached from origin/t3/worker-image
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged `t3/worker-model-policy` (`9afcf30`, which carries `master` `09d4c43`: #29, #33)
+into `t3/worker-image`. `HANDOFF.md` and `ISSUES.md` conflicted; both sides' entries are kept. No
+code conflicts.
+
+**Verified on the merge commit:** `ruff check`, `ruff format --check` and `mypy --strict helix/`
+clean; `pytest` in `worker/` 418 passed, 120 skipped, 3 failed (the same 3 that fail on plain
+master on this Windows host); `go build` and `go test ./cmd/... ./internal/...` pass.
+
+**Not run here:** image build, real-model round trip and startup check (the `worker-image` workflow
+covers them), integration tests, holdout integrity script. `pytest infra/docker` did not finish
+within my 500s limit; #31 does not change `infra/docker` relative to master.
+
+**Open (not in these PRs):** `.github/workflows/images.yml` on master still moves `latest` and
+`X.Y` backwards when an older `vX.Y.Z` tag is pushed.
+
+**Next:** check `ci` and `worker-image` on the pushed head and the `@codex review` results.
+
 ## 2026-12-24 23:53 EST — Claude Code → next session (PR #27: master merged again)
 
 **Last commit / working tree** (verbatim, taken right before this entry was committed):
@@ -155,6 +186,43 @@ clean; `pytest` in `worker/` 384 passed, 115 skipped, 3 failed; `go build`, `go 
 holdout file; CI runs it).
 
 **Next:** confirm the `ci` workflow is green on the pushed head, then merge forward into #31.
+
+## 2026-12-24 — Claude Code → next session (PR #31: input limit restored in image mode)
+
+**Timestamp:** 2026-12-24 23:44 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+
+```
+1ab6c42 ci: move the worker image's latest tag only for the highest vX.Y.Z
+```
+
+```
+HEAD detached from origin/t3/worker-image
+nothing to commit, working tree clean
+```
+
+**Shipped:** merged the updated `t3/worker-model-policy` (#27, which now carries `origin/master`
+`ccd7663`) into this branch; only `HANDOFF.md` conflicted and both sides are kept. Fixed the Codex
+P2: `apply_embedder_checkpoint` now restores `model_max_length` from the validated
+`tokenizer_config.json`, only ever lowering the baked limit. The image's `latest` tag now moves only
+for the highest `vX.Y.Z` tag.
+
+**Verified:** `ruff check`, `ruff format --check`, `mypy --strict helix/` clean; `pytest tests/
+--ignore=tests/integration` 418 passed, 104 skipped, 3 failed (the same three that fail on plain
+master on this Windows host). One earlier run also failed
+`test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]`; it passed on rerun (timing).
+The new parity test failed before the fix (vectors differed by up to 0.048). The workflow's tag step
+was run against a fake tag list.
+
+**Not run here:** the Docker image build, the real-Nomic round trip in
+`infra/worker/ci/checkpoint_roundtrip.py`, the startup check (all in `worker-image` CI), integration
+tests and the holdout integrity script.
+
+**Next:** check `ci` and `worker-image` on the pushed head; address the Codex re-review.
+
+**Branch note:** pushed from a detached HEAD; the local `t3/worker-image` in another worktree is
+behind `origin` and needs a fast-forward.
 
 ## 2026-12-24 18:00 -05:00 — Devin (T3 Code) → next session (S1.7 images: PR #29 + stacked PR #33)
 
@@ -290,6 +358,46 @@ and `go test ./cmd/... ./internal/...` pass. The 3 failures (`test_cli_finetune_
 runs it).
 
 **Next:** confirm the `ci` workflow is green on the pushed head, then merge forward into #31.
+
+## 2026-12-24 — Devin (T3 Code) → next session (S1.7 phase B: worker CPU image, strict checkpoints)
+
+**Timestamp:** 2026-12-24 18:45 EST
+
+**Last commit / working tree** (verbatim, taken right before this entry was committed):
+```
+5bbc890 docs: changelog and issues for the worker image (S1.7 phase B)
+```
+```
+On branch t3/worker-image
+Your branch is ahead of 'origin/t3/worker-image' by 3 commits.
+  (use "git push" to publish your local commits)
+```
+
+**Current task:** worker image, stacked PR https://github.com/tomiwaaluko/helix/pull/31 on #27. Not merged.
+
+**What shipped:**
+- `infra/worker/Dockerfile` (linux/amd64, CPU), `infra/worker/worker_models.py` + `models.lock.json`
+  (pinned Hub revisions, every file checked against the live Hub tree and the lock),
+  `worker/requirements/linux-cpu.txt` (uv, hash-locked, `--exclude-newer 2026-12-17`).
+- `GOLDEN_CHECKPOINT_SCHEMA` generated from a real trainer run in the image (CI run 51684531474);
+  `apply_embedder_checkpoint` (strict load from the validated bytes), wired into `Embedder`.
+- `helix.worker.startup_check`, `.github/workflows/worker-image.yml` (verify on PRs; publish to
+  `ghcr.io/tomiwaaluko/helix-worker` from master and `v*` tags only).
+
+**Evidence:** worker-image run 51686328569: image layout (uid 10001; `/`, `/opt`, `/opt/helix`,
+`/opt/helix/policy` and the marker root-owned, no group/other write, worker cannot write `/opt/helix`),
+startup check with `--network none` (18 baked files re-hashed, dim 768), round trip with `--network none`
+(112 tensors reloaded equal to the trained ones, 108 layer tensors changed by training, probe embedding
+delta 0.0 vs trained and 1.49 vs base, a renamed-tensor copy refused). CI `python` on Linux: 505 passed.
+
+**What's next:** merge #27 then #31; the first master push exercises the publish job (not yet run).
+Helm: the worker chart sets no `securityContext`; the image's `USER 10001` applies. Bump
+`worker.image.tag` when a `v*` tag is published.
+
+**Open questions / gotchas:**
+- The image does not bake the eval corpus or datasets; workers that need them still read them at runtime.
+- Base image digest (python 3.12-slim-bookworm, 2026-12-19) was 5 days old when pinned.
+- Shell heredocs in this Windows environment mangle backslash escapes; write files with an editor tool.
 
 ## 2026-12-20 15:47 -05:00 — Codex (T3 Code) → next session
 
@@ -543,7 +651,6 @@ Dockerfiles have only been parsed by the test helper, not by Docker.
 - `infra/helm/README.md` mentions `/app/orchestrator migrate`, which does not exist in the binary
   (migrations run at startup). Not changed here (Helm is out of scope).
 - Windows host: run the smoke script from Git Bash; it sets `MSYS_NO_PATHCONV=1`.
-
 
 ## 2026-12-24 — Devin (T3 Code) → next session (S5.6 Prometheus metrics, PR 35)
 
@@ -1023,7 +1130,6 @@ finalization that failed after the completion committed, plus the undispatched-t
 
 ---
 
-
 ## 2026-12-19 — Devin (T3 Code) → next session (S1.4 PR 25 review: canary serialization, cancel error visibility, rollout notes)
 
 **Timestamp:** 2026-12-19 20:05 EST
@@ -1170,6 +1276,7 @@ propagation) is still open: a cancelled task keeps running until it reports, the
   `codes.Internal` (unchanged, to avoid changing worker retry behaviour).
 - Windows host: test binaries are sometimes blocked by an application-control policy; rerun
   (see ISSUES.md "Windows host").
+
 ## 2026-12-19 — Devin → next session (S2.4 test env fix + local dense run note)
 
 **Timestamp:** 2026-12-19 EST
