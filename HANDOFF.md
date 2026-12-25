@@ -30,9 +30,9 @@ runbook in `infra/helm/README.md`.
 error outside SQLSTATE class 22 now retries for good and holds a slot. The worker's heartbeat loop
 ends for good if the Heartbeat stream errors (already so on master, not touched).
 
-**Gotchas:** `pyproject.toml` silences mypy for `remote_engine` and `worker/__main__`. Store
-integration tests (`-tags integration`) do not run in CI and caught three stale expectations here;
-run them against a local Postgres when touching `CompleteTask`.
+**Gotchas:** `pyproject.toml` silences mypy for `remote_engine` and `worker/__main__`. Plain `go test` skips the store
+integration tests; run `make test-store` against a local Postgres when touching `CompleteTask`
+(CI job `store` runs it). They caught three stale expectations here.
 
 ---
 
