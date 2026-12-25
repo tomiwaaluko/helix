@@ -7,7 +7,8 @@ strict reload through the production embedder hook.
    (``--capture-only`` prints the description and stops, for deriving the schema).
 3. Reload it in strict mode (``load_model`` + ``apply_embedder_checkpoint``, as ``Embedder`` does)
    and require every tensor to equal the trained one, the transformer layers to differ from the
-   base model, and ``Embedder`` to reproduce the trained embeddings.
+   base model, and ``Embedder`` to reproduce the trained embeddings, including for a probe longer
+   than the trainer's input limit, which the reload must restore.
 4. A copy with one tensor renamed must be refused.
 """
 
@@ -32,7 +33,13 @@ from helix.tools.embedder import QUERY_PREFIX, Embedder  # noqa: E402
 from helix.worker.startup_check import forbid_network  # noqa: E402
 from sentence_transformers import SentenceTransformer  # noqa: E402
 
-PROBES = ["what causes ocean tides", "who wrote the origin of species"]
+# Far longer than the trainer's 512-token limit, far shorter than the base model's: it embeds
+# differently unless the reload restores the trained limit.
+LONG_PROBE = " ".join(
+    f"observation {i}: the tide at station {i} rose after the moon passed overhead"
+    for i in range(80)
+)
+PROBES = ["what causes ocean tides", "who wrote the origin of species", LONG_PROBE]
 TRIPLETS = [
     Triplet(
         query=f"question {i} about {topic}",
@@ -80,6 +87,7 @@ def main() -> None:
 
     def capturing_save(self: Any, path: str, *a: Any, **k: Any) -> Any:
         captured["state"] = _state(self)
+        captured["limit"] = self.max_seq_length
         captured["probes"] = self.encode([QUERY_PREFIX + p for p in PROBES], convert_to_tensor=True)
         return original_save(self, path, *a, **k)
 
@@ -103,8 +111,17 @@ def main() -> None:
             + json.dumps({"found": found, "golden": golden}, indent=2, sort_keys=True)
         )
 
-    base = _state(_load(mp.BAKED_MODELS["embedder"].name))
-    reloaded = _state(_load(str(out)))
+    base_model = _load(mp.BAKED_MODELS["embedder"].name)
+    base = _state(base_model)
+    reloaded_model = _load(str(out))
+    reloaded = _state(reloaded_model)
+    long_tokens = reloaded_model.tokenizer(QUERY_PREFIX + LONG_PROBE, truncation=False)
+    if not captured["limit"] < len(long_tokens["input_ids"]) <= base_model.max_seq_length:
+        raise SystemExit("the long probe does not fall between the trained and base input limits")
+    if reloaded_model.max_seq_length != captured["limit"]:
+        raise SystemExit(
+            f"reloaded input limit {reloaded_model.max_seq_length} != trained {captured['limit']}"
+        )
     trained = captured["state"]
     if set(reloaded) != set(trained):
         raise SystemExit("reloaded tensor names differ from the trained model")
@@ -123,6 +140,10 @@ def main() -> None:
         raise SystemExit("reloaded embeddings differ from the trained model's")
     if torch.allclose(vectors, base_vectors, atol=1e-5):
         raise SystemExit("reloaded embeddings equal the base model's")
+    reloaded_model.max_seq_length = base_model.max_seq_length
+    uncapped = reloaded_model.encode([QUERY_PREFIX + p for p in PROBES], convert_to_tensor=True)
+    if torch.allclose(uncapped[-1], captured["probes"][-1], atol=1e-5):
+        raise SystemExit("the long probe cannot tell the input limits apart")
 
     tampered = out.with_name("ci-tampered")
     shutil.copytree(out, tampered)
@@ -142,6 +163,8 @@ def main() -> None:
 
     report["proof"] = {
         "tensors": len(trained),
+        "input_limit": captured["limit"],
+        "long_probe_tokens": len(long_tokens["input_ids"]),
         "changed_by_training": len(changed),
         "changed_layer_tensors": len(layers),
         "max_probe_delta_vs_trained": float((vectors - captured["probes"].cpu()).abs().max()),

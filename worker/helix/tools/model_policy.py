@@ -29,7 +29,8 @@ directory.
 
 ``GOLDEN_CHECKPOINT_SCHEMA`` is exactly what the trainer writes, captured from a real trainer run
 in the worker image; CI re-runs the trainer and fails on any drift. ``apply_embedder_checkpoint``
-(what ``Embedder`` passes) parses the validated tensor bytes and loads them with ``strict=True``.
+(what ``Embedder`` passes) parses the validated tensor bytes, loads them with ``strict=True`` and
+restores the checkpoint's saved input limit.
 A caller that passes no ``apply_checkpoint`` still has every checkpoint refused before the
 constructor is touched.
 """
@@ -842,6 +843,7 @@ def load_model[M](
 # --- applying a validated checkpoint ------------------------------------------------------------
 
 EMBEDDER_WEIGHTS = "model.safetensors"
+EMBEDDER_TOKENIZER_CONFIG = "tokenizer_config.json"
 
 
 def _transformer_module(model: Any) -> Any:
@@ -855,8 +857,29 @@ def _transformer_module(model: Any) -> Any:
     return inner
 
 
+def _input_limit(model: Any, checkpoint: ValidatedCheckpoint) -> int:
+    """The token limit the checkpoint was saved with, which host mode reads from its tokenizer.
+
+    The trainer lowers it below the base model's, so inputs longer than it would otherwise embed
+    differently here. It may only lower the baked limit, never raise it.
+    """
+    data = checkpoint.files.get(EMBEDDER_TOKENIZER_CONFIG)
+    if data is None:
+        raise CheckpointRefused(f"the checkpoint has no {EMBEDDER_TOKENIZER_CONFIG}")
+    try:
+        doc = _loads_strict(data)
+    except ValueError as exc:
+        raise CheckpointRefused(f"{EMBEDDER_TOKENIZER_CONFIG}: {exc}") from exc
+    limit = doc.get("model_max_length") if isinstance(doc, dict) else None
+    baked = model[0].max_seq_length
+    if type(limit) is not int or not 0 < limit <= baked:
+        raise CheckpointRefused(f"checkpoint model_max_length must be an integer from 1 to {baked}")
+    return limit
+
+
 def apply_embedder_checkpoint(model: Any, checkpoint: ValidatedCheckpoint) -> None:
-    """Load the validated tensor bytes into the baked embedder, every key or nothing.
+    """Load the validated tensor bytes into the baked embedder, every key or nothing, and give it
+    the checkpoint's input limit.
 
     The tensors are parsed from the very bytes the schema validated (no path is reopened) and
     loaded with ``strict=True``: a missing, extra or misshapen tensor raises instead of leaving
@@ -867,6 +890,7 @@ def apply_embedder_checkpoint(model: Any, checkpoint: ValidatedCheckpoint) -> No
     data = checkpoint.files.get(EMBEDDER_WEIGHTS)
     if data is None:
         raise CheckpointRefused(f"the checkpoint has no {EMBEDDER_WEIGHTS}")
+    limit = _input_limit(model, checkpoint)
     state = load_safetensors(data)
     target = _transformer_module(model)
     expected = target.state_dict()
@@ -881,3 +905,4 @@ def apply_embedder_checkpoint(model: Any, checkpoint: ValidatedCheckpoint) -> No
         target.load_state_dict(state, strict=True)
     except RuntimeError as exc:
         raise CheckpointRefused(f"checkpoint tensors do not fit the baked embedder: {exc}") from exc
+    model[0].max_seq_length = limit

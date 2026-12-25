@@ -25,6 +25,21 @@
 
 ## Worker image
 
+### A strict checkpoint load kept the base model's input limit, so long inputs embedded differently
+
+- **Date / session:** 2026-12-24, Claude Code (Codex P2 on PR #31)
+- **Symptom:** the same checkpoint gave different vectors in host and image modes for inputs over
+  512 tokens. Short inputs matched, so the image round trip passed.
+- **Root cause:** the trainer lowers `max_seq_length` to 512 before saving. Sentence Transformers
+  persists that only as `model_max_length` in `tokenizer_config.json`. `apply_embedder_checkpoint`
+  loaded tensors into the baked model and nothing else, so the baked 8192 limit survived.
+- **Fix:** the applier reads `model_max_length` from the validated `tokenizer_config.json` bytes and
+  sets it on the baked model. It must be an integer from 1 to the baked limit, otherwise the
+  checkpoint is refused before any weight is loaded.
+- **Guard:** `test_a_long_input_embeds_the_same_in_host_and_image_modes` (tiny local BERT, no
+  download) and the over-512-token probe in `infra/worker/ci/checkpoint_roundtrip.py`.
+- **Watch for:** any other load setting the trainer starts changing. Weights are not the whole model.
+
 ### pip ignored the PyTorch CPU index for a locked `torch==X+cpu`
 
 - **Date / session:** 2026-12-24, Devin (T3 Code)
