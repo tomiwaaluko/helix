@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Add: `images` workflow (S1.7).** Builds orchestrator, collector and dashboard images on native linux/amd64 and
+  linux/arm64 runners, runs the offline image smoke and a connected startup test against Postgres 15, ClickHouse 24.3
+  and NATS 2.10 that sends one OTLP span through the collector and finds its ClickHouse row, and publishes the tested
+  images to `ghcr.io/tomiwaaluko/helix-*` as multi-arch manifests only on pushes to `master` and `v*` tags.
 - Omit ClickHouse connection URLs from startup logs and mask credentials in tested database and NATS startup errors.
   Redaction also covers each entry of a comma-separated `NATS_URL`, percent-decoded passwords, credential-like query
   values and `S3_ENDPOINT` in MinIO client errors.
