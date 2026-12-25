@@ -158,9 +158,10 @@ Derive the MinIO S3 endpoint from values.
 nats-server config: per-role users with allow-list permissions (S4.2). Command-line flags
 (port, JetStream store, monitor port) stay on the StatefulSet args.
 The orchestrator ensures the HELIX_TASKS stream and publishes dispatch subjects
-(internal/dispatch). Workers bind a durable push consumer per pool and ack
-(worker/helix/runtime/remote_engine.py: nats-py js.subscribe). Both need _INBOX.> for
-JetStream API replies and push delivery.
+(internal/dispatch). Workers create a durable pull consumer per pool, request messages with
+CONSUMER.MSG.NEXT, ack them, and delete the push consumer older workers left behind
+(worker/helix/runtime/remote_engine.py). Both need _INBOX.> for JetStream API replies and
+pulled messages.
 */}}
 {{- define "helix.natsConfig" -}}
 {{- include "helix.ensureSecrets" . }}
@@ -196,6 +197,9 @@ authorization {
             "$JS.API.CONSUMER.CREATE.HELIX_TASKS",
             "$JS.API.CONSUMER.CREATE.HELIX_TASKS.>",
             "$JS.API.CONSUMER.DURABLE.CREATE.HELIX_TASKS.*",
+            "$JS.API.CONSUMER.MSG.NEXT.HELIX_TASKS.*",
+            {{ printf "$JS.API.CONSUMER.DELETE.HELIX_TASKS.worker-%s" .Values.worker.pool | quote }},
+            {{ printf "$JS.API.CONSUMER.DELETE.HELIX_TASKS.worker-%s" .Values.worker.finetune.pool | quote }},
             "$JS.ACK.HELIX_TASKS.>",
             "$JS.FC.HELIX_TASKS.>"
           ]

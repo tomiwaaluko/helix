@@ -146,7 +146,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install the worker's datastore clients
-        run: pip install "nats-py>=2.3" "redis>=5" "boto3>=1.34"
+        # grpcio and protobuf let smoke_clients.py import the worker's RemoteEngine.
+        run: pip install "nats-py>=2.3" "redis>=5" "boto3>=1.34" "grpcio>=1.60" "protobuf>=4.25"
       # kind >= v0.24 enforces NetworkPolicy with its default CNI (kindnet).
       - name: Create kind cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2

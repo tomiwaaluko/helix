@@ -5,6 +5,16 @@
 
 ---
 
+## 2026-12-25 — Claude Code → next session (PR #37: NATS permissions for the pull consumer)
+
+**Last commit / working tree:** this commit, on top of `6d75503`, on `infra/helm-auth-hardening`; tree clean after it.
+
+**Shipped:** the Codex P1 on `6d75503`: NATS permissions for #34's pull consumer in the chart and compose configs, and a smoke test that runs the worker's own consumer setup. Run against `nats:2.10-alpine` with the compose config, it fails before the change (pull times out) and passes after.
+
+**Next:** CI, Codex and independent review on the new head. The MinIO image choice is still the owner's.
+
+---
+
 ## 2026-12-25 01:16 EST — Claude Code → next session (PR #37: review findings fixed)
 
 **Last commit / working tree** (verbatim, taken right before this entry was committed):

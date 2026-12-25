@@ -1,9 +1,8 @@
 """Client-side checks for the helm-kind CI job (S4.2/S4.3/S4.5b).
 
 Runs on the CI runner against port-forwarded datastores of a kind install, using the
-worker's own client code where it has one (``get_redis``, ``BlobStore.from_env``) and the
-worker's NATS subscription shape (``RemoteEngine.run``: a JetStream push subscription with a
-``worker-<pool>`` durable). Every check that a credential is *refused* is paired with one that
+worker's own client code (``get_redis``, ``BlobStore.from_env``, and the consumer setup of
+``RemoteEngine``, followed by the pull and ack its ``run`` loop makes). Every check that a credential is *refused* is paired with one that
 the right credential *works*, so a dead server cannot pass.
 
 Environment (set by kind-smoke.sh from the release Secret):
@@ -25,9 +24,11 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 import nats
+import nats.js.errors
 from botocore.exceptions import ClientError
 from redis.exceptions import AuthenticationError, ResponseError
 
+from helix.runtime.remote_engine import RemoteEngine
 from helix.tools.blob import BlobStore
 from helix.tools.redis_conn import get_redis
 
@@ -73,19 +74,40 @@ async def nats_checks() -> None:
 
     nc = await connect_nats(url, on_error)
     js = nc.jetstream()
-    # The orchestrator smoke test published one envelope to the research pool.
-    sub = await js.subscribe("helix.tasks.dispatch.research", durable="worker-research")
-    msg = await sub.next_msg(timeout=10)
-    check(b"kind-smoke" in msg.data, "worker receives the orchestrator's dispatch (research)")
-    await msg.ack()
-    await asyncio.sleep(1)
-    info = await js.consumer_info("HELIX_TASKS", "worker-research")
-    check(info.num_ack_pending == 0, "worker ack is accepted (no ack pending)")
-    await sub.unsubscribe()
+    # An older worker's push consumer, so the run also covers its removal on upgrade.
+    legacy = await js.subscribe("helix.tasks.dispatch.research", durable="worker-research")
+    await legacy.unsubscribe()
 
-    ft = await js.subscribe("helix.tasks.dispatch.finetune_job", durable="worker-finetune_job")
-    check(True, "worker binds the finetune_job durable consumer")
-    await ft.unsubscribe()
+    for pool in ("research", "finetune_job"):
+        engine = RemoteEngine(orchestrator_url="unused:50051", nats_url=url, pool=pool)
+        engine._js = js  # noqa: SLF001 - skips the gRPC connect, which this job does not run
+        errors.clear()
+        durable = await engine._ensure_consumer()  # noqa: SLF001
+        sub = await js.pull_subscribe_bind(durable=durable, stream="HELIX_TASKS")
+        if pool == "research":
+            # The orchestrator smoke test published one envelope to this pool.
+            (msg,) = await sub.fetch(batch=1, timeout=10)
+            check(b"kind-smoke" in msg.data, "worker pulls the orchestrator's dispatch (research)")
+            await msg.in_progress()
+            await msg.ack()
+            await asyncio.sleep(1)
+            info = await js.consumer_info("HELIX_TASKS", durable)
+            check(info.num_ack_pending == 0, "worker ack is accepted (no ack pending)")
+        else:
+            try:
+                await sub.fetch(batch=1, timeout=2)
+            except TimeoutError:
+                pass  # nothing is queued; a refused pull also times out, hence the next check
+        await asyncio.sleep(1)
+        refused = [str(e) for e in errors if "permissions violation" in str(e).lower()]
+        check(not refused, f"worker may create and pull {durable} {refused}")
+
+    try:
+        await js.consumer_info("HELIX_TASKS", "worker-research")
+    except nats.js.errors.NotFoundError:
+        check(True, "worker removes the old push consumer")
+    else:
+        check(False, "worker removes the old push consumer")
 
     errors.clear()
     await nc.subscribe("helix.tasks.dispatch.research")

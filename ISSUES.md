@@ -25,6 +25,15 @@
 
 ## Helm chart
 
+### NATS allow-list refused the pull consumer, and CI did not see it
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** with the hardened chart or compose stack, a current worker cannot fetch tasks: the pull times out and the server logs a permissions violation on `$JS.API.CONSUMER.MSG.NEXT`.
+- **Root cause:** the permissions were written for the push consumer while PR #34 moved the worker to a pull consumer on `master`. The two merged cleanly. The kind jobs disable the app pods, and `smoke_clients.py` imitated the old push subscription instead of calling worker code.
+- **Fix:** grant `CONSUMER.MSG.NEXT` and deletion of the two legacy consumers in `_helpers.tpl` and `infra/compose/nats.conf`.
+- **Guard:** `smoke_clients.py` now creates and pulls the consumer through `RemoteEngine` (`helm-kind` job). It does not check `infra/compose/nats.conf`.
+- **Watch for:** a test that imitates a client's calls keeps passing after the client changes.
+
 ### Upgrading to non-root pods crash-looped NATS, Qdrant and MinIO
 
 - **Date / session:** 2026-12-25, Claude Code (T3 Code)
