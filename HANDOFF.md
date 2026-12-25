@@ -5,6 +5,40 @@
 
 ---
 
+## 2026-12-25 06:35 EST — Claude Code (T3 sub-agent) → next session (PR #39 review fixes)
+
+**Last commit:** `181da83`. **Task position:** PR #39 on `t3/mirror-minio-followups` has the five
+review findings fixed and `master` (with #40) merged in; not merged.
+
+**Shipped:** the pool upgrade note now skips the queued backlog by creating
+`worker-deep_research-pull` with `--deliver new`; its old purge and delete commands were refused
+for both NATS users. Both documented forms ran against `infra/compose/nats.conf` on nats-server
+2.10.29 and 2.15.4 with `nats` 0.5.1, old and new permissions, and this branch's worker bound
+without changing the consumer. `NOTICE.md` has a two-PR pin procedure, GPL source links and a
+working image-definition link. Docs name the `deep_research` pool.
+
+**Not verified:** the `kubectl port-forward` and secret lookup against a real cluster (`kubectl`
+was stubbed). The `gnu.org` licence links did not connect from this machine.
+
+**Next:** CI and Codex on the new head, then merge. The published `agpl-notice` tags hold the old
+notice until the `master` push reruns `mirror-images.yml`.
+
+**Open (ISSUES.md):** runs cancelled while queued still execute; steps 4 and 5 of "Rolling back
+the workers" need NATS rights that no user has.
+
+**Gotcha:** on Windows, Python's `bash` is WSL's; pass Git Bash's path to `subprocess`.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+181da83 docs: working backlog-skip command, mirror source links and pin procedure
+On branch t3/mirror-minio-followups
+Your branch is ahead of 'origin/t3/mirror-minio-followups' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 05:43 -05:00 — Claude Code (T3 sub-agent) → next session (follow-ups to PR #36)
 
 **Last commit:** `7779f62`. **Task position:** the #36 review follow-ups are done on `t3/synthetic-canary-followups`; PR open, not merged.
