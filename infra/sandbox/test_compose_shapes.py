@@ -285,7 +285,7 @@ def test_the_expected_service_map_is_every_service_of_both_compose_files():
     for path in (HERE.parent / "compose" / "docker-compose.yml", HERE / "compose.sandbox.yml"):
         text = path.read_text()
         block = text.split("\nservices:\n", 1)[1]
-        names |= set(re.findall(r"^  ([a-z]+):\s*$", block, re.MULTILINE))
+        names |= set(re.findall(r"^  ([a-z-]+):\s*$", block, re.MULTILINE))
     assert names == set(audit.ALL_SERVICES)
 
 

@@ -36,7 +36,9 @@ EXPECTED_SERVICES = frozenset(
 SHARED_NS_SERVICES = frozenset({"edge", "web", "orchestrator", "verifier", "canary"})
 # Every service of the two compose files (all profiles), and the ones a rehearsal starts.
 ALL_SERVICES = frozenset(
-    EXPECTED_SERVICES | {"tlsgen", "verifier", "qdrant", "redis", "minio", "canary"}
+    EXPECTED_SERVICES
+    | {"tlsgen", "verifier", "qdrant", "redis", "canary"}
+    | {"minio", "minio-permissions", "minio-init"}
 )
 IMAGE_CHECK_SERVICES = frozenset(EXPECTED_SERVICES | {"tlsgen", "verifier"})
 MIN_SECRET_LEN = 32

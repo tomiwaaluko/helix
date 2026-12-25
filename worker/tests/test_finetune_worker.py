@@ -531,8 +531,14 @@ async def test_worker_reads_canary_uses_from_the_task_input(
 ) -> None:
     """The orchestrator's count reaches the job; anything but an int >= 1 is unknown."""
     handlers: dict[str, Any] = {}
+    at_most_once: dict[str, bool] = {}
+
+    def register(name: str, fn: Any, **kwargs: Any) -> None:
+        handlers[name] = fn
+        at_most_once[name] = kwargs.get("at_most_once", False)
+
     engine = MagicMock()
-    engine.register_workflow.side_effect = lambda name, fn: handlers.__setitem__(name, fn)
+    engine.register_workflow.side_effect = register
     engine.run = AsyncMock()
     remote = MagicMock()
     remote.return_value.__aenter__ = AsyncMock(return_value=engine)
@@ -561,6 +567,7 @@ async def test_worker_reads_canary_uses_from_the_task_input(
         )
         await handlers["finetune_job"](job_id=_JOB_A, train_split="t", eval_split="e", **task_input)
     assert run_job.await_args.kwargs["canary_uses"] == uses
+    assert at_most_once == {"deep_research": False, "finetune_job": True}
 
 
 @pytest.mark.asyncio

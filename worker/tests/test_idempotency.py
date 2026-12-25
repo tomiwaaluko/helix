@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 import helix
-from helix.runtime.idempotency import Idempotency
+from helix.runtime.idempotency import Claim, Idempotency
 
 
 class FakeRedis:
@@ -15,6 +15,7 @@ class FakeRedis:
 
     def __init__(self) -> None:
         self.store: dict[str, bytes] = {}
+        self.ttls: dict[str, int] = {}
 
     async def set(
         self,
@@ -28,6 +29,24 @@ class FakeRedis:
         if nx and key in self.store:
             return None
         self.store[key] = value
+        if not keepttl:
+            self.ttls.pop(key, None)
+        if px is not None:
+            self.ttls[key] = px
+        return True
+
+    async def get(self, key: str) -> bytes | None:
+        return self.store.get(key)
+
+    async def pttl(self, key: str) -> int:
+        if key not in self.store:
+            return -2
+        return self.ttls.get(key, -1)
+
+    async def pexpire(self, key: str, px: int) -> bool:
+        if key not in self.store:
+            return False
+        self.ttls[key] = px
         return True
 
     async def delete(self, *keys: str) -> int:
@@ -76,6 +95,42 @@ async def test_complete_keeps_claim() -> None:
     await idem.complete("task-1", 1)
     # claim still present → a duplicate is still skipped
     assert await idem.begin("task-1", 1) is False
+
+
+async def test_claim_states() -> None:
+    idem = Idempotency(FakeRedis(), ttl_s=3, done_ttl_s=60)
+    assert await idem.claim("task-1", 1, "a") == Claim("acquired", 3000)
+    assert await idem.claim("task-1", 1, "b") == Claim("held", 3000)
+    await idem.complete("task-1", 1)
+    assert await idem.claim("task-1", 1, "b") == Claim("done", 60000)
+
+
+async def test_refresh_extends_only_the_owners_claim() -> None:
+    redis = FakeRedis()
+    idem = Idempotency(redis, ttl_s=3)
+    await idem.claim("task-1", 1, "a")
+    key = "helix:task:task-1:1"
+    redis.ttls[key] = 10
+    await idem.refresh("task-1", 1, "b")
+    assert redis.ttls[key] == 10
+    await idem.refresh("task-1", 1, "a")
+    assert redis.ttls[key] == 3000
+
+
+async def test_claim_without_redis_is_always_acquired() -> None:
+    idem = Idempotency(None)
+    assert (await idem.claim("task-1", 1, "a")).state == "acquired"
+    assert (await idem.claim("task-1", 1, "b")).state == "acquired"
+    await idem.refresh("task-1", 1, "a")
+
+
+async def test_release_leaves_another_owners_claim() -> None:
+    idem = Idempotency(FakeRedis())
+    await idem.claim("task-1", 1, "a")
+    await idem.release("task-1", 1, "b")
+    assert (await idem.claim("task-1", 1, "c")).state == "held"
+    await idem.release("task-1", 1, "a")
+    assert (await idem.claim("task-1", 1, "c")).state == "acquired"
 
 
 # ── helix.exactly_once (public helper) ────────────────────────────────────────

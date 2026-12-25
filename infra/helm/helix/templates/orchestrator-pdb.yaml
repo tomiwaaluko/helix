@@ -1,4 +1,4 @@
-{{- if .Values.orchestrator.pdb.enabled }}
+{{- if and .Values.orchestrator.enabled .Values.orchestrator.pdb.enabled }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

@@ -60,6 +60,17 @@ services:
     ports: !reset []
     networks: [datastores]
 
+  # minio's volume and bucket setup from the base file: off whenever minio is off.
+  minio-permissions:
+    labels: *run-label
+    profiles: ["unused"]
+    network_mode: none
+
+  minio-init:
+    labels: *run-label
+    profiles: ["unused"]
+    networks: [datastores]
+
   postgres:
     labels: *run-label
     ports: !reset []

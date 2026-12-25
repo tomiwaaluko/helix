@@ -252,8 +252,8 @@ func TestFinalize_InvalidJSONIsRejectedBeforeTheCompletionIsAccepted(t *testing.
 			resp, err := srv.CompleteTask(e.ctx, &helixv1.CompleteTaskRequest{Result: &helixv1.TaskResult{
 				TaskId: sub.Task.ID, AttemptNumber: 1, WorkerId: w, Status: "succeeded", OutputJson: []byte(tc.output),
 			}})
-			if err == nil || status.Code(err) != codes.Internal || resp != nil {
-				t.Fatalf("CompleteTask = %v, %v; want an Internal error and no response", resp, err)
+			if err == nil || status.Code(err) != codes.InvalidArgument || resp != nil {
+				t.Fatalf("CompleteTask = %v, %v; want an InvalidArgument error and no response", resp, err)
 			}
 			if after := e.snapshot(sub.Run.ID); after != before {
 				t.Fatalf("a rejected completion changed state\nbefore: %s\nafter:  %s", before, after)

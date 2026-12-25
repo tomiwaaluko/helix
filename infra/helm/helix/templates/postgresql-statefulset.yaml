@@ -18,15 +18,44 @@ spec:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: postgresql
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.postgresql.podSecurityContext | nindent 8 }}
+      {{- if .Values.postgresql.pgdataSubdir }}
+      # Refuse to start a new empty cluster in the subdirectory over data at the volume root.
+      initContainers:
+        - name: check-pgdata
+          image: {{ .Values.postgresql.image | quote }}
+          imagePullPolicy: {{ .Values.postgresql.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.postgresql.securityContext | nindent 12 }}
+          command:
+            - sh
+            - -c
+            - |
+              if [ -f /var/lib/postgresql/data/PG_VERSION ]; then
+                echo "existing Postgres data at the volume root: set postgresql.pgdataSubdir to \"\" (see infra/helm/README.md, Upgrading)" >&2
+                exit 1
+              fi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      {{- end }}
       containers:
         - name: postgresql
           image: {{ .Values.postgresql.image | quote }}
           imagePullPolicy: {{ .Values.postgresql.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.postgresql.securityContext | nindent 12 }}
           ports:
             - name: postgres
               containerPort: {{ .Values.postgresql.port }}
               protocol: TCP
           env:
+            {{- if .Values.postgresql.pgdataSubdir }}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/{{ .Values.postgresql.pgdataSubdir }}
+            {{- end }}
             - name: POSTGRES_DB
               value: {{ .Values.postgresql.database | quote }}
             - name: POSTGRES_USER
@@ -63,6 +92,16 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
+            # The server's unix socket and lock file.
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: data

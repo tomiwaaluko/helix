@@ -167,7 +167,7 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 			"task_id", storeResult.TaskID,
 			"error", err,
 		)
-		return nil, status.Errorf(codes.Internal, "complete task: %v", err)
+		return nil, status.Errorf(completeTaskCode(err), "complete task: %v", err)
 	}
 
 	// Linked finetune and embedding jobs are finalized in one short transaction after the accepted

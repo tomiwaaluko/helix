@@ -1,8 +1,17 @@
 """Remote engine — connects a Python worker to the Go orchestrator.
 
-The worker subscribes to NATS for TaskEnvelopes, executes the workflow handler
+The worker pulls TaskEnvelopes from NATS JetStream, executes the workflow handler
 in local mode (no current_engine set), and reports completion via gRPC
 CompleteTask. The Go orchestrator owns all state; this process owns execution.
+
+Delivery is at-least-once: a message is acked only after CompleteTask returns, and
+``in_progress`` keeps it alive while the handler runs. A worker that dies leaves it
+unacked, so NATS redelivers it after ``ack_wait``, up to ``max_deliver`` times. A
+failed report is retried on its own; it never re-runs the handler. Every Redis call
+for a delivery has a deadline, so a stalled Redis cannot stop the keepalive.
+
+A workflow registered with ``at_most_once`` is instead acked before its handler runs
+and is never redelivered.
 
 Usage (via ``make worker`` / ``python -m helix.worker``):
 
@@ -26,6 +35,8 @@ import uuid
 from collections.abc import Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import Enum, auto
+from functools import partial
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
@@ -35,13 +46,16 @@ import grpc
 import nats
 import nats.js
 import nats.js.errors
+from google.protobuf.message import DecodeError
+from nats.js.api import AckPolicy, ConsumerConfig, ConsumerInfo, DeliverPolicy
 
 from helix.logging import SpanLogger
 from helix.otel import OtelSpanExporter
 from helix.runtime.context import TaskMeta, current_task_meta
-from helix.runtime.idempotency import Idempotency
+from helix.runtime.idempotency import Claim, Idempotency
 
 if TYPE_CHECKING:
+    from nats.aio.msg import Msg
     from redis.asyncio import Redis
 
 # Proto stubs live in helix/v1/ — generated, do not edit by hand.
@@ -50,6 +64,38 @@ from helix.v1 import orchestrator_pb2, orchestrator_pb2_grpc, types_pb2
 logger = logging.getLogger(__name__)
 
 WorkflowHandler = Callable[..., Coroutine[Any, Any, Any]]
+
+_STREAM = "HELIX_TASKS"  # created by the orchestrator (internal/dispatch/nats.go)
+_STREAM_NOT_FOUND = 10059
+_REPORT_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)  # the last one repeats
+_REPORT_TIMEOUT_S = 30.0
+_ACK_SYNC_TIMEOUT_S = 5.0
+# A Redis call for a delivery is abandoned after ack_wait divided by this, so the keepalive
+# period stays at most ack_wait/3 + ack_wait/6 however long Redis stalls.
+_REDIS_BUDGET_DIVISOR = 6
+_LOGGED_RESULT_CHARS = 4096
+
+# Outage and auth codes are retried without limit, so an outage never costs a result: the
+# delivery stays in progress and uses no redelivery. INTERNAL is among them because older
+# orchestrators answer it while their database is down. INVALID_ARGUMENT and
+# RESOURCE_EXHAUSTED reject the result itself; any other code will not succeed on retry.
+_RETRY_CODES = frozenset(
+    {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.INTERNAL,
+        grpc.StatusCode.UNKNOWN,
+        grpc.StatusCode.ABORTED,
+        grpc.StatusCode.CANCELLED,
+    }
+)
+_REJECTED_CODES = frozenset({grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.RESOURCE_EXHAUSTED})
+_AUTH_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED})
+
+
+class _Report(Enum):
+    REPORTED = auto()  # CompleteTask returned a disposition
+    PERMANENT = auto()  # it never will
 
 
 @dataclass
@@ -160,25 +206,55 @@ class RemoteEngine:
         redis: Redis | None = None,
         grpc_token: str | None = None,
         tls_ca_file: str | None = None,
+        ack_wait_s: float = 30.0,
+        max_deliver: int = 5,
+        max_concurrency: int = 4,
+        report_retry_delays: tuple[float, ...] = _REPORT_RETRY_DELAYS,
+        fetch_timeout_s: float = 5.0,
     ) -> None:
+        if ack_wait_s <= 0 or max_deliver < 1 or max_concurrency < 1:
+            raise ValueError("ack_wait_s, max_deliver and max_concurrency must be positive")
+        if not report_retry_delays:
+            raise ValueError("report_retry_delays must not be empty")
         self._orchestrator_url = orchestrator_url
         self._grpc_token = grpc_token
         self._tls_ca_file = tls_ca_file
         self._nats_url = nats_url
         self._pool = pool
         self._workflows: dict[str, WorkflowHandler] = {}
+        self._at_most_once: set[str] = set()
         self._worker_id: str = ""
         self._channel: grpc.aio.Channel | None = None
         self._stub: orchestrator_pb2_grpc.OrchestratorStub | None = None
         self._nc: nats.NATS | None = None
         self._js: nats.js.JetStreamContext | None = None
         self._span_logger = SpanLogger()
+        self._redis = redis
+        # ack_wait and max_deliver are replaced by the consumer's own values in run().
+        self._ack_wait_s = ack_wait_s
+        self._max_deliver = max_deliver
+        self._max_concurrency = max_concurrency
+        self._report_retry_delays = report_retry_delays
+        self._fetch_timeout_s = fetch_timeout_s
         # Exactly-once sentinel; a no-op when redis is None (M2 behavior).
-        self._idempotency = Idempotency(redis)
+        self._idempotency = Idempotency(redis, ttl_s=ack_wait_s)
+        self._inflight: set[asyncio.Task[None]] = set()
+        # Tasks whose report is rejected for auth; no new work is fetched meanwhile.
+        self._auth_failing: set[str] = set()
+        self._fetch_allowed = asyncio.Event()
+        self._fetch_allowed.set()
         self._running = False
+        self._sub: nats.js.JetStreamContext.PullSubscription | None = None
 
-    def register_workflow(self, name: str, handler: WorkflowHandler) -> None:
+    def register_workflow(
+        self, name: str, handler: WorkflowHandler, *, at_most_once: bool = False
+    ) -> None:
+        """Register *handler*; ``at_most_once`` is for work that must never run twice."""
         self._workflows[name] = handler
+        if at_most_once:
+            self._at_most_once.add(name)
+        else:
+            self._at_most_once.discard(name)
 
     async def __aenter__(self) -> RemoteEngine:
         await self._connect()
@@ -200,7 +276,7 @@ class RemoteEngine:
             orchestrator_pb2.RegisterWorkerRequest(
                 pool=self._pool,
                 capabilities=list(self._workflows.keys()),
-                max_concurrency=4,
+                max_concurrency=self._max_concurrency,
             )
         )
         self._worker_id = resp.worker_id
@@ -224,27 +300,128 @@ class RemoteEngine:
             raise RuntimeError("RemoteEngine not connected; use async with")
 
         self._running = True
-        subject = f"helix.tasks.dispatch.{self._pool}"
-
-        # Start heartbeat background task
         hb_task = asyncio.create_task(self._heartbeat_loop())
 
         try:
-            sub = await self._js.subscribe(subject, durable=f"worker-{self._pool}")
-            async for msg in sub.messages:
-                if not self._running:
-                    await msg.nak()
-                    break
-                envelope = types_pb2.TaskEnvelope()
-                envelope.ParseFromString(msg.data)
-                await msg.ack()
-                asyncio.create_task(self._handle_envelope(envelope))
+            durable = await self._ensure_consumer()
+            sub = self._sub = await self._js.pull_subscribe_bind(durable=durable, stream=_STREAM)
+            slots = asyncio.Semaphore(self._max_concurrency)
+
+            def _finished(task: asyncio.Task[None]) -> None:
+                self._inflight.discard(task)
+                slots.release()
+
+            while self._running:
+                await slots.acquire()
+                await self._fetch_allowed.wait()
+                try:
+                    # One message per free slot: a larger batch holds the first message,
+                    # without in_progress, until the batch fills or the fetch expires.
+                    msgs = await sub.fetch(batch=1, timeout=self._fetch_timeout_s)
+                except TimeoutError:
+                    slots.release()
+                    continue
+                except Exception:  # noqa: BLE001
+                    slots.release()
+                    if self._nc is None or self._nc.is_closed:
+                        raise
+                    logger.warning("fetch from %s failed; retrying", durable, exc_info=True)
+                    await asyncio.sleep(1)
+                    continue
+                task = asyncio.create_task(self._process(msgs[0]))
+                self._inflight.add(task)
+                task.add_done_callback(_finished)
         finally:
+            await self._stop_pulling()  # before the cancelled deliveries nak
+            tasks = list(self._inflight)
+            for task in tasks:
+                # A second cancel would interrupt the nak of an already cancelled task.
+                if not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             hb_task.cancel()
             try:
                 await hb_task
             except asyncio.CancelledError:
                 pass
+
+    async def _stop_pulling(self) -> None:
+        """Drop the pull subscription, so that no nak is redelivered to this worker.
+
+        A fetch leaves a request open on the server after it is cancelled here. A nak sent
+        while that request's inbox is still subscribed redelivers to it, where nothing reads
+        the message until ``ack_wait`` expires, or for good on the final delivery.
+        """
+        sub, self._sub = self._sub, None
+        if sub is None:
+            return
+        try:
+            await sub.unsubscribe()  # queues UNSUB before it first yields
+        except Exception:  # noqa: BLE001
+            logger.warning("could not drop the pull subscription", exc_info=True)
+
+    async def _ensure_consumer(self) -> str:
+        """Create the pool's pull consumer if missing and adopt its delivery settings."""
+        assert self._js is not None
+        durable = f"worker-{self._pool}-pull"
+        info = await self._consumer_info(durable)
+        if info is None:
+            config = ConsumerConfig(
+                name=durable,
+                durable_name=durable,
+                filter_subject=f"helix.tasks.dispatch.{self._pool}",
+                ack_policy=AckPolicy.EXPLICIT,
+                ack_wait=self._ack_wait_s,
+                max_deliver=self._max_deliver,
+                deliver_policy=DeliverPolicy.ALL,
+            )
+            # Upgrade: resume after the old push consumer instead of replaying history.
+            legacy = await self._consumer_info(f"worker-{self._pool}")
+            if legacy is not None:
+                floor = legacy.ack_floor.stream_seq if legacy.ack_floor else 0
+                config.deliver_policy = DeliverPolicy.BY_START_SEQUENCE
+                config.opt_start_seq = floor + 1
+            try:
+                info = await self._js.add_consumer(_STREAM, config=config)
+            except nats.js.errors.APIError:
+                info = await self._consumer_info(durable)  # another worker created it
+                if info is None:
+                    raise
+        await self._delete_legacy_consumer()
+        assert info.config is not None
+        if info.config.ack_wait:
+            self._ack_wait_s = float(info.config.ack_wait)
+        self._max_deliver = info.config.max_deliver or -1  # -1: unlimited
+        self._idempotency = Idempotency(self._redis, ttl_s=self._ack_wait_s)
+        logger.info(
+            "consuming %s: ack_wait=%ss max_deliver=%d",
+            durable,
+            self._ack_wait_s,
+            self._max_deliver,
+        )
+        return durable
+
+    async def _consumer_info(self, name: str) -> ConsumerInfo | None:
+        assert self._js is not None
+        try:
+            return await self._js.consumer_info(_STREAM, name)
+        except nats.js.errors.NotFoundError as e:
+            if e.err_code == _STREAM_NOT_FOUND:
+                raise
+            return None
+
+    async def _delete_legacy_consumer(self) -> None:
+        """Delete the old push consumer, which the pull consumer has replaced."""
+        assert self._js is not None
+        legacy = f"worker-{self._pool}"
+        try:
+            await self._js.delete_consumer(_STREAM, legacy)
+        except nats.js.errors.NotFoundError:
+            pass  # never existed, or another worker deleted it
+        except Exception:  # noqa: BLE001
+            logger.warning("could not delete legacy consumer %s", legacy, exc_info=True)
+        else:
+            logger.info("deleted legacy consumer %s", legacy)
 
     async def _heartbeat_loop(self) -> None:
         """Send heartbeats every 10 seconds."""
@@ -253,11 +430,7 @@ class RemoteEngine:
 
         async def request_iter() -> Any:
             while self._running:
-                yield orchestrator_pb2.HeartbeatRequest(
-                    worker_id=self._worker_id,
-                    in_flight=0,
-                    capacity=4,
-                )
+                yield self._heartbeat_request()
                 await asyncio.sleep(10)
 
         try:
@@ -266,37 +439,200 @@ class RemoteEngine:
         except grpc.aio.AioRpcError as e:
             logger.warning("heartbeat stream ended: %s", e)
 
-    async def _handle_envelope(self, envelope: types_pb2.TaskEnvelope) -> None:
-        """Execute a single task envelope and report completion.
+    def _heartbeat_request(self) -> orchestrator_pb2.HeartbeatRequest:
+        return orchestrator_pb2.HeartbeatRequest(
+            worker_id=self._worker_id,
+            in_flight=len(self._inflight),
+            capacity=self._max_concurrency,
+        )
 
-        Guarded by the exactly-once sentinel: a duplicate delivery of the same
-        ``(task_id, attempt)`` is skipped so the handler body runs once. The
-        orchestrator's CompleteTask remains idempotent as a second line of defense.
+    async def _process(self, msg: Msg) -> None:
+        """Run one delivery and settle it.
+
+        The message is acked once its result is reported or, for an at-most-once
+        workflow, before the handler starts. A ``(task_id, attempt)`` already settled
+        is acked without running; one claimed by another delivery is nak'd until that
+        claim can have expired.
         """
-        task_id = envelope.task_id
-        attempt = envelope.attempt_number
-
-        if not await self._idempotency.begin(task_id, attempt, owner=self._worker_id):
-            logger.info("skipping duplicate delivery of task %s attempt %d", task_id, attempt)
+        envelope = types_pb2.TaskEnvelope()
+        try:
+            envelope.ParseFromString(msg.data)
+        except DecodeError:
+            logger.error("dropping undecodable task message", exc_info=True)
+            await msg.term()
             return
 
+        task_id = envelope.task_id
+        attempt = envelope.attempt_number
+        at_most_once = envelope.workflow_name in self._at_most_once
+        ticker = asyncio.create_task(
+            self._keepalive(msg, task_id, attempt, in_progress=not at_most_once)
+        )
+        claimed = acked = False
+        outcome: _Report | None = None
+        nak_delay: float | None = self._ack_wait_s
+        try:
+            try:
+                async with self._redis_deadline():
+                    claim = await self._idempotency.claim(task_id, attempt, self._worker_id)
+            except Exception:  # noqa: BLE001
+                # Redis down or stalled: run unguarded rather than nak until NATS drops the task;
+                # the orchestrator's CompleteTask still rejects a duplicate result.
+                logger.warning(
+                    "claim failed for task %s; running unguarded", task_id, exc_info=True
+                )
+                claim = Claim("acquired", 0)
+            if claim.state == "done":
+                logger.info("task %s attempt %d already settled", task_id, attempt)
+                outcome = _Report.REPORTED
+            elif claim.state == "acquired":
+                claimed = True
+                if at_most_once:
+                    # Confirmed by the server, so a crash from here on cannot redeliver.
+                    await msg.ack_sync(timeout=_ACK_SYNC_TIMEOUT_S)
+                    acked = True
+                outcome = await self._handle_envelope(envelope)
+            else:
+                nak_delay = claim.ttl_ms / 1000 + 1
+                if self._final_delivery(msg):
+                    logger.error(
+                        "task %s attempt %d is claimed elsewhere on its final delivery; NATS "
+                        "will drop it and the claim owner is expected to report",
+                        task_id,
+                        attempt,
+                    )
+        except asyncio.CancelledError:
+            nak_delay = None  # shutting down: redeliver now
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("processing task %s attempt %d failed", task_id, attempt)
+        finally:
+            # Stopped first: a late refresh would shorten the "done" TTL.
+            ticker.cancel()
+            await asyncio.wait([ticker])
+            await self._settle(
+                msg,
+                task_id,
+                attempt,
+                claimed=claimed,
+                acked=acked,
+                outcome=outcome,
+                nak_delay=nak_delay,
+            )
+
+    async def _settle(
+        self,
+        msg: Msg,
+        task_id: str,
+        attempt: int,
+        *,
+        claimed: bool,
+        acked: bool,
+        outcome: _Report | None,
+        nak_delay: float | None,
+    ) -> None:
+        """Ack, term or nak the delivery and settle its claim. Never raises.
+
+        No *outcome* means there is no reported result: give up the claim so that a
+        redelivery can run, unless the message was already *acked*.
+        """
+        if claimed:
+            try:
+                async with self._redis_deadline():
+                    if outcome is None:
+                        await self._idempotency.release(task_id, attempt, self._worker_id)
+                    else:
+                        await self._idempotency.complete(task_id, attempt)
+            except Exception:  # noqa: BLE001
+                logger.warning("could not update the claim on task %s", task_id, exc_info=True)
+        if acked:
+            if outcome is None:
+                logger.error(
+                    "at-most-once task %s attempt %d abandoned; it will not be redelivered "
+                    "and stays unfinished",
+                    task_id,
+                    attempt,
+                )
+            return
+        try:
+            if outcome is _Report.REPORTED:
+                await msg.ack()
+            elif outcome is _Report.PERMANENT:
+                await msg.term()
+            else:
+                if claimed and self._final_delivery(msg):
+                    logger.error(
+                        "task %s attempt %d unreported on its final delivery; NATS will drop it",
+                        task_id,
+                        attempt,
+                    )
+                # Only shutdown cancels a delivery, and asyncio.run cancels it along with run(),
+                # so this may come before run()'s finally. A handler that raised CancelledError
+                # by itself leaves cancelling() at zero.
+                current = asyncio.current_task()
+                if nak_delay is None and current and current.cancelling():
+                    await self._stop_pulling()
+                await msg.nak(delay=nak_delay)
+        except Exception:  # noqa: BLE001
+            # Redelivery finds the claim "done", or re-runs and gets "superseded".
+            logger.warning("could not settle task %s", task_id, exc_info=True)
+
+    def _redis_deadline(self) -> asyncio.Timeout:
+        return asyncio.timeout(self._ack_wait_s / _REDIS_BUDGET_DIVISOR)
+
+    def _final_delivery(self, msg: Msg) -> bool:
+        return self._max_deliver > 0 and msg.metadata.num_delivered >= self._max_deliver
+
+    async def _keepalive(self, msg: Msg, task_id: str, attempt: int, *, in_progress: bool) -> None:
+        while True:
+            await asyncio.sleep(self._ack_wait_s / 3)
+            # Claim first, so it has expired by the time NATS redelivers after a crash.
+            try:
+                async with self._redis_deadline():
+                    await self._idempotency.refresh(task_id, attempt, self._worker_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("claim refresh failed for task %s", task_id, exc_info=True)
+            if not in_progress:
+                continue
+            try:
+                await msg.in_progress()
+            except Exception:  # noqa: BLE001
+                logger.warning("in_progress failed for task %s", task_id, exc_info=True)
+
+    async def _handle_envelope(self, envelope: types_pb2.TaskEnvelope) -> _Report:
+        """Execute a task envelope and report its result."""
+        task_id = envelope.task_id
+        attempt = envelope.attempt_number
         handler = self._workflows.get(envelope.workflow_name)
+        report = partial(
+            self._complete,
+            task_id=task_id,
+            attempt=attempt,
+            workflow=envelope.workflow_name,
+            at_most_once=envelope.workflow_name in self._at_most_once,
+        )
 
         if handler is None:
-            # Permanent failure — keep the sentinel so duplicates do not re-run.
-            await self._idempotency.complete(task_id, attempt)
-            await self._complete(
-                task_id=task_id,
-                attempt=attempt,
+            return await report(
                 status="failed",
                 output=b"{}",
                 error=f"unknown workflow {envelope.workflow_name!r}",
                 span_id="",
                 duration_ms=0,
             )
-            return
 
-        input_data: dict[str, Any] = json.loads(envelope.input_json or b"{}")
+        try:
+            input_data: dict[str, Any] = json.loads(envelope.input_json or b"{}")
+            if not isinstance(input_data, dict):
+                raise ValueError("not a JSON object")
+        except ValueError as exc:
+            return await report(
+                status="failed",
+                output=b"{}",
+                error=f"invalid input_json: {exc}",
+                span_id="",
+                duration_ms=0,
+            )
         start_ms = int(time.monotonic() * 1000)
         span_id = uuid.uuid4().hex
 
@@ -319,27 +655,21 @@ class RemoteEngine:
             output_json = json.dumps(
                 result if isinstance(result, dict) else {"result": str(result)}
             ).encode()
-            await self._idempotency.complete(task_id, attempt)
-            await self._complete(
-                task_id=task_id,
-                attempt=attempt,
-                status="succeeded",
-                output=output_json,
-                error="",
-                span_id=workflow_span.span_id or span_id,
-                duration_ms=duration_ms,
-            )
         except Exception as exc:  # noqa: BLE001
             duration_ms = int(time.monotonic() * 1000) - start_ms
             logger.exception("task %s failed: %s", task_id, exc)
-            # Transient failure — release the claim so a retry can re-run.
-            await self._idempotency.release(task_id, attempt)
-            await self._complete(
-                task_id=task_id,
-                attempt=attempt,
+            return await report(
                 status="failed",
                 output=b"{}",
                 error=str(exc),
+                span_id=workflow_span.span_id or span_id,
+                duration_ms=duration_ms,
+            )
+        else:
+            return await report(
+                status="succeeded",
+                output=output_json,
+                error="",
                 span_id=workflow_span.span_id or span_id,
                 duration_ms=duration_ms,
             )
@@ -352,14 +682,18 @@ class RemoteEngine:
         *,
         task_id: str,
         attempt: int,
+        workflow: str,
+        at_most_once: bool,
         status: str,
         output: bytes,
         error: str,
         span_id: str,
         duration_ms: int,
-    ) -> None:
-        if self._stub is None:
-            return
+    ) -> _Report:
+        """Report a result. An at-most-once result that is lost is logged in full.
+
+        Raises only on cancellation.
+        """
         result = types_pb2.TaskResult(
             task_id=task_id,
             attempt_number=attempt,
@@ -370,10 +704,94 @@ class RemoteEngine:
             span_id=span_id,
             duration_ms=duration_ms,
         )
+        outcome: _Report | None = None
         try:
-            resp = await self._stub.CompleteTask(
-                orchestrator_pb2.CompleteTaskRequest(result=result)
+            outcome = await self._send_report(result)
+            return outcome
+        finally:
+            # A changed error means the fallback replaced the result.
+            if at_most_once and (outcome is not _Report.REPORTED or result.error != error):
+                logger.error(
+                    "UNREPORTED at-most-once result, reconcile by hand: task_id=%s attempt=%d "
+                    "workflow=%s status=%s error=%r output_json=%s",
+                    task_id,
+                    attempt,
+                    workflow,
+                    status,
+                    error[:_LOGGED_RESULT_CHARS],
+                    output.decode(errors="replace")[:_LOGGED_RESULT_CHARS],
+                )
+
+    async def _send_report(self, result: types_pb2.TaskResult) -> _Report:
+        """Send *result*, retrying only the report until it can no longer succeed.
+
+        A result the orchestrator rejects as invalid or too large is replaced once by a
+        small ``failed`` one. ``superseded`` also counts as reported.
+        """
+        assert self._stub is not None
+        task_id = result.task_id
+        replaced = False
+        failures = 0
+        try:
+            while True:
+                try:
+                    resp = await self._stub.CompleteTask(
+                        orchestrator_pb2.CompleteTaskRequest(result=result),
+                        timeout=_REPORT_TIMEOUT_S,
+                    )
+                except grpc.aio.AioRpcError as e:
+                    code = e.code()
+                    fallback = None
+                    if code in _AUTH_CODES:
+                        self._pause_fetching(task_id, code)
+                    elif code in _REJECTED_CODES and not replaced:
+                        if code is grpc.StatusCode.RESOURCE_EXHAUSTED:
+                            fallback = f"result too large to report ({result.ByteSize()} bytes)"
+                        else:
+                            details = (e.details() or "").replace("\x00", "")[:500]
+                            fallback = f"result rejected: {details}"
+                    elif code not in _RETRY_CODES:
+                        logger.error(
+                            "CompleteTask for %s failed permanently (%s); it stays unfinished: %s",
+                            task_id,
+                            code.name,
+                            e.details(),
+                        )
+                        return _Report.PERMANENT
+                    if fallback is not None:
+                        logger.error("reporting task %s as failed: %s", task_id, fallback)
+                        result.status = "failed"
+                        result.output_json = b"{}"
+                        result.error = fallback
+                        replaced = True
+                        continue
+                    delays = self._report_retry_delays
+                    delay = delays[min(failures, len(delays) - 1)]
+                    failures += 1
+                    logger.warning(
+                        "CompleteTask for %s failed (%s); retrying in %ss",
+                        task_id,
+                        code.name,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                except Exception:  # noqa: BLE001
+                    logger.exception("CompleteTask for %s raised; it stays unfinished", task_id)
+                    return _Report.PERMANENT
+                else:
+                    logger.info("task %s completed: %s", task_id, resp.disposition)
+                    self._auth_failing.clear()
+                    return _Report.REPORTED
+        finally:
+            self._auth_failing.discard(task_id)
+            if not self._auth_failing:
+                self._fetch_allowed.set()
+
+    def _pause_fetching(self, task_id: str, code: grpc.StatusCode) -> None:
+        if not self._auth_failing:
+            logger.error(
+                "orchestrator rejected a report (%s): pausing task fetch until one succeeds",
+                code.name,
             )
-            logger.info("task %s completed: %s", task_id, resp.disposition)
-        except grpc.aio.AioRpcError as e:
-            logger.error("CompleteTask RPC failed for %s: %s", task_id, e)
+        self._auth_failing.add(task_id)
+        self._fetch_allowed.clear()

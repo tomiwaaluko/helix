@@ -717,6 +717,8 @@ def test_the_overlay_resets_every_build_and_forbids_every_pull():
         "qdrant",
         "redis",
         "minio",
+        "minio-permissions",
+        "minio-init",
     ):
         assert f"  {service}: {{pull_policy: never}}" in text
     for service in ("orchestrator", "web", "verifier"):

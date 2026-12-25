@@ -25,6 +25,15 @@
 
 ## Local sandbox
 
+### New base compose services broke the sandbox overlay without a git conflict
+
+- **Date / session:** 2026-12-25, Claude Code (merging master into PR #28)
+- **Symptom:** `service "minio-init" depends on undefined service "minio": invalid compose project`.
+- **Root cause:** #37 added `minio-permissions` and `minio-init` to the base compose file; the sandbox overlay profile-gates `minio` but knew neither.
+- **Fix:** the overlay profile-gates and labels both; `audit.ALL_SERVICES` and the local-images overlay list them.
+- **Guard:** `test_the_expected_service_map_is_every_service_of_both_compose_files`, which now matches hyphenated names, and the `sandbox-rehearsal` job.
+- **Watch for:** any service added to `infra/compose/docker-compose.yml` needs a matching entry in `compose.sandbox.yml`.
+
 ### A squash merge would orphan the pinned demo pack
 
 - **Date / session:** 2026-12-24, Claude Code (PR #28 review)
@@ -368,6 +377,227 @@
   `HELIX_HOLDOUT_UNLOCK` and rejects packs that mention it).
 - **Watch for:** do not run `make lint`, `make eval-final` or the holdout checker when a task
   forbids opening the holdout; run the component linters directly.
+## Helm chart
+
+### Finetune training failed on the read-only root filesystem
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** `OSError: [Errno 30] Read-only file system: 'checkpoints'` from `model.fit`; `finetune_job` is at-most-once, so it is not retried.
+- **Root cause:** `sentence-transformers` creates a relative `checkpoints/`, and the image's `WORKDIR` is read-only under `readOnlyRootFilesystem`.
+- **Fix:** `workingDir: /tmp` on the `worker-finetune` container.
+- **Guard:** the `helm-lint` job checks the rendered `workingDir`. No job trains inside the chart.
+- **Watch for:** the kind jobs disable the app pods, so a green run says nothing about what the workers can write.
+
+### Open: REST runs go to a pool the chart's worker does not listen on
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** a `deep_research` run created over REST stays pending.
+- **Root cause:** `internal/api/handler.go` publishes to a pool named after the workflow (`deep_research`); the chart and `make worker` run pool `research`. It predates this chart.
+- **Fix:** not fixed yet.
+
+### A ":" in the MinIO root password broke the setup Job
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from a Codex review of PR #37
+- **Symptom:** the `minio-setup` hook times out waiting for MinIO, so install or upgrade fails, although the server accepted the password.
+- **Root cause:** the Job built `MC_HOST_helix=http://user:password@host`. `mc` reads a third `:` field as a session token.
+- **Fix:** pass the root keys to `mc alias set` on stdin (`minio-setup-job.yaml`), which also keeps them out of the process arguments.
+- **Guard:** `infra/helm/ci/values-kind.yaml` installs with a root password containing `:` and `@` (`helm-kind` job).
+- **Watch for:** credentials pasted into a URL. The compose `minio-init` uses `MC_HOST_` with a fixed password.
+
+### NATS allow-list refused the pull consumer, and CI did not see it
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** with the hardened chart or compose stack, a current worker cannot fetch tasks: the pull times out and the server logs a permissions violation on `$JS.API.CONSUMER.MSG.NEXT`.
+- **Root cause:** the permissions were written for the push consumer while PR #34 moved the worker to a pull consumer on `master`. The two merged cleanly. The kind jobs disable the app pods, and `smoke_clients.py` imitated the old push subscription instead of calling worker code.
+- **Fix:** grant `CONSUMER.MSG.NEXT` and deletion of the two legacy consumers in `_helpers.tpl` and `infra/compose/nats.conf`.
+- **Guard:** `smoke_clients.py` now creates and pulls the consumer through `RemoteEngine` (`helm-kind` job). It does not check `infra/compose/nats.conf`.
+- **Watch for:** a test that imitates a client's calls keeps passing after the client changes.
+
+### Upgrading to non-root pods crash-looped NATS, Qdrant and MinIO
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** After `helm upgrade` from the old chart: MinIO `Unable to write to the backend`,
+  NATS `Can't start JetStream: storage directory is not writable`, Qdrant panic with `Wal error`.
+  In compose, with the old `minio_data` volume, `minio-init` hung until the job timed out: `mc
+  ready` did not return, so the script's 60-try limit never ended it.
+- **Root cause:** those three ran as root and wrote root-owned files. `fsGroup` changes only the
+  group, and hostPath-style volumes (kind's local-path) ignore it. Postgres, Redis and ClickHouse
+  were unaffected: their entrypoints already dropped to the uid the new chart uses. A fresh
+  install never shows this, so the first kind smoke test passed.
+- **Fix:** `helix.fixOwnership` root init container (`templates/_helpers.tpl`), compose
+  `minio-permissions` service. That service first failed in CI with `find:
+  /data/.minio.sys/tmp-old: No such file or directory`: `docker compose up minio-init` runs it a
+  second time beside a live server, so it now checks for leftovers instead of trusting `find`'s
+  exit status.
+- **Guard:** CI `helm-kind-upgrade` (`infra/helm/ci/kind-upgrade.sh`) and the seeded root-owned
+  volume in `compose-auth`; the upgrade job failed and the compose job hung on `2f5886b`, before
+  the fix.
+- **Watch for:** any change to `runAsUser` or an image's default uid. Under the `restricted` Pod
+  Security level a root init container is rejected: set `fixVolumeOwnership: false` and chown by
+  hand.
+
+### A production render accepted the public dev credentials
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** `helm template -f values-prod.yaml` rendered `dev-token`, `dev-grpc-token`,
+  Postgres `helix` and MinIO `helixhelix`. The README upgrade command set only the two tokens, so
+  it also reset changed database passwords in the Secret to the defaults.
+- **Root cause:** `values.yaml` carries working dev defaults and `values-prod.yaml` overrode none.
+- **Fix:** `secrets.rejectDevDefaults` (on in `values-prod.yaml`); upgrade command reads the live
+  Secret.
+- **Guard:** helm-lint "Assert production values refuse dev credentials". `helm lint` ignores
+  `fail`, so only `helm template` can test this.
+- **Watch for:** a new secret with a default must be added to `helix.rejectDevSecrets`.
+
+### Open: ClickHouse and Qdrant have no authentication
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from review of the hardening change
+- **Symptom:** the ClickHouse admin user has an empty password by default
+  (`secrets.clickhousePassword: ""`) and Qdrant has no API key.
+- **Root cause:** the hardening covered NATS, Redis and MinIO; these two predate it.
+- **Fix:** not fixed. Follow-up: set a ClickHouse password and a Qdrant API key, and pass both to
+  their clients.
+- **Guard:** none. Only the NetworkPolicies restrict who can reach them, and they do nothing on a
+  CNI that does not enforce them.
+- **Watch for:** any install with `networkPolicy.enabled: false`, or a port exposed outside the
+  cluster.
+
+### Worker spans could not be written on a read-only root filesystem
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** With `readOnlyRootFilesystem: true`, closing any retrieval or LLM span in a worker pod would raise and fail the task.
+- **Root cause:** `SpanLogger` appends to the relative path `data/spans.jsonl`; neither worker deployment mounts anything writable there. The kind smoke test does not run worker pods, so it could not show this.
+- **Fix:** `HELIX_SPANS_PATH` overrides the default; the chart sets it to `/tmp/spans.jsonl` in both pools.
+- **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
+- **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
+
+## Worker
+
+### A graceful restart redelivered the shutdown nak to the exiting worker
+
+- **Date / session:** 2026-12-25, Claude Code (review of PR 34)
+- **Symptom:** with a free slot at SIGTERM, each graceful restart used two deliveries and the task
+  waited `ack_wait` (30s). With `max_deliver` 5, three restarts used deliveries 1, 3 and 5 and the
+  task was never delivered again.
+- **Root cause:** cancelling `fetch` does not withdraw its pull request from the server. `asyncio.run`
+  cancels the deliveries and `run()` together, so a delivery sent `-NAK` while the request's inbox
+  was still subscribed (`UNSUB` only came from `nc.drain()`). The server redelivered to that
+  request, and nothing read the message.
+- **Fix:** `RemoteEngine._stop_pulling` drops the pull subscription before the nak: at the top of
+  `run()`'s `finally`, and from a delivery that was itself cancelled. The second is needed because
+  a delivery can nak before `run()` reaches its `finally`. Do not test `run()`'s task for this:
+  Python 3.12's `wait_for` cancels that task on every fetch timeout, so its `cancelling()` is
+  briefly non-zero on an idle worker.
+- **Guard:** `test_graceful_restart_with_a_free_slot_redelivers_at_once` (real NATS and SIGTERM, so
+  Linux only), `test_a_shutdown_nak_follows_the_unsubscribe_even_if_run_is_slow_to_cancel` and
+  `test_a_fetch_timing_out_as_a_handler_raises_cancelled_does_not_stop_pulling`.
+- **Watch for:** `consumer_info` showing two new deliveries per worker restart, or a task idle for
+  `ack_wait` after a rollout. Not covered, from reading the code only: SIGTERM landing inside a
+  handler's synchronous code naks with an `ack_wait` delay, and a message delivered in the same
+  instant as the SIGTERM still waits out `ack_wait`.
+
+### A stalled Redis stopped the NATS keepalive
+
+- **Date / session:** 2026-12-24, Claude Code (Codex P1 on PR 34)
+- **Symptom:** with Redis hanging (not refusing), a running task's `in_progress` stops, so NATS
+  redelivers it while it still runs and the claim has expired too: two concurrent runs.
+- **Root cause:** the keepalive awaited the claim refresh before the next `in_progress`, and the
+  client is built without a socket timeout. A hung `claim` also held a slot before the handler
+  started, and a hung `release`/`complete` ran after the keepalive had stopped.
+- **Fix:** an `ack_wait/6` `asyncio.timeout` around every Redis call for a delivery
+  (`remote_engine.py`). The rate limiter and `exactly_once` run inside the handler while the
+  keepalive continues, so a hang there stalls the task but cannot duplicate it; left unbounded.
+- **Guard:** the `*_hung_claim_*` and `*_hangs` tests in `worker/tests/test_remote_engine_ack.py`.
+- **Watch for:** any new await on the delivery path between two `in_progress` calls.
+
+### A short Postgres outage discarded a finished result
+
+- **Date / session:** 2026-12-24, Claude Code (review of PR 34)
+- **Symptom:** a database outage longer than about 7.5s at report time ended with the message
+  terminated and the task unfinished, or a successful task recorded as `failed`.
+- **Root cause:** `CompleteTask` answered `INTERNAL` for every store error, so the worker capped
+  `INTERNAL` at 5 tries to get rid of unstorable results, and treated an outage the same way.
+- **Fix:** `completeTaskCode` (`internal/grpc/validate.go`) returns `NOT_FOUND`,
+  `INVALID_ARGUMENT` (SQLSTATE class 22) or `UNAVAILABLE`; the worker sends the `failed` fallback
+  only for a rejected result and otherwise retries for as long as the outage lasts.
+- **Guard:** `TestCompleteTask_StoreError_StatusSaysWhetherARetryCanSucceed`,
+  `test_a_long_outage_is_retried_until_the_good_result_is_stored`.
+- **Watch for:** a slot held for good with "reporting task ... failed with UNAVAILABLE" every 30s:
+  a deterministic store error outside class 22, which should be added to `completeTaskCode`.
+
+### Ack-before-execute lost tasks on worker crash
+
+- **Date / session:** 2026-12-24, Devin
+- **Symptom:** killing a worker mid-task left the task unfinished for good; heartbeats also
+  always reported `in_flight=0`.
+- **Root cause:** `remote_engine.py` acked the NATS message before running the handler, so
+  JetStream had nothing to redeliver.
+- **Fix:** pull consumer with ack after `CompleteTask`, `in_progress` while running, and a
+  short refreshed Redis claim (`worker/helix/runtime/remote_engine.py`, `idempotency.py`).
+  `finetune_job` is at-most-once (acked before running), because a re-run overwrites the artifact
+  a promoted collection points at. Report failures retry the report only, by gRPC code. A lost
+  at-most-once result is logged as `UNREPORTED` to reconcile by hand (durable recovery is S5.2).
+- **Rollback warning:** a pre-S5.1 worker (rollback, or an old pod restarting mid-rollout)
+  recreates the push consumer `worker-{pool}` and replays the pool's whole history. Drain, stop and
+  purge the pool's subject first (`infra/helm/README.md`). The Helm worker Deployments use `Recreate`.
+- **Open limit:** deleting `worker-{pool}-pull` on a live stream re-creates it with
+  `DeliverPolicy.ALL` and replays the pool's history, `finetune_job` included (the "done" claim
+  lasts 10 minutes). A fix needs orchestrator-side state or different stream retention
+  (WorkQueue cannot be applied to an existing stream).
+- **Guard:** `worker/tests/test_remote_engine_ack.py`; `tests/integration/test_redelivery.py`
+  (CI job `worker-nats-integration`).
+- **Watch for:** a task stuck `running`: `max_deliver` used up, an abandoned `finetune_job`
+  ("abandoned" in the log, nothing after a hard crash) or a permanent report error; or repeat
+  runs from a handler blocking the event loop. Restarting an old worker after the upgrade
+  recreates the legacy consumer, which the next new worker deletes again.
+  On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
+  `localhost` can exceed the client's 2s connect timeout.
+## Worker image
+
+### A strict checkpoint load kept the base model's input limit, so long inputs embedded differently
+
+- **Date / session:** 2026-12-24, Claude Code (Codex P2 on PR #31)
+- **Symptom:** the same checkpoint gave different vectors in host and image modes for inputs over
+  512 tokens. Short inputs matched, so the image round trip passed.
+- **Root cause:** the trainer lowers `max_seq_length` to 512 before saving. Sentence Transformers
+  persists that only as `model_max_length` in `tokenizer_config.json`. `apply_embedder_checkpoint`
+  loaded tensors into the baked model and nothing else, so the baked 8192 limit survived.
+- **Fix:** the applier reads `model_max_length` from the validated `tokenizer_config.json` bytes and
+  sets it on the baked model. It must be an integer from 1 to the baked limit, otherwise the
+  checkpoint is refused before any weight is loaded.
+- **Guard:** `test_a_long_input_embeds_the_same_in_host_and_image_modes` (tiny local BERT, no
+  download) and the over-512-token probe in `infra/worker/ci/checkpoint_roundtrip.py`.
+- **Watch for:** any other load setting the trainer starts changing. Weights are not the whole model.
+
+### pip ignored the PyTorch CPU index for a locked `torch==X+cpu`
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the image build failed with `No matching distribution found for torch==2.16.0+cpu`;
+  the listed versions were PyPI's only.
+- **Root cause:** the lock file started with `--index-url https://pypi.org/simple` (uv
+  `--emit-index-url`), and pip let it replace the indexes from the command line, so
+  `--extra-index-url https://download.pytorch.org/whl/cpu` was never consulted.
+- **Fix:** the lock no longer carries index lines; the Dockerfile passes both indexes explicitly.
+  Every file is still checked by `--require-hashes`.
+- **Guard:** the worker-image workflow builds the image on every PR touching `worker/` or `infra/worker/`.
+- **Watch for:** regenerating the lock with `--emit-index-url`.
+
+### Every trainer checkpoint contains executable model code
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the captured checkpoint of a real `train_embedding` run holds
+  `configuration_hf_nomic_bert.py` and `modeling_hf_nomic_bert.py`, and `modules.json` is a
+  top-level JSON array (the strict JSON kind only described objects).
+- **Root cause:** `save_pretrained` copies a remote-code model's modules into every save.
+- **Fix:** `FileSpec.sha256` pins those files to the reviewed baked bytes (they are read as data
+  and never run: the model is always constructed from the baked path), and `FileSpec.equals_json`
+  pins `modules.json` as an exact document.
+- **Guard:** `infra/worker/ci/checkpoint_roundtrip.py` re-runs the trainer in the image and fails if
+  its output differs from `GOLDEN_CHECKPOINT_SCHEMA`; unit tests check the pins against the lock.
+- **Watch for:** a dependency bump changing the saved files or keys: regenerate the schema from a
+  new capture (the workflow uploads it as the `checkpoint-report` artifact), never by hand.
+
+---
 
 ## Container images
 
@@ -755,6 +985,102 @@
 
 ## Environment & tooling
 
+### MinIO images are gone from Docker Hub
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `docker compose up` and the kind install fail with `pull access denied for
+  minio/minio, repository does not exist`. The chart's `minio/minio:latest` and compose's pinned
+  `minio/minio:RELEASE.2024-06-13T22-53-53Z` both stopped pulling. `minio/mc` is gone too.
+- **Root cause:** MinIO no longer publishes community images on Docker Hub. Anonymous pulls from
+  quay.io also failed when probed.
+- **Fix:** chart and compose use `cgr.dev/chainguard/minio` and
+  `cgr.dev/chainguard/minio-client:latest-dev`, pinned by index digest. The `-dev` variant has a
+  shell, which the setup scripts need. Chainguard's free tier only has moving tags. The plain
+  image has no `mc` either, so compose dropped the MinIO healthcheck: `minio-init` waits with
+  `mc ready` instead. Whether to keep Chainguard is still an owner decision.
+- **Guard:** the helm-lint `lint` job requires the chart and compose refs to match and carry a
+  digest; `compose-auth` and `helm-kind` pull both images.
+- **Watch for:** the free registry dropping an old digest (bump both files together), or changed
+  behaviour after a bump (e.g. `mc admin` syntax). For production, mirror the images.
+
+### `kubectl port-forward` exits when the server resets a connection
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** the `helm-kind` client checks failed with `nats checks raised TimeoutError` right
+  after the Go wrong-password test, while Redis and MinIO passed. The port-forward log ended in
+  `connection reset by peer` and `error: lost connection to pod`.
+- **Root cause:** nats-server resets a connection it refuses, which makes `kubectl port-forward`
+  exit, so later checks dialled a closed port. nats-py keeps retrying a closed port for about
+  120s even with `allow_reconnect=False`, which hid the cause behind a timeout.
+- **Fix:** `infra/helm/ci/kind-smoke.sh` restarts each forward when it exits. The refusal checks
+  retry transport errors and pass only on the server's authorization error (`NoServersError`
+  used to count as a refusal).
+- **Guard:** the `helm-kind` job. A negative test must tell "refused" apart from "unreachable".
+
+### `mc admin user info | grep <policy>` always matches
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the scoped MinIO user existed but every call returned `AccessDenied`, even
+  ListBuckets.
+- **Root cause:** the setup scripts attached the policy only when `mc admin user info` did not
+  mention `helix-app`. The user is also named `helix-app`, so the grep always matched and the
+  attach never ran.
+- **Fix:** always run `mc admin policy attach`. It fails when the policy is already attached, so
+  that case falls back to checking `"policyName": "helix-app"` in the `--json` output.
+- **Guard:** `infra/helm/ci/smoke_clients.py` (helm-kind) and `mc ls app/helix-blobs`
+  (compose-auth).
+
+### `! cmd` never fails a GitHub Actions step
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** a negative check written as `! cmd` passed even when `cmd` succeeded.
+- **Root cause:** `bash -e` does not exit on a pipeline negated with `!`, so only a final `! cmd`
+  can fail the step.
+- **Fix:** CI uses `must_fail() { if "$@"; then exit 1; fi; }`, or `if ...; then exit 1; fi` for
+  pipelines.
+- **Watch for:** any new `! ...` line in workflow `run:` blocks.
+
+### Host machine with a group-writable `/opt`: the image marker probe must not turn absence into an error
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A review)
+- **Symptom:** `read_image_marker` (first version, 1f8c776) raised `ModelPolicyError: 'opt' is writable by
+  group or others` on any developer machine whose `/opt` (or `/opt/helix`) was group-writable, even though
+  `/opt/helix/policy/strict` does not exist. Every `Embedder`/`Reranker` load on that host would have failed
+  instead of keeping host behavior.
+- **Root cause:** the ownership and mode checks ran on each directory while descending, before the marker was
+  known to exist.
+- **Fix:** `worker/helix/tools/model_policy.py` walks down with no-follow opens only; a missing component
+  (`ENOENT`) returns host straight away, whatever the ancestors' mode or owner. The directory checks run once
+  the marker file is open. Present but unsafe (owner, mode, links, type, content, running as the owner) or
+  uninspectable (`EACCES`, `ELOOP`, `ENOTDIR`, dangling symlink) still raises, never host.
+- **Guard:** `test_a_confirmed_absent_marker_under_a_writable_ancestor_is_host` (0775 and 0777 at every level,
+  also with the tree cut short), `..._under_foreign_owned_ancestors_is_host`,
+  `test_a_present_marker_under_a_writable_ancestor_is_still_rejected`,
+  `test_an_uninspectable_marker_path_fails_closed`, `test_a_marker_directory_that_cannot_be_searched_fails_closed`
+  (POSIX only; run on Linux).
+- **Watch for:** a trusted-looking ancestor check added back above the open of the marker; or a broad
+  `except OSError` that returns host (an unreadable path is not confirmed absence).
+
+### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A)
+- **Symptom:** on a Windows checkout `pytest tests --ignore=tests/integration` fails 4 tests before any
+  change: `test_cli_finetune_full_loop` (canary file hash differs: CRLF vs LF),
+  `test_main_reads_orchestrator_and_nats_from_env` and `test_main_resolves_models_dir_to_absolute`
+  (`Path("/models")` resolves to `C:/models`), `test_normalize_nomic_checkpoint_dedoubles_prefix`
+  (safetensors os error 1224, file still mapped). `mypy --strict helix/` also reports 2 errors on this
+  host's library versions (`rate_limit.py:84`, `train.py` `safe_open`), unrelated to the model policy.
+  `os.open(..., dir_fd=)` and `O_NOFOLLOW` do not exist on Windows.
+- **Root cause:** the suite and CI target Linux; this host has Python 3.14 and newer library versions.
+- **Fix:** none needed for the failures. `model_policy.read_checkpoint` refuses on a platform without
+  `O_NOFOLLOW`/`O_DIRECTORY` and dir-fd opens (`PLATFORM_SUPPORTED`), so strict mode cannot degrade to
+  path-based opens. Its traversal tests skip on Windows; run them on Linux, e.g. through WSL with a
+  stub `helix`/`helix.tools` package (the module imports only the standard library).
+- **Guard:** `test_reading_is_refused_on_platforms_without_nofollow_dir_fd` (runs everywhere).
+- **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
+  run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
+  while WSL tests ran in parallel; it is timing-sensitive and passes alone.
+
 ### Windows host: `go test` binaries are intermittently blocked, and golang-migrate rejects `file://C:\...`
 
 - **Date / session:** 2026-12-19, Devin (S1.4)
@@ -942,6 +1268,20 @@
 ---
 
 ## Pipeline / design traps
+
+### Queue metrics and the NATS allow list broke each other with no merge conflict
+
+- **Date / session:** 2026-12-24, Claude Code (PR #37)
+- **Symptom:** with the S4.2 NATS users and the S5.6 queue gauges together, the server logs
+  `Publish Violation - User "orchestrator", Subject "$JS.API.CONSUMER.LIST.HELIX_TASKS"` on every
+  scrape, `TaskQueueStats` times out after 2s and `helix_tasks_queue_scrape_ok` stays 0.
+- **Root cause:** S5.6 added `ListConsumers` while the allow list, written on another branch,
+  covered only the calls that existed then. Each branch passed CI on its own.
+- **Fix:** allow that subject for the orchestrator in `infra/helm/helix/templates/_helpers.tpl`
+  and `infra/compose/nats.conf`.
+- **Guard:** `TestKind_OrchestratorReadsQueueStats` (`internal/dispatch/nats_kind_test.go`).
+- **Watch for:** any new NATS or JetStream call in `internal/dispatch` or the worker needs its
+  subject in both allow lists; a denied request shows up as a timeout, not as an auth error.
 
 ### A finished finetune task was matched to its embedding job by a worker-supplied ID and could half-apply
 

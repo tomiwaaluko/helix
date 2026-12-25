@@ -1,0 +1,249 @@
+{
+  "baked": {
+    "bge-reranker-base": {
+      "config.json": {
+        "file": "config.json",
+        "rewrite": null,
+        "sha256": "289adf7ada1eb6b4afa7589a48a032d45a076cf2e46dcdb3b4cabc33be14f708",
+        "source": "bge-reranker-base"
+      },
+      "model.safetensors": {
+        "file": "model.safetensors",
+        "rewrite": null,
+        "sha256": "ced967c45fd1902eb92716c9ceeca7c95a936770ea9db611f5a841b926e33fbd",
+        "source": "bge-reranker-base"
+      },
+      "sentencepiece.bpe.model": {
+        "file": "sentencepiece.bpe.model",
+        "rewrite": null,
+        "sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+        "source": "bge-reranker-base"
+      },
+      "special_tokens_map.json": {
+        "file": "special_tokens_map.json",
+        "rewrite": null,
+        "sha256": "d5469a60db23249c7f8945013d78df30b44b6bf686c6bb4740f4223f77b1b535",
+        "source": "bge-reranker-base"
+      },
+      "tokenizer.json": {
+        "file": "tokenizer.json",
+        "rewrite": null,
+        "sha256": "9eb652ac4e40cc093272bbbe0f55d521cf67570060227109b5cdc20945a4489e",
+        "source": "bge-reranker-base"
+      },
+      "tokenizer_config.json": {
+        "file": "tokenizer_config.json",
+        "rewrite": null,
+        "sha256": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
+        "source": "bge-reranker-base"
+      }
+    },
+    "nomic-embed-text-v1.5": {
+      "1_Pooling/config.json": {
+        "file": "1_Pooling/config.json",
+        "rewrite": null,
+        "sha256": "3d6180f7233df2f529d65ea60c8db4af614fb78cbe99fd81103dcfeb9f8166a5",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "config.json": {
+        "file": "config.json",
+        "rewrite": "local-auto-map",
+        "sha256": "82dbc85ff0884a9a5cfdf6cc1b9d4d2de022bf3d4872fc2db22e4314e58ad6ae",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "config_sentence_transformers.json": {
+        "file": "config_sentence_transformers.json",
+        "rewrite": null,
+        "sha256": "482f42ca954f5a8d55bccbb437b8d6eb721ce19059c78330c815045ddd1a87eb",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "configuration_hf_nomic_bert.py": {
+        "file": "configuration_hf_nomic_bert.py",
+        "rewrite": null,
+        "sha256": "f7871694b8de3d3df4ac6640313d5799ce323261a0fb90c5cc567ecc34a0039e",
+        "source": "nomic-bert-2048"
+      },
+      "model.safetensors": {
+        "file": "model.safetensors",
+        "rewrite": null,
+        "sha256": "9e7d262b1fe5ea350782829496efa831901b77486bbde1cea54a4c822d010d5c",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "modeling_hf_nomic_bert.py": {
+        "file": "modeling_hf_nomic_bert.py",
+        "rewrite": null,
+        "sha256": "3b24a366c4cc31b869466ccfb7bbb8879e138c97f8de06c83d4fa1e31a21f149",
+        "source": "nomic-bert-2048"
+      },
+      "modules.json": {
+        "file": "modules.json",
+        "rewrite": null,
+        "sha256": "f93c503b32fa7bc2e186843f0add961caa14eb68f7be516e327df3cadbcd541a",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "sentence_bert_config.json": {
+        "file": "sentence_bert_config.json",
+        "rewrite": null,
+        "sha256": "9ee3935137f87c9ce6662ae17fe7afb7c9c64744a41247359fd228dc37e627b3",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "special_tokens_map.json": {
+        "file": "special_tokens_map.json",
+        "rewrite": null,
+        "sha256": "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "tokenizer.json": {
+        "file": "tokenizer.json",
+        "rewrite": null,
+        "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "tokenizer_config.json": {
+        "file": "tokenizer_config.json",
+        "rewrite": null,
+        "sha256": "d7e0000bcc80134debd2222220427e6bf5fa20a669f40a0d0d1409cc18e0a9bc",
+        "source": "nomic-embed-text-v1.5"
+      },
+      "vocab.txt": {
+        "file": "vocab.txt",
+        "rewrite": null,
+        "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+        "source": "nomic-embed-text-v1.5"
+      }
+    }
+  },
+  "hub": "https://huggingface.co",
+  "sources": {
+    "bge-reranker-base": {
+      "files": {
+        "config.json": {
+          "git_oid": "ff248a5f7d76e27b10778b3c593c9fba1df4c448",
+          "lfs_sha256": null,
+          "sha256": "289adf7ada1eb6b4afa7589a48a032d45a076cf2e46dcdb3b4cabc33be14f708",
+          "size": 799
+        },
+        "model.safetensors": {
+          "git_oid": "2602cf45b8859e9f240d6bd2e01e3d0b22d589c8",
+          "lfs_sha256": "ced967c45fd1902eb92716c9ceeca7c95a936770ea9db611f5a841b926e33fbd",
+          "sha256": "ced967c45fd1902eb92716c9ceeca7c95a936770ea9db611f5a841b926e33fbd",
+          "size": 1112206140
+        },
+        "sentencepiece.bpe.model": {
+          "git_oid": "7a3f40a75f870bc1f21700cd414dc2acc431583c",
+          "lfs_sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+          "sha256": "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865",
+          "size": 5069051
+        },
+        "special_tokens_map.json": {
+          "git_oid": "68171d1ff68b731a33d119708476692c094a466b",
+          "lfs_sha256": null,
+          "sha256": "d5469a60db23249c7f8945013d78df30b44b6bf686c6bb4740f4223f77b1b535",
+          "size": 279
+        },
+        "tokenizer.json": {
+          "git_oid": "a128fc2756518dd55d7cad49e3b6663d01a07f95",
+          "lfs_sha256": "9eb652ac4e40cc093272bbbe0f55d521cf67570060227109b5cdc20945a4489e",
+          "sha256": "9eb652ac4e40cc093272bbbe0f55d521cf67570060227109b5cdc20945a4489e",
+          "size": 17098107
+        },
+        "tokenizer_config.json": {
+          "git_oid": "059214673d9d6d2ee319411e2ffec8c024b816d5",
+          "lfs_sha256": null,
+          "sha256": "a1d6bc8734a6f635dc158508bef000f8e2e5a759c7d92f984b2c86e5ff53425b",
+          "size": 443
+        }
+      },
+      "license": "mit",
+      "repo": "BAAI/bge-reranker-base",
+      "revision": "2cfc18c9415c912f9d8155881c133215df768a70"
+    },
+    "nomic-bert-2048": {
+      "files": {
+        "configuration_hf_nomic_bert.py": {
+          "git_oid": "21fe6acc1eeed0f9cd9355219cbfeb3b193efc73",
+          "lfs_sha256": null,
+          "sha256": "f7871694b8de3d3df4ac6640313d5799ce323261a0fb90c5cc567ecc34a0039e",
+          "size": 1958
+        },
+        "modeling_hf_nomic_bert.py": {
+          "git_oid": "46cf2dead046d0548c98a17d5c1f9f0264958f14",
+          "lfs_sha256": null,
+          "sha256": "3b24a366c4cc31b869466ccfb7bbb8879e138c97f8de06c83d4fa1e31a21f149",
+          "size": 103563
+        }
+      },
+      "license": "apache-2.0",
+      "repo": "nomic-ai/nomic-bert-2048",
+      "revision": "7710840340a098cfb869c4f65e87cf2b1b70caca"
+    },
+    "nomic-embed-text-v1.5": {
+      "files": {
+        "1_Pooling/config.json": {
+          "git_oid": "9472f065b9b87e268dad290b6aaceb2f205c2135",
+          "lfs_sha256": null,
+          "sha256": "3d6180f7233df2f529d65ea60c8db4af614fb78cbe99fd81103dcfeb9f8166a5",
+          "size": 286
+        },
+        "config.json": {
+          "git_oid": "785a8d58b3e2c47f9709d7ac87759a6ac96a106f",
+          "lfs_sha256": null,
+          "sha256": "9ab00bd92cee80a569f708140b7b6c1661a65891ff3765b1519e181ba2f2c92b",
+          "size": 2538
+        },
+        "config_sentence_transformers.json": {
+          "git_oid": "f370ff81cd1305bc3e2449d9d18d468af50b6396",
+          "lfs_sha256": null,
+          "sha256": "482f42ca954f5a8d55bccbb437b8d6eb721ce19059c78330c815045ddd1a87eb",
+          "size": 140
+        },
+        "model.safetensors": {
+          "git_oid": "53bd15b2337c643bb64c7c9976cd0e9cc09d3746",
+          "lfs_sha256": "9e7d262b1fe5ea350782829496efa831901b77486bbde1cea54a4c822d010d5c",
+          "sha256": "9e7d262b1fe5ea350782829496efa831901b77486bbde1cea54a4c822d010d5c",
+          "size": 546938168
+        },
+        "modules.json": {
+          "git_oid": "45a8beea3dc567c0172999f5eca5c9e181a4ae15",
+          "lfs_sha256": null,
+          "sha256": "f93c503b32fa7bc2e186843f0add961caa14eb68f7be516e327df3cadbcd541a",
+          "size": 255
+        },
+        "sentence_bert_config.json": {
+          "git_oid": "306f5e30b3047fbad6af657cae7db9b911d72216",
+          "lfs_sha256": null,
+          "sha256": "9ee3935137f87c9ce6662ae17fe7afb7c9c64744a41247359fd228dc37e627b3",
+          "size": 58
+        },
+        "special_tokens_map.json": {
+          "git_oid": "9bbecc17cabbcbd3112c14d6982b51403b264bfa",
+          "lfs_sha256": null,
+          "sha256": "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a",
+          "size": 695
+        },
+        "tokenizer.json": {
+          "git_oid": "688882a79f44442ddc1f60d70334a7ff5df0fb47",
+          "lfs_sha256": null,
+          "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+          "size": 711396
+        },
+        "tokenizer_config.json": {
+          "git_oid": "99ada2882080d1e1f5333a2584c433ded174795c",
+          "lfs_sha256": null,
+          "sha256": "d7e0000bcc80134debd2222220427e6bf5fa20a669f40a0d0d1409cc18e0a9bc",
+          "size": 1191
+        },
+        "vocab.txt": {
+          "git_oid": "fb140275c155a9c7c5a3b3e0e77a9e839594a938",
+          "lfs_sha256": null,
+          "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+          "size": 231508
+        }
+      },
+      "license": "apache-2.0",
+      "repo": "nomic-ai/nomic-embed-text-v1.5",
+      "revision": "e9b6763023c676ca8431644204f50c2b100d9aab"
+    }
+  },
+  "version": 1
+}
