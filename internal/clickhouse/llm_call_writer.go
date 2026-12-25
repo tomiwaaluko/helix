@@ -36,6 +36,8 @@ type LlmCallWriter struct {
 	conn   batchConn
 	logger *slog.Logger
 	done   chan struct{}
+
+	counters writerCounters
 }
 
 // NewLlmCallWriter creates an LlmCallWriter backed by conn.
@@ -54,6 +56,7 @@ func (lw *LlmCallWriter) Write(row LlmCallRow) {
 	select {
 	case lw.rows <- row:
 	default:
+		lw.counters.dropped.Add(1)
 		lw.logger.Warn("llm call writer buffer full, dropping row", "span_id", row.SpanID)
 	}
 }
@@ -123,10 +126,11 @@ func (lw *LlmCallWriter) Stop() {
 }
 
 // flush writes a batch of rows to ClickHouse using a prepared batch insert.
-func (lw *LlmCallWriter) flush(batch []LlmCallRow) error {
+func (lw *LlmCallWriter) flush(batch []LlmCallRow) (err error) {
 	if len(batch) == 0 {
 		return nil
 	}
+	defer lw.counters.flushed(len(batch), &err)
 
 	ctx := context.Background()
 	pb, err := lw.conn.PrepareBatch(ctx, "INSERT INTO llm_calls")
