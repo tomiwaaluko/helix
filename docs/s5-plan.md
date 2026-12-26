@@ -223,6 +223,10 @@ alias unchanged.
 
 ### S5.4a — data retention (ClickHouse schema + deletion policy)
 
+Implemented. Postgres uses the existing schema and protects the latest outbox envelope for
+live tasks so S5.2c can recover them even after a long outage. The isolated demo pack verifies
+the production ClickHouse TTLs, then removes them before loading the pinned telemetry.
+
 - ClickHouse: new `migrations/clickhouse/202612240001_retention.sql`, mirrored in `schema.go` as
   idempotent `ALTER TABLE … MODIFY TTL toStartOfDay(start_time) + INTERVAL 90 DAY` for `llm_calls`
   and `retrievals`, run with `materialize_ttl_after_modify = 0` so no rewrite mutation runs. 90 days

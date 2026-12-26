@@ -105,7 +105,11 @@ cluster (datastores only, without the application Deployments; see the job comme
   `minio.buckets`, a `helix-app` policy and the user. The policy allows object get/put and
   listing on those buckets, plus `ListAllMyBuckets` (the worker lists buckets at startup). It
   does not allow creating or deleting buckets, deleting objects, or admin calls. The root
-  credentials are used only by the MinIO server and the hook.
+  credentials are used only by the MinIO server and the hook. The hook also installs the
+  90-day lifecycle rule on `minio.bucket` (include that bucket in `minio.buckets`). The app
+  may tag dated span files in this bucket. The hook preserves existing lifecycle rules.
+- **Postgres retention (S5.4a).** Set `orchestrator.retentionEnabled: false` to disable the
+  daily cleanup of old checkpoints, published outbox history, and stale workers.
 - **Generated passwords.** `secrets.natsOrchestratorPassword`, `natsWorkerPassword`,
   `redisPassword` and `minioAppPassword` default to empty. An empty one is read back from the
   existing release Secret, or generated (32 characters) on first install. GitOps tools that render

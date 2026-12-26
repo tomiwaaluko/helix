@@ -65,6 +65,25 @@ func setBaseEnv(t *testing.T) {
 	}
 }
 
+func TestLoadRetentionEnabled(t *testing.T) {
+	setBaseEnv(t)
+	for _, tc := range []struct {
+		env     string
+		enabled bool
+		wantErr bool
+	}{
+		{env: "", enabled: true},
+		{env: "false"},
+		{env: "invalid", wantErr: true},
+	} {
+		t.Setenv("HELIX_RETENTION_ENABLED", tc.env)
+		cfg, err := Load()
+		if (err != nil) != tc.wantErr || cfg.RetentionEnabled != tc.enabled {
+			t.Errorf("HELIX_RETENTION_ENABLED=%q: enabled=%t, err=%v", tc.env, cfg.RetentionEnabled, err)
+		}
+	}
+}
+
 func TestLoadGRPCAuth(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -25,6 +25,19 @@
 
 ## Local sandbox
 
+### The demo pack outlives telemetry retention
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** A pack starts with all fixture timestamps less than 72 hours old but a
+  long-running demo would gradually lose spans, LLM calls and retrievals as TTL merges run.
+- **Root cause:** The pinned timestamp offsets are rebased at restore, so the expiration
+  clock starts then. Rebasing only delays deletion.
+- **Fix:** Verify the production TTLs as part of schema compatibility, then remove them
+  from the isolated pack tables before their first insert. The sandbox disables the
+  Postgres janitor. The smoke stack keeps its ClickHouse TTLs.
+- **Guard:** The restore gate rejects a pack table whose TTL is still active and the live
+  verifier checks for TTLs again. The pinned pack bytes and original Postgres target stay fixed.
+
 ### An additive Postgres migration blocked the pinned pack restore
 
 - **Date / session:** 2026-12-25, Codex (S5.2b)
@@ -539,6 +552,19 @@
 - **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
 
 ## Task dispatch
+
+### Lease recovery needs the live task's last outbox envelope
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** Pruning every seven-day-old published envelope would leave a live task
+  without its recovery input after a long orchestrator outage.
+- **Root cause:** S5.2c looks up the current attempt's envelope for redispatch and lease
+  recovery. The worker reference must likewise survive while a task is claimed.
+- **Fix:** Prune superseded published attempts and published history of terminal tasks.
+  Keep the latest envelope while its task is live. Worker pruning briefly shares the
+  tasks table lock so a concurrent claim cannot commit during the ownership check.
+- **Guard:** Postgres integration tests retain the live task's current envelope,
+  unpublished and recent outbox rows, and a stale worker with a claimed task.
 
 ### Dotted workflow names can leave committed tasks unroutable
 
@@ -1374,6 +1400,19 @@
 ---
 
 ## Third-party bugs / traps
+
+### MinIO adds a duplicate lifecycle rule on every repeated add
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** Two identical `mc ilm rule add` invocations returned different rule IDs.
+  The worker's S3 user also needs tagging permission for an inline tagged upload.
+- **Root cause:** The pinned client generates IDs for every add. S3 authorizes the
+  object write and its tagging separately.
+- **Fix:** Read the rules before setup, add only the missing span rule, and scope
+  `s3:PutObjectTagging` to dated span keys. Existing lifecycle rules stay in place.
+- **Guard:** Local verification with the pinned images ran setup twice, then used the
+  scoped user for a tagged span upload, an untagged artifact upload and a rejected attempt
+  to tag that artifact.
 
 ### Default embedder fails to load on transformers 5 (5.17 and later)
 

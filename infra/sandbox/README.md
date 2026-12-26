@@ -279,7 +279,10 @@ and prints the image ids as evidence. A missing image stops the run; nothing is 
   `task_outbox`. The live comparison also requires an empty outbox and a null
   `idempotency_key` on every restored run. ClickHouse
   has no user table at all. The schema is then applied and compared with the coded column list
-  (itself pinned to the migration file by a test), one restore anchor is chosen
+  (itself pinned to the migration file by a test) and the production TTLs. The pack path removes
+  those TTLs on its empty tables and checks their absence before inserting any fixture rows.
+  The smoke path keeps production TTLs. The sandbox disables the Postgres retention janitor.
+  One restore anchor is chosen
   (`YYYY-MM-DD HH:MM:SS.mmm`, UTC) and replaces the single token in both files, ClickHouse is
   written, then Postgres in one transaction. Any failure after the first ClickHouse insert exits 6
   (`partial restore: target spent; run cleanup and start a fresh run`). A second `seed` on the same

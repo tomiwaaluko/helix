@@ -67,6 +67,10 @@ Key responsibilities:
 - **Task dispatch.** For each ready task (dependencies satisfied), the orchestrator selects a worker pool, publishes a `task.dispatch` message on NATS, and writes a `task_attempts` row.
 - **Retry policy.** Configurable per task: max attempts, backoff curve (exponential with jitter), retryable error classes (rate-limit errors retry; validation errors do not).
 - **Checkpointing.** Long-running tasks may emit checkpoints (opaque bytes) that the orchestrator persists. On retry, the worker receives the last checkpoint and resumes from it.
+- **Retention.** The orchestrator runs a Postgres cleanup pass on startup and every 24 hours.
+  A database advisory lock limits it to one active replica per database. Each transaction
+  deletes at most 1,000 eligible rows. Set `HELIX_RETENTION_ENABLED=false` to disable this
+  maintenance loop. [Data retention](data-model.md#data-retention)
 - **Dead-letter queue.** After max retries, tasks land in `dead_letter_queue` with full context for human triage or programmatic replay.
 
 ### Scheduler

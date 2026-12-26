@@ -106,6 +106,7 @@ class BlobStore:
                 Key=key,
                 Body=data,
                 Metadata={"sha256": sha},
+                Tagging="helix-retention=span-payload",
             )
         )
         return f"s3://{self._bucket}/{key}"

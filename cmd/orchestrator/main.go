@@ -202,6 +202,14 @@ func main() {
 		dispatch.RelayOutbox(ctx, pg, publisher, log)
 	}()
 
+	retentionDone := make(chan struct{})
+	go func() {
+		defer close(retentionDone)
+		if cfg.RetentionEnabled {
+			runRetention(ctx, pg, log)
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("shutting down")
 
@@ -215,6 +223,27 @@ func main() {
 	<-metricsDone
 	<-reconcileDone
 	<-outboxDone
+	<-retentionDone
+}
+
+func runRetention(ctx context.Context, pg store.Store, log *slog.Logger) {
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		result, err := pg.PruneRetention(ctx)
+		if result.Acquired {
+			log.InfoContext(ctx, "postgres retention pass", "checkpoints", result.Checkpoints,
+				"outbox", result.Outbox, "workers", result.Workers)
+		}
+		if err != nil && ctx.Err() == nil {
+			log.WarnContext(ctx, "postgres retention pass failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func reconcileFinetuneJobs(ctx context.Context, reconciler *store.FinetuneReconciler, log *slog.Logger) {

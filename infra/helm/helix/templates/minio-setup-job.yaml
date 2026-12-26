@@ -1,4 +1,4 @@
-# Creates the buckets, the application policy and the scoped application user (S4.5b).
+# Creates the buckets, span lifecycle rule, and scoped application user.
 # Idempotent: every step is safe to repeat, so it runs after each install and upgrade.
 apiVersion: batch/v1
 kind: Job
@@ -45,6 +45,7 @@ spec:
               {{- range .Values.minio.buckets }}
               mc mb --ignore-existing helix/{{ . }}
               {{- end }}
+              sh /policy/span-lifecycle.sh "helix/$BLOB_BUCKET"
               mc admin policy create helix helix-app /policy/minio-app-policy.json
               mc admin user add helix "$APP_USER" "$APP_PASSWORD"
               # attach fails when the policy is already attached; then check that it is.
@@ -53,6 +54,8 @@ spec:
           env:
             - name: MC_CONFIG_DIR
               value: /tmp/.mc
+            - name: BLOB_BUCKET
+              value: {{ .Values.minio.bucket | quote }}
             - name: MINIO_ROOT_USER
               valueFrom:
                 secretKeyRef:
@@ -86,5 +89,7 @@ spec:
             items:
               - key: minio-app-policy.json
                 path: minio-app-policy.json
+              - key: span-lifecycle.sh
+                path: span-lifecycle.sh
         - name: tmp
           emptyDir: {}

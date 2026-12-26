@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added 90-day retention for ClickHouse LLM calls, retrievals, and tagged span blobs, plus daily batched cleanup of old Postgres checkpoints, published outbox history, and idle worker records (S5.4a). The pinned sandbox pack retains its full restore evidence.
+
 - Run submissions return 400 for unroutable workflow names or keyed submitter names longer than 512 bytes. The outbox records invalid legacy pools without attempting a JetStream publish.
 
 - The pinned `demo-v1` sandbox pack restores on the outbox migration. The verifier requires the exact reviewed Postgres version, an empty outbox, and null idempotency keys on restored runs.

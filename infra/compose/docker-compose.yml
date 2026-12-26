@@ -139,11 +139,13 @@ services:
       MC_HOST_helix: http://helix:helixhelix@minio:9000
     volumes:
       - ./minio-app-policy.json:/policy/minio-app-policy.json:ro
+      - ../helm/helix/files/span-lifecycle.sh:/policy/span-lifecycle.sh:ro
     entrypoint: ["sh", "-ec"]
     command:
       - |
         i=0; until mc ready helix >/dev/null 2>&1; do i=$$((i+1)); [ $$i -lt 60 ] || exit 1; sleep 2; done
         for b in helix-blobs helix-datasets helix-evals; do mc mb --ignore-existing helix/$$b; done
+        sh /policy/span-lifecycle.sh helix/helix-blobs
         mc admin policy create helix helix-app /policy/minio-app-policy.json
         mc admin user add helix helix-app helix-app-dev
         mc admin policy attach helix helix-app --user helix-app || mc admin user info --json helix helix-app | grep -Eq '"policyName": *"helix-app"'
