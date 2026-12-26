@@ -5,6 +5,57 @@
 
 ---
 
+## 2026-12-26 08:14 -05:00 — Antigravity → next session (Postgres retention janitor indexes)
+
+**Task plan position:** Added supporting indexes for the Postgres retention janitor
+(`internal/store/retention.go`) after PR #47 and PR #48 (`202612240002`).
+
+**Shipped:**
+- `migrations/202612260001_retention_indexes.up.sql` — up-only migration adding:
+  - `checkpoints_updated_at_idx ON checkpoints (updated_at, task_id)` (supports `pruneCheckpoints` `updated_at < $1` filter and `ORDER BY c.updated_at, c.task_id LIMIT $2`).
+  - `task_outbox_published_idx ON task_outbox (published_at, id) WHERE published_at IS NOT NULL` (partial index excluding unpublished queue rows; supports `pruneOutbox` `published_at < $1` filter and `ORDER BY o.published_at, o.id LIMIT $2`).
+- `internal/store/export_test.go` and `internal/store/retention_integration_test.go` — added `TestPruneRetentionPlannerUsesSupportingIndexes` (`EXPLAIN` with `enable_seqscan = off` on the real `pruneCheckpoints` and `pruneOutbox` queries) and `TestRetentionIndexesMigrationAppliesOnPopulatedDatabase` (migrates to `202612240002`, populates rows, runs `m.Up()` to `202612260001`, verifies indexes and `PruneRetention`).
+- `infra/sandbox/canonical.py` and `infra/sandbox/README.md` — bumped `PG_RESTORE_VERSION` to `202612260001` (pack row expectations unchanged).
+- `docs/data-model.md`, `ISSUES.md`, `CHANGELOG.md` — documented `checkpoints_updated_at_idx`, updated the retention backlog issue with what remains (daily cadence, 30 s per-table budget, 2-minute pass deadline, intentional omission of `workers.last_heartbeat` index to preserve HOT updates), and added the Unreleased changelog line.
+
+**Verification:**
+- `gofmt -l cmd internal gen` (empty), `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run ./cmd/... ./internal/... ./gen/...` (0 issues),
+  `golangci-lint run --build-tags integration ./cmd/... ./internal/... ./gen/...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed.
+- Postgres 15 (`postgres:15`) integration suites (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 180s -v`): `cmd/orchestrator` and `internal/store` passed (with `TestTaskLeaseJetStreamDuplicateAndRecovery` and `TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck` skipped because `HELIX_TEST_NATS_URL` was unset); throwaway container removed.
+- Sandbox suite (`python -m pytest infra/sandbox -q`): `1026 passed, 28 skipped, 4 failed` (the 4 known Windows `dirname is needed by the script` failures in `test_packenv.py` per `ISSUES.md`).
+
+**Next:** Codex review (`@codex review`) and CI checks on the PR against `master`.
+
+**Open questions and gotchas:** None.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b04e6b5 Add task leases and recover abandoned dispatches (S5.2c) (#48)
+On branch fix/retention-janitor-indexes
+Your branch is up to date with 'origin/master'.
+
+Changes to be committed:
+  (use "git restore --staged <file>..." to unstage)
+	new file:   migrations/202612260001_retention_indexes.up.sql
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   docs/data-model.md
+	modified:   infra/sandbox/README.md
+	modified:   infra/sandbox/canonical.py
+	modified:   internal/store/export_test.go
+	modified:   internal/store/retention_integration_test.go
+```
+
+---
+
 ## 2026-12-26 07:51 -05:00 — Antigravity → next session (PR #48 optional proto scalars)
 
 **Task plan position:** Fixed the open Codex review finding on PR #48 (`t3/task-leases-sweeper`

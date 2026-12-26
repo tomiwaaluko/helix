@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added `migrations/202612260001_retention_indexes.up.sql` with supporting indexes for the Postgres retention janitor (`checkpoints_updated_at_idx` on `checkpoints (updated_at, task_id)` and partial index `task_outbox_published_idx` on `task_outbox (published_at, id) WHERE published_at IS NOT NULL`) and bumped `PG_RESTORE_VERSION` to `202612260001`.
+
 - Added opt-in per-task claims and heartbeat renewals: `HELIX_TASK_LEASES` on the orchestrator and `HELIX_WORKER_TASK_LEASES=1` on workers, both off by default. Lease enforcement recovers expired and unclaimed deliveries through the outbox and fails runs and linked jobs when the retry budget is exhausted (S5.2c).
 
 - Task results and checkpoints are accepted only for a task's current attempt and, on a claimed task, only from the worker that holds the claim, in every lease mode. Cancelling a run closes its claimed attempt. A claim must come from a registered worker (`tasks.claimed_by` references `workers`); a worker the orchestrator no longer knows registers again. Workers retry a claim whose response was lost and replace a heartbeat stream that stops answering.
