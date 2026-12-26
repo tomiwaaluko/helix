@@ -5,6 +5,35 @@
 
 ---
 
+## 2026-12-25 19:19 -0500 — Codex CLI → next session (S5.4c)
+
+**Task plan position:** Implemented S5.4c from PR #30 on `origin/master` at `bdda564`.
+
+**Shipped:** Removed the unused NATS completion subscriber and its two constants. No publisher
+or caller referenced the subject. The worker still sends the existing protobuf `TaskResult`
+through gRPC `CompleteTask`. Updated the completion path in the architecture, data model,
+project reference, and API docs.
+
+**Verification:** `make fmt`, all Go unit tests, `go vet`, 58 worker completion tests, web lint,
+formatting, type checking, 127 web tests, and holdout integrity passed. Native `make lint`
+stopped at its POSIX environment assignment. `make test` stopped at the Python 3.12 interpreter
+because it lacks `pytest` on this host. Running the worker suite directly under Python 3.14 gave
+494 passes, 104 skips, and the four known Windows failures documented in `ISSUES.md`.
+
+**Next:** Review and run Linux CI on the S5.4c PR. S5.2a is separate work.
+
+**Open:** None for the S5.4c implementation. Full verification is pending on Linux CI.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+ca502b1 Remove the unused NATS completion subscriber
+On branch t3/remove-obsolete-completion-subscribe
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-25 18:51 -0500 ? Codex CLI ? next session (first tagged release)
 
 **Task plan position:** First release published. The Helm defaults switch is on
