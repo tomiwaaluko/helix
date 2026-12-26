@@ -1476,14 +1476,27 @@
 
 ### The Postgres retention janitor cannot clear a large backlog (open)
 
-- **Date / session:** 2026-12-26, Devin review of S5.4a
+- **Date / session:** 2026-12-26, Devin review of S5.4a. Budgets fixed the same day, Devin.
 - **Symptom:** With 400k eligible checkpoints and 800k outbox rows, each pass deleted
   about 33k checkpoints, hit its deadline and deleted no outbox rows.
-- **Root cause:** One 30 s deadline covers all three tables, the pass runs daily, and
+- **Root cause:** One 30 s deadline covered all three tables, the pass runs daily, and
   there is no index on `checkpoints.updated_at` or `task_outbox.published_at`.
-- **Fix:** Not done. It needs a migration for the indexes and a deadline per table.
-  It fails safe (tables grow, a warning is logged).
-- **Watch for:** more than about 30k checkpointed tasks a day.
+- **Fix:** Half done. Checkpoints, `task_outbox` and workers each get their own 30 s
+  budget (`internal/store/retention.go`), so a checkpoint backlog no longer starves the
+  other two. The budget is checked between batches under a 2-minute pass deadline,
+  because pgx closes a connection whose context ends mid-query. A table that stops at
+  its budget after a full batch sets its `Backlog` flag on `RetentionResult` and the
+  orchestrator logs a warning. The rest waits for the next daily pass.
+  The indexes are not done, on purpose: PR #48 carries migration `202612240002`, and a
+  higher-numbered migration merged first would make golang-migrate skip it on existing
+  databases. Add them in a follow-up migration once PR #47 and PR #48 are both merged.
+  Until then a pass still clears about as many checkpoints as before.
+- **Guard:** `TestPruneRetentionGivesEachTableItsOwnBudget` (Postgres integration) slows
+  every checkpoint batch past the budget. It expects one checkpoint batch, the backlog
+  flag, and the outbox and workers pruned. It fails with one shared deadline.
+- **Watch for:** the "ran out of time" retention warning on every pass, or more than
+  about 30k checkpointed tasks a day. One statement that outlasts the pass deadline
+  still ends the pass for all three tables.
 
 ### Default embedder fails to load on transformers 5 (5.17 and later)
 

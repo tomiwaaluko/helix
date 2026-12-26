@@ -69,7 +69,9 @@ Key responsibilities:
 - **Checkpointing.** Long-running tasks may emit checkpoints (opaque bytes) that the orchestrator persists. On retry, the worker receives the last checkpoint and resumes from it.
 - **Retention.** The orchestrator runs a Postgres cleanup pass on startup and every 24 hours.
   A database advisory lock limits it to one active replica per database. Each transaction
-  deletes at most 1,000 eligible rows. Set `HELIX_RETENTION_ENABLED=false` to disable this
+  deletes at most 1,000 eligible rows. Checkpoints, the outbox and workers each get their own
+  30-second budget per pass, so a backlog in one does not starve the others. A table that runs
+  out logs a warning and continues on the next pass. Set `HELIX_RETENTION_ENABLED=false` to disable this
   maintenance loop. [Data retention](data-model.md#data-retention)
 - **Dead-letter queue.** After max retries, tasks land in `dead_letter_queue` with full context for human triage or programmatic replay.
 

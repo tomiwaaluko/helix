@@ -13,11 +13,23 @@ import (
 const (
 	retentionBatchSize = 1000
 	retentionLockKey   = 0x48454c4958524554 // HELIXRET
+
+	retentionTableBudget  = 30 * time.Second
+	retentionPassDeadline = 2 * time.Minute
 )
+
+// retentionLimits bounds one pass. Each table gets its own tableBudget, so a backlog in
+// one cannot starve the others. The budget is checked between batches, because pgx
+// closes the connection when a context ends mid-query. passDeadline is the hard stop
+// for a statement that overruns, and ends the pass.
+type retentionLimits struct{ tableBudget, passDeadline time.Duration }
 
 type RetentionResult struct {
 	Acquired                     bool
 	Checkpoints, Outbox, Workers int64
+	// A Backlog flag is set when the table's time budget ran out after a full batch.
+	// The rows left wait for the next pass.
+	CheckpointsBacklog, OutboxBacklog, WorkersBacklog bool
 	// WorkersSkipped is set when tasks.claimed_by exists without a validated, immediate
 	// foreign key to workers(id). No worker is deleted until that key exists.
 	WorkersSkipped bool
@@ -68,7 +80,7 @@ const workerClaimReference = `
 // PruneRetention runs one bounded maintenance pass. A session advisory lock lets each
 // batch commit independently while keeping other replicas out of the pass.
 func (s *postgresStore) PruneRetention(ctx context.Context) (RetentionResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, s.retention.passDeadline)
 	defer cancel()
 
 	var result RetentionResult
@@ -96,35 +108,40 @@ func (s *postgresStore) PruneRetention(ctx context.Context) (RetentionResult, er
 		return result, fmt.Errorf("store: acquire retention lock: %w", err)
 	}
 
+	deleteBatch := func(query string) func() (int64, error) {
+		return func() (int64, error) {
+			tag, err := conn.Exec(ctx, query, cutoff, retentionBatchSize)
+			return tag.RowsAffected(), err
+		}
+	}
 	for _, target := range []struct {
 		name    string
-		query   string
+		batch   func() (int64, error)
 		deleted *int64
+		backlog *bool
 	}{
-		{"checkpoints", pruneCheckpoints, &result.Checkpoints},
-		{"task_outbox", pruneOutbox, &result.Outbox},
+		{"checkpoints", deleteBatch(pruneCheckpoints), &result.Checkpoints, &result.CheckpointsBacklog},
+		{"task_outbox", deleteBatch(pruneOutbox), &result.Outbox, &result.OutboxBacklog},
+		{"workers", func() (int64, error) {
+			count, skipped, err := pruneWorkerBatch(ctx, conn, cutoff)
+			result.WorkersSkipped = skipped
+			return count, err
+		}, &result.Workers, &result.WorkersBacklog},
 	} {
+		started := time.Now()
 		for {
-			tag, err := conn.Exec(ctx, target.query, cutoff, retentionBatchSize)
+			count, err := target.batch()
 			if err != nil {
 				return result, fmt.Errorf("store: prune %s: %w", target.name, err)
 			}
-			count := tag.RowsAffected()
 			*target.deleted += count
 			if count < retentionBatchSize {
 				break
 			}
-		}
-	}
-	for {
-		count, skipped, err := pruneWorkerBatch(ctx, conn, cutoff)
-		if err != nil {
-			return result, fmt.Errorf("store: prune workers: %w", err)
-		}
-		result.Workers += count
-		result.WorkersSkipped = skipped
-		if count < retentionBatchSize {
-			break
+			if time.Since(started) >= s.retention.tableBudget {
+				*target.backlog = true
+				break
+			}
 		}
 	}
 	return result, nil

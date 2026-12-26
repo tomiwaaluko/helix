@@ -96,6 +96,49 @@ func TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches(t *testing.T) {
 	}
 }
 
+func TestPruneRetentionGivesEachTableItsOwnBudget(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`ALTER TABLE tasks DROP COLUMN IF EXISTS claimed_by`)
+	e.exec(`INSERT INTO workflows (name, version, spec, registered_by)
+		VALUES ('retention', 1, '{}', 'test')`)
+	e.exec(`INSERT INTO runs (workflow_id, status, input, submitted_at, finished_at, submitted_by, trace_id)
+		SELECT id, 'succeeded', '{}', now() - interval '10 days', now() - interval '8 days', 'test', 'old'
+		FROM workflows`)
+	e.exec(`INSERT INTO tasks (run_id, node_id, status, input)
+		SELECT id, 'node-' || n, 'succeeded', '{}' FROM runs CROSS JOIN generate_series(1, 2001) AS n`)
+	e.exec(`INSERT INTO checkpoints (task_id, state, updated_at)
+		SELECT id, ''::bytea, now() - interval '8 days' FROM tasks`)
+	e.exec(`INSERT INTO task_outbox (task_id, attempt_number, pool, envelope, created_at, published_at)
+		SELECT id, 1, 'retention', ''::bytea, now() - interval '10 days', now() - interval '8 days'
+		FROM tasks ORDER BY node_id LIMIT 5`)
+	e.exec(`INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
+		SELECT gen_random_uuid(), 'old', '{}', 'active', now() - interval '8 days' FROM generate_series(1, 3)`)
+	// Every checkpoint batch takes longer than the table budget, so the backlog of three
+	// batches uses its budget up. The pass deadline is far away.
+	e.exec(`CREATE FUNCTION slow_checkpoint_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+		    PERFORM pg_sleep(0.3);
+		    RETURN NULL;
+		END
+		$$;
+		CREATE TRIGGER slow_checkpoint_batch AFTER DELETE ON checkpoints
+		FOR EACH STATEMENT EXECUTE FUNCTION slow_checkpoint_batch()`)
+	store.SetRetentionLimits(e.s, 200*time.Millisecond, time.Minute)
+
+	result, err := e.s.PruneRetention(e.ctx)
+	want := store.RetentionResult{Acquired: true, Checkpoints: 1000, CheckpointsBacklog: true, Outbox: 5, Workers: 3}
+	if err != nil || result != want {
+		t.Fatalf("retention with a checkpoint backlog = %+v, %v, want %+v", result, err, want)
+	}
+
+	// Later passes drain the backlog and stop reporting it.
+	store.SetRetentionLimits(e.s, time.Minute, time.Minute)
+	result, err = e.s.PruneRetention(e.ctx)
+	if want := (store.RetentionResult{Acquired: true, Checkpoints: 1001}); err != nil || result != want {
+		t.Fatalf("retention after the backlog = %+v, %v, want %+v", result, err, want)
+	}
+}
+
 func TestPruneRetentionSupportsSchemaBeforeLeases(t *testing.T) {
 	e := newEnv(t)
 	e.exec(`ALTER TABLE tasks DROP COLUMN IF EXISTS claimed_by`)

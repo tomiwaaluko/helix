@@ -5,6 +5,56 @@
 
 ---
 
+## 2026-12-26 07:14 -05:00 — Devin → next session (PR #47 retention budgets)
+
+**Task plan position:** The budget half of the Codex P1 on `internal/store/retention.go`
+is fixed on `s5-4a-retention` (PR #47). The index half waits for PR #48.
+
+**Shipped:** Checkpoints, `task_outbox` and workers each get their own 30 s budget per
+retention pass, checked between batches under a 2-minute pass deadline. A table that
+stops at its budget after a full batch sets `CheckpointsBacklog`, `OutboxBacklog` or
+`WorkersBacklog` on `RetentionResult`, and the orchestrator logs a warning.
+`TestPruneRetentionGivesEachTableItsOwnBudget` covers it. No migration.
+
+**Verification:** Go unit tests, `golangci-lint` (also with the integration tag) and the
+Postgres 15 store and orchestrator integration suites passed. The new test failed with
+one shared deadline: the pass ended in `context deadline exceeded` with no outbox row
+and no worker deleted. Not run: `make lint`, the Python and web suites (no change there).
+
+**Next:** Codex review on the new head, merge #47, then #48. After both are on master,
+add a migration numbered above `202612240002` with indexes for the
+`checkpoints.updated_at` and `task_outbox.published_at` scans.
+
+**Open questions and gotchas:**
+- Do not add that migration to #47. #48 carries `202612240002`, and a higher-numbered
+  migration merged first makes golang-migrate skip it on existing databases.
+- Checkpoint throughput per pass is unchanged until the indexes land (`ISSUES.md`,
+  janitor backlog). One statement that outlasts the pass deadline still ends the pass.
+- `internal/store/export_test.go` holds `SetRetentionLimits`, the test hook for the budgets.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+21b8811 Leave operator-changed span lifecycle rules alone (S5.4a)
+On branch t3/retention-independent-budgets
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   cmd/orchestrator/main.go
+	modified:   docs/architecture.md
+	modified:   internal/store/pg.go
+	modified:   internal/store/retention.go
+	modified:   internal/store/retention_integration_test.go
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	internal/store/export_test.go
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
 ## 2026-12-26 07:00 -05:00 — Claude Code → next session (PR #47 re-review fix)
 
 **Task plan position:** One blocker from the re-review of `823df7f` fixed on `s5-4a-retention`.
