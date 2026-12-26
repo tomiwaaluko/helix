@@ -1,12 +1,13 @@
 """Resolve a Qdrant alias to its concrete collection and the query embedder that built it.
 
-A promotion repoints the alias at ``corpus.candidate.<job_id>``, whose vectors only the
+A promotion repoints the alias at ``corpus.candidate.<checkpoint_id>``, whose vectors only the
 fine-tuned checkpoint can match. Every point the promotion indexes carries the
 checkpoint's location as ``checkpoint_uri`` (the collection manifest), so serving reads
 the alias target, then that manifest, and embeds queries with the matching model:
 
-* manifest ``checkpoint_uri`` ``s3://<bucket>/artifacts/<job_id>.tar.gz`` → downloaded and
-  extracted once into ``<models_dir>/serving/<job_id>``;
+* manifest ``checkpoint_uri`` ``s3://<bucket>/artifacts/<checkpoint_id>.tar.gz`` → downloaded
+  and extracted once into ``<models_dir>/serving/<checkpoint_id>``. Current workers use
+  ``<job_id>.<execution_id>`` and older manifests use the job ID alone;
 * manifest ``checkpoint_uri`` that is a directory under ``models_dir`` → loaded in place
   (local CLI promotions; nothing outside ``models_dir`` is loaded with remote code);
 * no manifest on a base collection → the base embedder;
@@ -142,21 +143,21 @@ class EmbedderResolver:
         if blobs is None:
             raise ManifestError(f"checkpoint {uri!r} is in S3 but S3_ENDPOINT is unset")
         try:
-            job_id = blobs.artifact_job_id(uri)
+            checkpoint_id = blobs.artifact_checkpoint_id(uri)
         except ValueError as exc:
             raise ManifestError(str(exc)) from exc
         # shortcut: extracted checkpoints are never deleted; prune them if promotions get frequent.
-        target = self._models_dir / "serving" / job_id
+        target = self._models_dir / "serving" / checkpoint_id
         if not target.is_dir():
             target.parent.mkdir(parents=True, exist_ok=True)
-            staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{job_id}."))
+            staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=".checkpoint-"))
             try:
                 tarball = staging / "artifact.tar.gz"
                 await blobs.download_artifact(uri, tarball)
                 await asyncio.to_thread(_extract, tarball, staging)
-                # The tarball's single top-level dir is the job id (_tar_dir's arcname).
+                # The tarball's top-level directory matches the artifact filename stem.
                 if not target.is_dir():
-                    os.replace(staging / job_id, target)
+                    os.replace(staging / checkpoint_id, target)
             finally:
                 await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
         return str(target)

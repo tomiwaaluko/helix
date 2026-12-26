@@ -214,18 +214,24 @@ message HeartbeatResponse { bool drain = 1; repeated TaskRef cancel_tasks = 2; }
 - On each heartbeat the server returns the refs from `in_flight_tasks` whose task or run is no
   longer live, so the worker hears about it within one heartbeat (~10 s). Queued tasks are covered by
   `ClaimTask` → `superseded`; nothing runs.
-- Worker keeps `task_id to asyncio.Task`. Cancellation stops I/O-bound work at its next await.
+- The worker tracks every handler for each `(task_id, attempt_number)`, even if deliveries
+  overlap with leases and Redis disabled. Cancellation stops I/O-bound work at its next await.
   When cancellation hits threaded training, signal a cooperative stop flag and wait for the
   training thread to exit while holding its slot. Shield the training future and its cleanup
   from cancellation so repeated signals cannot release the slot early. The callback around
   `model.fit` must check the stop flag using the pinned sentence-transformers version's hooks.
   Even if the callback cannot interrupt the current fit, keep the slot until the thread exits.
-  Only then report `status="cancelled"` (the store returns `superseded`), ack and clean the
-  output directory.
-- Before `set_alias` (`promote.py:532`) the worker re-claims; `superseded` aborts the swap. A cancel
-  in the milliseconds between that check and the swap still promotes (residual race, D6).
-- Mixed versions: an old worker ignores field 2 and behaves as today; an old orchestrator never
-  sends it. No ordering beyond "S5.2c's heartbeat field 4 first".
+  A training error after the stop signal still yields cancellation. Each execution owns its
+  checkpoint directory, upload key and candidate collection. Wait for the upload thread, then
+  clean the directory before releasing the slot, reporting `status="cancelled"` (the store
+  returns `superseded`) and acknowledging the message.
+- Before `set_alias`, the worker re-checks any enabled lease, then sends a one-shot heartbeat
+  naming the task and attempt, even with leases disabled or `ClaimTask` unavailable.
+  A matching cancellation or a failed heartbeat aborts the swap. Cancellation can still race
+  with the Qdrant swap after the final check because the two systems do not commit together (D6).
+- An older orchestrator sends no `cancel_tasks` and still permits promotion after a successful
+  heartbeat. Upgrade checkpoint readers before enabling the new fine-tune worker. Updated readers
+  accept both legacy job-wide artifacts and the new execution-specific artifacts.
 
 Tests: cancel during a slow fake handler stops it within two heartbeats and no `CompleteTask`
 is accepted; cancel during "training" sets the stop flag and frees the training slot; cancel
@@ -292,7 +298,7 @@ or calls it. Can ship any time.
 | D3 | `POST` returns 201 when only the inline publish fails, plus an optional `Idempotency-Key` | Yes to both (public API change, documented in `docs/api.md`) |
 | D4 | `max_attempts` per workflow | `deep_research` 3; `finetune_job` 1: a retry repeats a multi-hour fit and a second canary run on the same split |
 | D5 | Unclaimed `ready` policy | Republish after 15 min, `dead` after 3 republishes |
-| D6 | Cancel vs alias swap | Accept the ms window after the pre-swap re-claim; moving the swap into the orchestrator is a larger change |
+| D6 | Cancel vs alias swap | Accept the window after the pre-swap heartbeat response until Qdrant commits the swap |
 | D7 | Retention | 90 d for `llm_calls`/`retrievals`/span blobs; keep `eval_events`, `runs`, `tasks`, promoted artifacts; 7 d for checkpoints, outbox, dead workers |
 | D8 | Stream retention: Limits + MaxAge/MaxBytes, or WorkQueue | Limits: in-place update. WorkQueue would need a drain and stream recreate (server rule, verify on nats 2.10) |
 | D9 | Ship order | S5.4c, S5.2a → S5.2b → S5.2c → S5.3 → S5.4b; S5.4a and §5 any time |

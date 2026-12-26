@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
+import shutil
+import tarfile
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -17,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import grpc
 import pytest
 from click.testing import CliRunner
 
@@ -142,19 +146,23 @@ async def test_run_finetune_job_promoted(tmp_path: Any, span_logger: SpanLogger)
 @pytest.mark.asyncio
 async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: SpanLogger) -> None:
     """When S3 is configured, the checkpoint is tarred + uploaded and the URI returned."""
-    output_dir = tmp_path / "00000000-0000-4000-8000-000000000002"
-    output_dir.mkdir()
-    (output_dir / "model.bin").write_bytes(b"weights")
+    job_id = "00000000-0000-4000-8000-000000000002"
+
+    def train(triplets: Any, output_dir: str, **_: Any) -> TrainResult:
+        path = Path(output_dir)
+        path.mkdir()
+        (path / "model.bin").write_bytes(b"weights")
+        return _TRAIN_RESULT
 
     blob = MagicMock()
     blob.put_artifact = AsyncMock(
-        return_value="s3://helix-blobs/artifacts/00000000-0000-4000-8000-000000000002.tar.gz"
+        side_effect=lambda data, checkpoint_id: f"s3://helix-blobs/artifacts/{checkpoint_id}.tar.gz"
     )
 
     with (
         patch("helix.worker.__main__.mine_from_clickhouse", new_callable=AsyncMock) as mock_mine,
         patch("helix.worker.__main__.build_triplets", return_value=[_TRIPLET]),
-        patch("helix.worker.__main__.train_embedding", return_value=_TRAIN_RESULT),
+        patch("helix.worker.__main__.train_embedding", side_effect=train),
         patch("helix.worker.__main__.promote_candidate", new_callable=AsyncMock) as mock_promote,
         _fake_qdrant(),
         patch("helix.worker.__main__.build_promotion_backends", return_value=(None, None)),
@@ -168,7 +176,7 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
         mock_promote.return_value = _PROMOTE_RESULT
 
         result = await _run_finetune_job(
-            job_id="00000000-0000-4000-8000-000000000002",
+            job_id=job_id,
             train_split="train",
             eval_split="eval",
             ch_http_url="http://localhost:8123",
@@ -176,18 +184,18 @@ async def test_run_finetune_job_uploads_artifact(tmp_path: Any, span_logger: Spa
             span_logger=span_logger,
         )
 
-    assert (
-        result["artifact_uri"]
-        == "s3://helix-blobs/artifacts/00000000-0000-4000-8000-000000000002.tar.gz"
-    )
     blob.put_artifact.assert_awaited_once()
-    # Uploaded before the canary: the promoted collection's manifest names the artifact.
-    assert mock_promote.await_args.kwargs["checkpoint_uri"] == result["artifact_uri"]
-    # The uploaded payload is a non-empty gzip tarball.
-    uploaded_bytes = blob.put_artifact.await_args.args[0]
-    assert isinstance(uploaded_bytes, bytes) and len(uploaded_bytes) > 0
+    uploaded_bytes, checkpoint_id = blob.put_artifact.await_args.args
+    assert checkpoint_id.startswith(f"{job_id}.")
+    assert result["artifact_uri"] == f"s3://helix-blobs/artifacts/{checkpoint_id}.tar.gz"
+    kwargs = mock_promote.await_args.kwargs
+    assert kwargs["checkpoint_uri"] == result["artifact_uri"]
+    assert kwargs["collection"] == f"corpus.candidate.{checkpoint_id}"
+    with tarfile.open(fileobj=io.BytesIO(uploaded_bytes), mode="r:gz") as tar:
+        weights = tar.extractfile(f"{checkpoint_id}/model.bin")
+        assert weights is not None and weights.read() == b"weights"
     # Once uploaded, the local checkpoint is removed.
-    assert not output_dir.exists()
+    assert not (tmp_path / checkpoint_id).exists()
 
 
 @pytest.mark.asyncio
@@ -453,7 +461,9 @@ async def test_run_finetune_job_swaps_the_requested_alias(
         )
     kwargs = mock_promote.await_args.kwargs
     assert kwargs["active_alias"] == "corpus.bright.active"
-    assert kwargs["checkpoint_dir"] == str(tmp_path / "00000000-0000-4000-8000-000000000005")
+    checkpoint = Path(kwargs["checkpoint_dir"])
+    assert checkpoint.parent == tmp_path
+    assert checkpoint.name.startswith("00000000-0000-4000-8000-000000000005.")
 
 
 @pytest.mark.asyncio
@@ -971,14 +981,16 @@ async def test_canary_models_are_released_before_the_training_slot(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("training_raises", [False, True])
 async def test_cancel_during_training_sets_stop_flag_holds_slot_and_cleans_dir(
-    tmp_path: Any, span_logger: SpanLogger
+    tmp_path: Any, span_logger: SpanLogger, training_raises: bool
 ) -> None:
     """Cancelling during training sets stop_event, shields slot until thread exits, cleans dir."""
     data = _data(tmp_path)
     training_entered = threading.Event()
     allow_thread_exit = threading.Event()
     observed_stop_events: list[threading.Event] = []
+    cancelled_dirs: list[Path] = []
     job_b_entered = asyncio.Event()
 
     def _blocking_train(
@@ -987,11 +999,14 @@ async def test_cancel_during_training_sets_stop_flag_holds_slot_and_cleans_dir(
         if len(observed_stop_events) == 0:
             assert stop_event is not None
             observed_stop_events.append(stop_event)
+            cancelled_dirs.append(Path(output_dir))
             Path(output_dir).mkdir(parents=True, exist_ok=True)
             (Path(output_dir) / "partial.bin").write_bytes(b"partial")
             training_entered.set()
             assert allow_thread_exit.wait(timeout=5)
             assert stop_event.is_set()
+            if training_raises:
+                raise RuntimeError("training backend stopped with an error")
             return _TRAIN_RESULT
         return _TRAIN_RESULT
 
@@ -1043,8 +1058,64 @@ async def test_cancel_during_training_sets_stop_flag_holds_slot_and_cleans_dir(
             await task_a
         result_b = await task_b
 
-    assert not (tmp_path / _JOB_A).exists()
+    assert not cancelled_dirs[0].exists()
     assert result_b["outcome"] == "promoted"
+
+
+async def test_cancelled_checkpoint_is_cleaned_under_the_slot_and_isolated_from_retry(
+    tmp_path: Path, span_logger: SpanLogger
+) -> None:
+    data = _data(tmp_path)
+    slot = asyncio.Semaphore(1)
+    uploading = asyncio.Event()
+    paths: list[Path] = []
+    cleanup_held_slot: list[bool] = []
+    rmtree = shutil.rmtree
+
+    def train(triplets: Any, output_dir: str, **_: Any) -> TrainResult:
+        path = Path(output_dir)
+        paths.append(path)
+        path.mkdir(parents=True)
+        (path / "model.bin").write_bytes(b"checkpoint")
+        return _TRAIN_RESULT
+
+    async def upload(*_: Any) -> None:
+        if len(paths) == 1:
+            uploading.set()
+            await asyncio.Event().wait()
+
+    def cleanup(path: str, *args: Any, **kwargs: Any) -> None:
+        cleanup_held_slot.append(slot.locked())
+        rmtree(path, *args, **kwargs)
+
+    async def run() -> dict[str, Any]:
+        return await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=data,
+            span_logger=span_logger,
+        )
+
+    with (
+        _stub_pipeline(train),
+        patch("helix.worker.__main__._TRAINING_SLOTS", slot),
+        patch("helix.worker.__main__._upload_artifact", upload),
+        patch("helix.worker.__main__.shutil.rmtree", cleanup),
+    ):
+        old = asyncio.create_task(run())
+        try:
+            await asyncio.wait_for(uploading.wait(), timeout=5)
+        finally:
+            old.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await old
+        assert not paths[0].exists()
+        await run()
+
+    assert (paths[1] / "model.bin").read_bytes() == b"checkpoint"
+    assert (cleanup_held_slot, paths[0] != paths[1]) == ([True], True)
 
 
 @pytest.mark.asyncio
@@ -1059,7 +1130,7 @@ async def test_cancel_during_model_warmup_holds_slot_until_the_thread_exits(
     warming, finish = threading.Event(), threading.Event()
     slot = asyncio.Semaphore(1)
     data = _data(tmp_path)
-    output_dir = data.models / _JOB_A
+    trained_paths: list[Path] = []
 
     def _warm(*_: Any) -> None:
         warming.set()
@@ -1068,7 +1139,9 @@ async def test_cancel_during_model_warmup_holds_slot_until_the_thread_exits(
     def _train(
         triplets: Any, out: str, *, config: Any = None, stop_event: Any = None
     ) -> TrainResult:
-        Path(out).mkdir(parents=True, exist_ok=True)
+        output_dir = Path(out)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        trained_paths.append(output_dir)
         return _TRAIN_RESULT
 
     class _Resolver:
@@ -1095,6 +1168,7 @@ async def test_cancel_during_model_warmup_holds_slot_until_the_thread_exits(
         )
         try:
             assert await asyncio.to_thread(warming.wait, 10)
+            (output_dir,) = trained_paths
             for _ in range(2):  # a repeated cancel must not break the wait either
                 task.cancel()
                 await asyncio.sleep(0.05)
@@ -1121,6 +1195,7 @@ async def test_cancel_at_evaluating_before_gate_leaves_alias_unchanged(
     from helix.v1 import orchestrator_pb2
 
     data = _data(tmp_path)
+    trained_paths: list[Path] = []
     eval_started = asyncio.Event()
     swapped: list[tuple[str, str]] = []
 
@@ -1151,8 +1226,10 @@ async def test_cancel_at_evaluating_before_gate_leaves_alias_unchanged(
     def _train(
         triplets: Any, output_dir: str, *, config: Any = None, stop_event: Any = None
     ) -> TrainResult:
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
-        (Path(output_dir) / "weights.bin").write_bytes(b"ok")
+        path = Path(output_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "weights.bin").write_bytes(b"ok")
+        trained_paths.append(path)
         return _TRAIN_RESULT
 
     async def _handler(**kw: Any) -> dict[str, Any]:
@@ -1216,25 +1293,39 @@ async def test_cancel_at_evaluating_before_gate_leaves_alias_unchanged(
             await asyncio.gather(hb_task, return_exceptions=True)
 
     assert swapped == []
-    assert not (tmp_path / _JOB_A).exists()
+    (output_dir,) = trained_paths
+    assert not output_dir.exists()
     assert h.stub.results[0].status == "cancelled"
     assert h.events == ["reported", "ack"]
 
 
 @pytest.mark.asyncio
-async def test_pre_swap_reclaim_superseded_aborts_set_alias_through_promote_job(
-    tmp_path: Any, span_logger: SpanLogger
+@pytest.mark.parametrize(
+    ("lease", "heartbeat", "should_swap"),
+    [
+        ("off", "cancelled", False),
+        ("unimplemented", "cancelled", False),
+        ("granted", "cancelled", False),
+        ("off", "error", False),
+        ("off", "no_response", False),
+        ("off", "legacy", True),
+        ("granted", "legacy", True),
+        ("superseded", "legacy", False),
+    ],
+)
+async def test_pre_swap_checks_task_liveness_through_promote_job(
+    tmp_path: Any, span_logger: SpanLogger, lease: str, heartbeat: str, should_swap: bool
 ) -> None:
-    """Before set_alias, _promote_job re-claims via ClaimTask; superseded aborts the swap."""
+    """Exercise the last liveness gate with the real promotion flow."""
     from test_remote_engine_ack import Harness
 
-    from helix.rag.promotion.promote import candidate_collection
     from helix.v1 import orchestrator_pb2, types_pb2
 
     data = _data(tmp_path)
     (tmp_path / "datasets" / "eval.jsonl").write_text("\n".join([json.dumps(_EXAMPLE)] * 2) + "\n")
     swapped: list[tuple[str, str]] = []
-    coll = candidate_collection(_JOB_A)
+    indexed: list[str] = []
+    checked: list[orchestrator_pb2.HeartbeatRequest] = []
 
     class _Adapter:
         def __init__(self, *, collection_alias: str = "corpus.active", **_: Any) -> None:
@@ -1256,10 +1347,10 @@ async def test_pre_swap_reclaim_superseded_aborts_set_alias_through_promote_job(
             swapped.append((alias, collection))
 
     async def _index(corpus: str, collection: str) -> None:
-        return None
+        indexed.append(collection)
 
     async def _retrieve(query: str, collection: str, k: int) -> list[str]:
-        return ["doc-wash"] if collection == coll else ["wrong"]
+        return ["doc-wash"] if collection in indexed else ["wrong"]
 
     def _train(
         triplets: Any, output_dir: str, *, config: Any = None, stop_event: Any = None
@@ -1278,17 +1369,37 @@ async def test_pre_swap_reclaim_superseded_aborts_set_alias_through_promote_job(
             gate=GateConfig(min_n=1, min_effect=0.0, alpha=0.99),
         )
 
-    h = Harness(task_leases=True, claim_retry_delays=())
+    h = Harness(task_leases=lease != "off", claim_retry_delays=())
     h.engine.register_workflow("finetune_job", _handler, at_most_once=True)
-    dispositions = ["granted", "superseded"]
 
     async def _claim(
         request: orchestrator_pb2.ClaimTaskRequest, **_: Any
     ) -> orchestrator_pb2.ClaimTaskResponse:
         h.stub.claims.append(request)
-        return orchestrator_pb2.ClaimTaskResponse(disposition=dispositions.pop(0), lease_seconds=30)
+        if lease == "unimplemented":
+            raise grpc.aio.AioRpcError(
+                grpc.StatusCode.UNIMPLEMENTED, grpc.aio.Metadata(), grpc.aio.Metadata()
+            )
+        disposition = "granted" if len(h.stub.claims) == 1 else lease
+        return orchestrator_pb2.ClaimTaskResponse(disposition=disposition, lease_seconds=30)
+
+    async def _heartbeat(
+        requests: AsyncIterator[orchestrator_pb2.HeartbeatRequest], **_: Any
+    ) -> AsyncIterator[orchestrator_pb2.HeartbeatResponse]:
+        async for request in requests:
+            checked.append(request)
+            if heartbeat == "error":
+                raise grpc.aio.AioRpcError(
+                    grpc.StatusCode.UNAVAILABLE, grpc.aio.Metadata(), grpc.aio.Metadata()
+                )
+            if heartbeat == "no_response":
+                return
+            yield orchestrator_pb2.HeartbeatResponse(
+                cancel_tasks=request.in_flight_tasks if heartbeat == "cancelled" else []
+            )
 
     h.stub.ClaimTask = _claim  # type: ignore[method-assign]
+    h.stub.Heartbeat = _heartbeat  # type: ignore[method-assign]
     msg = h.msg(workflow="finetune_job")
     msg.data = types_pb2.TaskEnvelope(
         task_id="task-1",
@@ -1313,8 +1424,22 @@ async def test_pre_swap_reclaim_superseded_aborts_set_alias_through_promote_job(
     ):
         await h.engine._process(msg)
 
-    assert swapped == []
-    assert len(h.stub.claims) == 2
-    assert h.stub.results[0].status == "succeeded"
-    assert json.loads(h.stub.results[0].output_json)["outcome"] == "archived"
-    assert json.loads(h.stub.results[0].output_json)["reason"] == "cancelled"
+    assert len(indexed) == 1
+    assert swapped == ([("corpus.active", indexed[0])] if should_swap else [])
+    if lease == "superseded":
+        assert len(h.stub.claims) == 2
+        assert not checked
+    else:
+        (request,) = checked
+        assert request.worker_id == "worker-1"
+        assert [(ref.task_id, ref.attempt_number) for ref in request.in_flight_tasks] == [
+            ("task-1", 1)
+        ]
+    if should_swap:
+        assert h.stub.results[0].status == "succeeded"
+        assert json.loads(h.stub.results[0].output_json)["outcome"] == "promoted"
+    elif heartbeat in {"error", "no_response"}:
+        assert h.stub.results[0].status == "failed"
+        assert h.stub.results[0].error == "pre-swap heartbeat could not confirm task liveness"
+    else:
+        assert json.loads(h.stub.results[0].output_json)["reason"] == "cancelled"

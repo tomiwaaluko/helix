@@ -387,11 +387,11 @@ Two collection roles with an **alias indirection** for atomic swap:
 - **`corpus.base`** — vectors from the base model. 768d, cosine, HNSW `m=16,
   ef_construct=200`. Payload: `doc_id`, `chunk_id`, `source`, `section`, `text`
   (BM25-indexed), `published_at`.
-- **`corpus.candidate.<job_id>`** — vectors from a candidate (fine-tuned) model.
+- **`corpus.candidate.<checkpoint_id>`** holds vectors from one fine-tuned checkpoint.
 
 ```
 corpus.active → corpus.base                  (initial)
-corpus.active → corpus.candidate.<job_id>    (after a successful promotion)
+corpus.active → corpus.candidate.<checkpoint_id>    (after a successful promotion)
 ```
 
 The retriever always reads from `corpus.active`. **Promotion is a single Qdrant
@@ -566,7 +566,9 @@ For each failure, build contrastive triplets `(query, gold_passage, hard_negativ
 `search_query:` / `search_document:` prefixes applied. Fine-tune Nomic Embed v1.5 with
 InfoNCE loss (`MultipleNegativesRankingLoss`) using sentence-transformers. The default
 backend seeds the torch/numpy/python RNGs for reproducible candidates. The checkpoint
-is tar+gzipped and uploaded to MinIO (`s3://helix-blobs/artifacts/<job_id>.tar.gz`).
+is tar+gzipped and uploaded to MinIO at `s3://helix-blobs/artifacts/<checkpoint_id>.tar.gz`.
+The worker uses `<job_id>.<execution_id>` as the checkpoint ID. Local CLI checkpoints and
+legacy worker artifacts use the job ID.
 
 > **Implementation gotcha (logged in `ISSUES.md`).** Nomic's remote modeling code
 > writes transformer weights under a doubled `encoder.encoder.layers.*` prefix while
@@ -577,7 +579,7 @@ is tar+gzipped and uploaded to MinIO (`s3://helix-blobs/artifacts/<job_id>.tar.g
 
 ### 8.6 Promotion + canary
 
-Re-index the corpus into `corpus.candidate.<job_id>` with the candidate model. Measure
+Re-index the corpus into `corpus.candidate.<checkpoint_id>` with the candidate model. Measure
 recall@10 before (current `corpus.active`, base embedder) and after (candidate
 embedder, new collection), each with 95% bootstrap CIs, **using the full hybrid
 pipeline** (dense + BM25 + rerank) so a candidate whose dense gain is washed out by

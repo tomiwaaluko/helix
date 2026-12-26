@@ -3,7 +3,7 @@
 After the trainer produces a checkpoint, this module runs the promotion loop:
 
 1. **Index** — re-embeds the full corpus with the candidate model into a new
-   Qdrant collection ``corpus.candidate.<job_id>`` without touching the live
+   Qdrant collection ``corpus.candidate.<checkpoint_id>`` without touching the live
    ``corpus.active`` alias.
 2. **Before recall** — measures retrieval_recall@10 over the dev examples using
    the *current* ``corpus.active`` collection (baseline embedder).
@@ -204,9 +204,9 @@ def file_sha256(path: str | PathLike[str]) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def candidate_collection(job_id: str) -> str:
+def candidate_collection(checkpoint_id: str) -> str:
     """Canonical name for the candidate Qdrant collection."""
-    return f"{CANDIDATE_PREFIX}{job_id}"
+    return f"{CANDIDATE_PREFIX}{checkpoint_id}"
 
 
 async def prune_candidates(adapter: QdrantAdapter, *, alias: str, keep: int = 3) -> list[str]:
@@ -446,6 +446,7 @@ async def promote_candidate(
     canary_uses: int | None = None,
     canary_sha256: str | None = None,
     before_promote: Callable[[], Awaitable[bool]] | None = None,
+    collection: str | None = None,
 ) -> PromoteResult:
     """Index the candidate checkpoint, canary-eval on dev examples, and promote if better.
 
@@ -472,7 +473,7 @@ async def promote_candidate(
     cfg = config or PromoteConfig()
     ckpt = str(checkpoint_dir)
     corpus = str(corpus_path)
-    coll = candidate_collection(job_id)
+    coll = collection or candidate_collection(job_id)
 
     _index = index_fn or _make_default_index_fn(ckpt, adapter, cfg, active_alias, checkpoint_uri)
     _retrieve = retrieve_fn or _make_default_retrieve_fn(ckpt, adapter, coll)

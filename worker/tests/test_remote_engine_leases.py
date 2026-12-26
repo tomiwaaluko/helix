@@ -11,6 +11,7 @@ import pytest
 from test_remote_engine_ack import _KEY, Harness
 
 from helix.runtime import remote_engine
+from helix.runtime.idempotency import Idempotency
 from helix.runtime.remote_engine import emit_task_checkpoint
 from helix.v1 import orchestrator_pb2
 
@@ -356,6 +357,46 @@ async def test_cancel_before_claim_never_starts_handler() -> None:
     assert h.stub.results == []
 
 
+@pytest.mark.parametrize("second_finishes", [False, True])
+async def test_duplicate_handlers_stay_in_heartbeat_and_each_gets_cancelled(
+    second_finishes: bool,
+) -> None:
+    started: asyncio.Queue[None] = asyncio.Queue()
+    first_release = asyncio.Event()
+    second_release = asyncio.Event()
+    releases = iter([first_release, second_release])
+
+    async def handler() -> dict[str, str]:
+        release = next(releases)
+        started.put_nowait(None)
+        await release.wait()
+        return {}
+
+    h = Harness(handler)
+    h.engine._idempotency = Idempotency(None, ttl_s=30)
+    first = asyncio.create_task(h.engine._process(h.msg()))
+    second = None
+    try:
+        await asyncio.wait_for(started.get(), timeout=2)
+        second = asyncio.create_task(h.engine._process(h.msg(num_delivered=2)))
+        await asyncio.wait_for(started.get(), timeout=2)
+        if second_finishes:
+            second_release.set()
+            await asyncio.wait_for(second, timeout=2)
+
+        refs = h.engine._heartbeat_request().in_flight_tasks
+        assert [(ref.task_id, ref.attempt_number) for ref in refs] == [("task-1", 1)]
+        h.engine._cancel_in_flight(refs[0].task_id, refs[0].attempt_number)
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
+        statuses = ["cancelled", "succeeded" if second_finishes else "cancelled"]
+        assert sorted(result.status for result in h.stub.results) == statuses
+        assert not h.engine._heartbeat_request().in_flight_tasks
+    finally:
+        first_release.set()
+        second_release.set()
+        await asyncio.gather(*(t for t in (first, second) if t is not None), return_exceptions=True)
+
+
 async def test_cancel_response_ignores_other_attempts_and_already_reporting_tasks() -> None:
     started = asyncio.Event()
     release = asyncio.Event()
@@ -387,9 +428,9 @@ async def test_reclaim_before_promote_checks_claim_with_task_owner() -> None:
 
     async def handler() -> dict[str, str]:
         ctx = _current_task.get()
-        assert ctx is not None and ctx.reclaim is not None
-        reclaim_results.append(await ctx.reclaim())
-        reclaim_results.append(await ctx.reclaim())
+        assert ctx is not None and ctx.can_promote is not None
+        reclaim_results.append(await ctx.can_promote())
+        reclaim_results.append(await ctx.can_promote())
         return {}
 
     h = Harness(handler, task_leases=True, claim_retry_delays=())

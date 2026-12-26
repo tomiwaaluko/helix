@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from helix.tools.blob import MAX_INLINE_BYTES, BlobStore, maybe_offload
+from helix.worker.__main__ import _upload_artifact
 
 
 class FakeS3:
@@ -73,6 +77,53 @@ async def test_only_span_payloads_get_the_expiration_tag() -> None:
         "2026/06/14/span-1.bin": "helix-retention=span-payload",
         "artifacts/2b7b1bf8-8350-57ea-ab6b-518ddfaec130.tar.gz": "",
     }
+
+
+async def test_cancelled_upload_waits_for_io_and_cannot_overwrite_its_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = "2b7b1bf8-8350-57ea-ab6b-518ddfaec130"
+    old_dir = tmp_path / f"{job_id}.{'a' * 32}"
+    new_dir = tmp_path / f"{job_id}.{'b' * 32}"
+    for path in (old_dir, new_dir):
+        path.mkdir()
+        (path / "model.bin").write_text(path.name)
+    started, finish, stored = threading.Event(), threading.Event(), threading.Event()
+
+    class SlowS3(FakeS3):
+        puts: list[str] = []
+
+        def put_object(self, *, Key: str, **kwargs: Any) -> None:
+            first = not self.puts
+            self.puts.append(Key)
+            if first:
+                started.set()
+                assert finish.wait(5)
+            super().put_object(Key=Key, **kwargs)
+            if first:
+                stored.set()
+
+    fake = SlowS3()
+    monkeypatch.setattr(BlobStore, "from_env", lambda: BlobStore(fake))
+    old = asyncio.create_task(_upload_artifact(str(old_dir), job_id))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        old.cancel()
+        uri = await _upload_artifact(str(new_dir), job_id)
+        assert uri is not None
+        replacement = fake.objects[("helix-blobs", fake.puts[1])]
+        stayed_pending = not old.done()
+    finally:
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await old
+        assert await asyncio.to_thread(stored.wait, 2)
+
+    assert (stayed_pending, fake.puts) == (
+        True,
+        [f"artifacts/{old_dir.name}.tar.gz", f"artifacts/{new_dir.name}.tar.gz"],
+    )
+    assert fake.objects[("helix-blobs", fake.puts[1])] == replacement
 
 
 def test_presign_get_returns_url_for_uri() -> None:

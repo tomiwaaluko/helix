@@ -21,7 +21,7 @@ import (
 
 // objectKeyRE matches the keys this deployment writes: dated span payloads
 // (BlobStore.put: YYYY/MM/DD/<span_id>.bin) and model artifacts
-// (BlobStore.put_artifact: artifacts/<job_id>.tar.gz). A flat, dot-free-leading
+// (BlobStore.put_artifact: artifacts/<checkpoint_id>.tar.gz). A flat, dot-free-leading
 // name keeps "..", nested paths, queries and fragments out.
 var objectKeyRE = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2}|artifacts)/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
 

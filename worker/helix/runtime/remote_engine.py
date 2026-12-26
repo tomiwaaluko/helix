@@ -117,7 +117,7 @@ class _TaskCtx:
     attempt: int
     worker_id: str
     stub: orchestrator_pb2_grpc.OrchestratorStub
-    reclaim: Callable[[], Awaitable[bool]] | None = None
+    can_promote: Callable[[], Awaitable[bool]] | None = None
 
 
 _current_task: ContextVar[_TaskCtx | None] = ContextVar("_current_task", default=None)
@@ -267,8 +267,8 @@ class RemoteEngine:
         self._inflight: set[asyncio.Task[None]] = set()
         self._claiming: set[tuple[str, int]] = set()
         self._leased: set[tuple[str, int]] = set()
-        self._active_handlers: dict[tuple[str, int], asyncio.Task[Any]] = {}
-        self._cancelled_tasks: set[tuple[str, int]] = set()
+        self._active_handlers: dict[tuple[str, int], set[asyncio.Task[Any]]] = {}
+        self._cancelled_handlers: set[asyncio.Task[Any]] = set()
         # Tasks whose report is rejected for auth; no new work is fetched meanwhile.
         self._auth_failing: set[str] = set()
         self._fetch_allowed = asyncio.Event()
@@ -535,12 +535,12 @@ class RemoteEngine:
             else [k for k in self._active_handlers if k[0] == task_id]
         )
         for key in targets:
-            task = self._active_handlers.get(key)
-            if task is None or task.done() or key in self._cancelled_tasks:
-                continue
-            self._cancelled_tasks.add(key)
-            if not task.cancelling():
-                task.cancel()
+            for task in self._active_handlers.get(key, ()):
+                if task.done() or task in self._cancelled_handlers:
+                    continue
+                self._cancelled_handlers.add(task)
+                if not task.cancelling():
+                    task.cancel()
 
     def _heartbeat_request(self) -> orchestrator_pb2.HeartbeatRequest:
         in_flight = sorted(self._leased | self._active_handlers.keys())
@@ -595,6 +595,37 @@ class RemoteEngine:
                 await asyncio.sleep(delay)
             else:
                 return response, current_worker_id
+
+    async def _can_promote(self, key: tuple[str, int], owner_id: str) -> bool:
+        """Check the task immediately before the alias swap, even with leases disabled."""
+        if self._task_leases and not await self._reclaim_task(key, owner_id):
+            return False
+
+        task_id, attempt = key
+        ref = types_pb2.TaskRef(task_id=task_id, attempt_number=attempt)
+
+        async def request() -> AsyncIterator[orchestrator_pb2.HeartbeatRequest]:
+            yield orchestrator_pb2.HeartbeatRequest(
+                worker_id=owner_id,
+                in_flight=len(self._inflight),
+                capacity=self._max_concurrency,
+                in_flight_tasks=[ref],
+            )
+
+        assert self._stub is not None
+        call = self._stub.Heartbeat(request())
+        try:
+            async with asyncio.timeout(self._heartbeat_response_timeout_s):
+                response = await anext(aiter(call))
+        except (grpc.aio.AioRpcError, TimeoutError, StopAsyncIteration) as err:
+            raise RuntimeError("pre-swap heartbeat could not confirm task liveness") from err
+        finally:
+            if callable(cancel := getattr(call, "cancel", None)):
+                cancel()
+        return not any(
+            cancelled.task_id == task_id and cancelled.attempt_number in (0, attempt)
+            for cancelled in response.cancel_tasks
+        )
 
     async def _reclaim_task(self, key: tuple[str, int], owner_id: str) -> bool:
         """Re-check a task's lease before a promotion swap; False aborts the swap."""
@@ -878,7 +909,7 @@ class RemoteEngine:
                 attempt=attempt,
                 worker_id=worker_id,
                 stub=self._stub,
-                reclaim=(lambda: self._reclaim_task(key, worker_id)) if self._task_leases else None,
+                can_promote=lambda: self._can_promote(key, worker_id),
             )
         )
         meta = TaskMeta(
@@ -893,7 +924,7 @@ class RemoteEngine:
         )
         current_task = asyncio.current_task()
         if current_task is not None:
-            self._active_handlers[key] = current_task
+            self._active_handlers.setdefault(key, set()).add(current_task)
         try:
             try:
                 with workflow_span:
@@ -903,12 +934,15 @@ class RemoteEngine:
                     result if isinstance(result, dict) else {"result": str(result)}
                 ).encode()
             finally:
-                self._active_handlers.pop(key, None)
-        except asyncio.CancelledError:
-            if key in self._cancelled_tasks and not self._shutting_down:
                 if current_task is not None:
-                    while current_task.cancelling():
-                        current_task.uncancel()
+                    handlers = self._active_handlers[key]
+                    handlers.remove(current_task)
+                    if not handlers:
+                        del self._active_handlers[key]
+        except asyncio.CancelledError:
+            if current_task in self._cancelled_handlers and not self._shutting_down:
+                while current_task.cancelling():
+                    current_task.uncancel()
                 duration_ms = int(time.monotonic() * 1000) - start_ms
                 logger.info("task %s attempt %d cancelled by orchestrator", task_id, attempt)
                 return await report(
@@ -938,7 +972,8 @@ class RemoteEngine:
                 duration_ms=duration_ms,
             )
         finally:
-            self._cancelled_tasks.discard(key)
+            if current_task is not None:
+                self._cancelled_handlers.discard(current_task)
             current_task_meta.reset(meta_token)
             _current_task.reset(token)
 

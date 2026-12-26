@@ -28,12 +28,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from helix.runtime.threads import to_thread_to_completion
+
 # Payloads at or under this size stay inline in the span; larger ones are offloaded.
 MAX_INLINE_BYTES = 32 * 1024
 
 _DEFAULT_BUCKET = "helix-blobs"
 _BOOTSTRAP_BUCKETS = ("helix-blobs", "helix-datasets", "helix-evals")
-_ARTIFACT_KEY = re.compile(r"artifacts/([0-9a-f-]{36})\.tar\.gz")
+_ARTIFACT_KEY = re.compile(r"artifacts/([0-9a-f-]{36})(\.[0-9a-f]{32})?\.tar\.gz")
 
 
 class BlobStoreConfigError(ValueError):
@@ -121,36 +123,30 @@ class BlobStore:
         )
         return str(url)
 
-    async def put_artifact(self, data: bytes, job_id: str) -> str:
-        """Store a model-checkpoint tarball under ``artifacts/<job_id>.tar.gz``.
-
-        Unlike :meth:`put` (dated span-payload keys), embedding-job artifacts use a
-        stable, job-addressable key so the ``embedding_jobs.artifact_uri`` reference
-        is reproducible. Returns the ``s3://`` URI.
-        """
-        key = f"artifacts/{job_id}.tar.gz"
+    async def put_artifact(self, data: bytes, checkpoint_id: str) -> str:
+        """Store one execution's model checkpoint and return its ``s3://`` URI."""
+        key = f"artifacts/{checkpoint_id}.tar.gz"
         sha = hashlib.sha256(data).hexdigest()
-        await asyncio.to_thread(
-            lambda: self._client.put_object(
-                Bucket=self._bucket,
-                Key=key,
-                Body=data,
-                Metadata={"sha256": sha},
-            )
+        await to_thread_to_completion(
+            self._client.put_object,
+            Bucket=self._bucket,
+            Key=key,
+            Body=data,
+            Metadata={"sha256": sha},
         )
         return f"s3://{self._bucket}/{key}"
 
-    def artifact_job_id(self, uri: str) -> str:
-        """The job id of a :meth:`put_artifact` URI in this store's bucket; else ``ValueError``."""
+    def artifact_checkpoint_id(self, uri: str) -> str:
+        """The checkpoint ID of an artifact URI in this store's bucket, including legacy IDs."""
         bucket, key = _parse_s3_uri(uri)
         match = _ARTIFACT_KEY.fullmatch(key)
         if bucket != self._bucket or match is None:
             raise ValueError(f"not a checkpoint artifact of bucket {self._bucket!r}: {uri!r}")
-        return str(uuid.UUID(match.group(1)))
+        return str(uuid.UUID(match.group(1))) + (match.group(2) or "")
 
     async def download_artifact(self, uri: str, dest: Path) -> None:
         """Stream a :meth:`put_artifact` tarball to the file ``dest``."""
-        self.artifact_job_id(uri)
+        self.artifact_checkpoint_id(uri)
         bucket, key = _parse_s3_uri(uri)
         await asyncio.to_thread(self._client.download_file, bucket, key, str(dest))
 
