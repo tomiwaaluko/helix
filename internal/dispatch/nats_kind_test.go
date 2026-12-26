@@ -59,7 +59,7 @@ func TestKind_OrchestratorDispatches(t *testing.T) {
 	}
 	defer c.Close()
 	env := &helixv1.TaskEnvelope{TaskId: "kind-smoke", RunId: "kind-smoke"}
-	if err := c.PublishTaskEnvelope(context.Background(), "deep_research", env); err != nil {
+	if err := c.PublishTaskEnvelope(context.Background(), "deep_research", "kind-smoke:1", env); err != nil {
 		t.Fatalf("orchestrator publish: %v", err)
 	}
 }

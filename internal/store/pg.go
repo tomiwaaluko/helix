@@ -35,6 +35,7 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (Store, error) {
 // queryer is the slice of pgxpool.Pool and pgx.Tx that the shared helpers need.
 type queryer interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
@@ -83,10 +84,10 @@ func insertRun(ctx context.Context, tx pgx.Tx, workflowID string, in CreateRunIn
 	run.SubmittedBy = in.SubmittedBy
 
 	err := tx.QueryRow(ctx,
-		`INSERT INTO runs (workflow_id, input, submitted_by, trace_id)
-		 VALUES ($1, $2::jsonb, $3, $4)
+		`INSERT INTO runs (workflow_id, input, submitted_by, trace_id, idempotency_key)
+		 VALUES ($1, $2::jsonb, $3, $4, NULLIF($5, ''))
 		 RETURNING id, status, submitted_at`,
-		workflowID, in.Input, in.SubmittedBy, traceID,
+		workflowID, in.Input, in.SubmittedBy, traceID, in.IdempotencyKey,
 	).Scan(&run.ID, &run.Status, &run.SubmittedAt)
 	if err != nil {
 		return Run{}, Task{}, fmt.Errorf("store: insert run: %w", err)
@@ -118,35 +119,51 @@ func insertRun(ctx context.Context, tx pgx.Tx, workflowID string, in CreateRunIn
 	return run, task, nil
 }
 
-// CreateRun creates a new run + root task and immediately marks the run as running.
-func (s *postgresStore) CreateRun(ctx context.Context, in CreateRunInput) (Run, Task, error) {
-	workflowID, err := s.EnsureWorkflow(ctx, in.WorkflowName)
-	if err != nil {
-		return Run{}, Task{}, err
-	}
-
+// CreateRun creates the run, root task and outbox row in one transaction.
+func (s *postgresStore) CreateRun(ctx context.Context, in CreateRunInput) (RunSubmission, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return Run{}, Task{}, fmt.Errorf("store: begin CreateRun tx: %w", err)
+		return RunSubmission{}, fmt.Errorf("store: begin CreateRun tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
 
+	runID, _, err := findKeyedSubmission(ctx, tx, in.SubmittedBy, in.IdempotencyKey, false)
+	if err != nil {
+		return RunSubmission{}, err
+	}
+	if runID != "" {
+		run, err := getRun(ctx, tx, runID)
+		return RunSubmission{Run: run, Replayed: true}, err
+	}
+
+	workflowID, err := ensureWorkflow(ctx, tx, in.WorkflowName)
+	if err != nil {
+		return RunSubmission{}, err
+	}
 	run, task, err := insertRun(ctx, tx, workflowID, in)
 	if err != nil {
-		return Run{}, Task{}, err
+		return RunSubmission{}, err
+	}
+	outboxID, err := enqueueRootTask(ctx, tx, in.WorkflowName, run, task, 5*time.Minute)
+	if err != nil {
+		return RunSubmission{}, err
 	}
 	if err = tx.Commit(ctx); err != nil {
-		return Run{}, Task{}, fmt.Errorf("store: commit CreateRun tx: %w", err)
+		return RunSubmission{}, fmt.Errorf("store: commit CreateRun tx: %w", err)
 	}
-	return run, task, nil
+	return RunSubmission{Run: run, Task: task, OutboxID: outboxID}, nil
 }
 
 // GetRun retrieves a run by ID and populates its TaskIDs.
 func (s *postgresStore) GetRun(ctx context.Context, runID string) (Run, error) {
+	return getRun(ctx, s.pool, runID)
+}
+
+func getRun(ctx context.Context, q queryer, runID string) (Run, error) {
 	var run Run
 	var outputRaw, errorRaw []byte
 
-	err := s.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT id, workflow_id, status, input, output, error, submitted_at, submitted_by, trace_id
 		 FROM runs WHERE id = $1`,
 		runID,
@@ -164,7 +181,7 @@ func (s *postgresStore) GetRun(ctx context.Context, runID string) (Run, error) {
 	run.Output = outputRaw
 	run.Error = errorRaw
 
-	rows, err := s.pool.Query(ctx,
+	rows, err := q.Query(ctx,
 		`SELECT id FROM tasks WHERE run_id = $1 ORDER BY id`,
 		runID,
 	)

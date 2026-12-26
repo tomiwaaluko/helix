@@ -271,9 +271,13 @@ and prints the image ids as evidence. A missing image stops the run; nothing is 
   carrying this run's labels, and no container mounting a project volume.
 - After `up`, `fresh-volumes`: the Postgres, ClickHouse and NATS volumes exist, carry both the run
   and project labels, and were created at or after the lock's acquisition time.
-- In `seed`, before any write: `schema_migrations` holds exactly one clean row at the pack's
-  schema version (which must be the latest migration); the twelve application tables exist and
-  every one is empty (including the ones the pack never writes, such as `datasets`); ClickHouse
+- In `seed`, before any write: `schema_migrations` holds exactly one clean row at the
+  reviewed restore version, which must match the latest bundled migration. The pinned
+  `demo-v1` bytes still declare schema `202612150001`. The restore targets `202612240001`
+  because the outbox migration adds an empty table and a nullable key that the fixture
+  inserts can omit. All thirteen application tables exist and are empty, including
+  `task_outbox`. The live comparison also requires an empty outbox and a null
+  `idempotency_key` on every restored run. ClickHouse
   has no user table at all. The schema is then applied and compared with the coded column list
   (itself pinned to the migration file by a test), one restore anchor is chosen
   (`YYYY-MM-DD HH:MM:SS.mmm`, UTC) and replaces the single token in both files, ClickHouse is

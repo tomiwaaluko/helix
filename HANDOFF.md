@@ -32,6 +32,34 @@ HEAD detached from FETCH_HEAD
 nothing to commit, working tree clean
 ```
 
+## 2026-12-26 04:34 -05:00 — Codex → next session (PR #45 dispatch validation)
+
+**Task plan position:** Implemented and verified the two S5.2b review fixes.
+
+**Shipped:** Run submissions reject workflow names that cannot be one NATS subject
+token and keyed submitters longer than 512 bytes. The shared outbox enqueue checks
+the dispatch pool. Legacy invalid pools stay pending with a specific error and the
+relay skips the broker call. The API docs, changelog and issues log cover the fixes.
+
+**Verification:** `make fmt`, `golangci-lint run ./...`, all Go unit tests and the
+full Go integration suite against local Postgres 15, NATS 2.10 and ClickHouse 24.3
+passed. The three test containers were removed.
+
+**Next:** Review the updated PR head. Its body records the duplicate delivery
+window that S5.2c task claims will close.
+
+**Open questions and gotchas:** Finetune submissions use a fixed pool and
+submitter. gRPC has no submission method. The relay keeps legacy failed rows
+visible in `task_outbox.last_error` and logs the corresponding outbox IDs.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+121ff6c Validate task dispatch pools and keyed submitters
+On branch t3/validate-dispatch-inputs
+nothing to commit, working tree clean
+```
+
 ## 2026-12-26 04:21 -05:00 — Codex → next session (S5 §5)
 
 **Task plan position:** S5 §5 phase and training-config work implemented on `origin/master` at `4841142`.
@@ -54,6 +82,72 @@ web lint and typecheck passed. The worker checkpoint test passed. The full Windo
 ```
 2ba8834 Persist finetune phases and training configuration
 On branch t3/finetune-phase-config
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 04:18 -05:00 — Codex → next session (S5.2b sandbox rehearsal)
+
+**Task plan position:** Fixed the sandbox restore failure on PR #45.
+
+**Shipped:** The pinned `demo-v1` pack still declares `202612150001`. The
+restore requires the exact reviewed Postgres migration `202612240001`, checks
+the outbox is empty before and after restore, and requires every restored run's
+idempotency key to be NULL in the exact row comparison.
+
+**Verification:** `make fmt`, Ruff on the changed Python files, 198 targeted
+sandbox and OCI tests, and 32 static checks passed. The full Windows sandbox
+run had 1,022 passes, 28 skips, and four Unix shell failures. All 20 tests in
+the affected file passed under Linux Python 3.12. A Docker rehearsal using local
+amd64 images restored 73 Postgres rows and 353 ClickHouse rows, including 24
+runs. All 111 main and five error-path checks passed. Both runs created in this
+checkout were cleaned up with zero containers, volumes, or networks remaining.
+
+**Next:** Check the hosted amd64 and arm64 rehearsals and Codex review on the
+updated PR head before landing S5.2b.
+
+**Open questions and gotchas:** Future Postgres migrations require an explicit
+review of restore compatibility. The earlier worktree's rehearsal run
+`ade88ed0956f` was already present when this session started.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+1f6c79c Restore the pinned sandbox pack on the outbox schema
+On branch t3/fix-restore-schema-gate
+nothing to commit, working tree clean
+```
+
+## 2026-12-25 19:55 -0500 — Codex → next session (S5.2b)
+
+**Task plan position:** S5.2b is implemented on top of `4841142` (PR #44).
+
+**Shipped:** Both submission routes commit the task outbox with the resource.
+The inline and periodic publishers use the same row lock and JetStream message
+ID. Idempotency replays return the original resource, and a cross-route key
+conflict returns 409 before creating rows or counting a canary use.
+
+**Verification:** Go unit and integration tests, the eight Postgres/NATS outbox
+cases under the race detector, repository Go lint, Go vet, holdout integrity,
+Ruff, mypy, and all 128 web tests passed. Root Go lint picked up Go files in
+`web/node_modules`, so Go lint was rerun over `cmd`, `internal` and `gen`.
+The worker unit run reached the known Windows canary newline hash mismatch.
+The full worker integration target stopped at the missing staged training
+dataset. The live-stack subset passed 14 tests with the two worker-dependent
+tests deselected.
+
+**Next:** Review the focused PR and confirm CI before landing S5.2b. Task claims
+and leases follow in S5.2c.
+
+**Open questions and gotchas:** Enable keyed clients after all orchestrators
+support the header. The relay may still dispatch a task after cancellation until
+workers claim tasks. JetStream deduplication uses the configured duplicate
+window.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+86f6a13 Persist task dispatch and idempotent submissions
+On branch t3/transactional-task-outbox
 nothing to commit, working tree clean
 ```
 

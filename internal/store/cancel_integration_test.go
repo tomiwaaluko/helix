@@ -126,11 +126,11 @@ func (e *env) snapshot(runID string) string {
 
 func (e *env) newRun() (store.Run, store.Task) {
 	e.t.Helper()
-	run, task, err := e.s.CreateRun(e.ctx, store.CreateRunInput{WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest"})
+	sub, err := e.s.CreateRun(e.ctx, store.CreateRunInput{WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest"})
 	if err != nil {
 		e.t.Fatalf("CreateRun: %v", err)
 	}
-	return run, task
+	return sub.Run, sub.Task
 }
 
 func (e *env) submit(withEmbedding bool) store.FinetuneSubmission {

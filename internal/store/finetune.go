@@ -191,12 +191,16 @@ func (s *PostgresFinetuneJobStore) SetFinetuneJobRun(ctx context.Context, jobID,
 }
 
 func (s *PostgresFinetuneJobStore) GetFinetuneJob(ctx context.Context, jobID string) (FinetuneJob, error) {
+	return getFinetuneJob(ctx, s.pool, jobID)
+}
+
+func getFinetuneJob(ctx context.Context, q queryer, jobID string) (FinetuneJob, error) {
 	var j FinetuneJob
 	var runID, outcome, errStr *string
 	var failures, triplets *int
 	var beforeRecall, afterRecall *float64
 
-	err := s.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`SELECT id, run_id, status, train_split, eval_split, corpus_alias,
 		        failures, triplets, before_recall, after_recall, outcome, error, created_at, updated_at
 		 FROM finetune_jobs WHERE id = $1`,
@@ -277,38 +281,43 @@ func (s *PostgresFinetuneJobStore) ListFinetuneJobs(ctx context.Context) ([]Fine
 // FinetuneSubmitInput describes one finetune job to create, link and make dispatchable.
 type FinetuneSubmitInput struct {
 	FinetuneJobInput
-	SubmittedBy string
+	SubmittedBy    string
+	IdempotencyKey string
 	// EmbeddingBaseModel, when set, also creates the linked embedding_jobs row (status queued).
 	EmbeddingBaseModel string
 	// TaskInput builds the root task's input once the job's ID and canary-use count are known.
 	TaskInput func(FinetuneJob) ([]byte, error)
 }
 
-// FinetuneSubmission is a committed finetune job with its run and root task.
+// FinetuneSubmission holds the job and, for a new submission, its run, task and outbox ID.
 type FinetuneSubmission struct {
-	Job  FinetuneJob
-	Run  Run
-	Task Task
+	Job      FinetuneJob
+	Run      Run
+	Task     Task
+	OutboxID int64
+	Replayed bool
 }
 
 // SubmitFinetuneJob creates a finetune job, its run and root task, and (when configured) its
-// embedding job in one transaction, with finetune_jobs.run_id and embedding_jobs.finetune_job_id
-// set. Either all of it exists afterwards or none of it does, so a caller dispatches the task only
-// after this returns, and a later cancel always finds the stored linkage.
+// embedding job, then queues dispatch. A keyed repeat returns the existing job.
 func (s *PostgresFinetuneJobStore) SubmitFinetuneJob(ctx context.Context, in FinetuneSubmitInput) (FinetuneSubmission, error) {
 	if in.TaskInput == nil {
 		return FinetuneSubmission{}, errors.New("finetune store: submit: TaskInput is required")
 	}
-	workflowID, err := ensureWorkflow(ctx, s.pool, "finetune_job")
-	if err != nil {
-		return FinetuneSubmission{}, err
-	}
-
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return FinetuneSubmission{}, fmt.Errorf("finetune store: begin submit tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
+
+	_, jobID, err := findKeyedSubmission(ctx, tx, in.SubmittedBy, in.IdempotencyKey, true)
+	if err != nil {
+		return FinetuneSubmission{}, err
+	}
+	if jobID != "" {
+		job, err := getFinetuneJob(ctx, tx, jobID)
+		return FinetuneSubmission{Job: job, Replayed: true}, err
+	}
 
 	job, err := createFinetuneJob(ctx, tx, in.FinetuneJobInput)
 	if err != nil {
@@ -318,8 +327,13 @@ func (s *PostgresFinetuneJobStore) SubmitFinetuneJob(ctx context.Context, in Fin
 	if err != nil {
 		return FinetuneSubmission{}, fmt.Errorf("finetune store: build task input: %w", err)
 	}
+	const workflow = "finetune_job"
+	workflowID, err := ensureWorkflow(ctx, tx, workflow)
+	if err != nil {
+		return FinetuneSubmission{}, err
+	}
 	run, task, err := insertRun(ctx, tx, workflowID, CreateRunInput{
-		WorkflowName: "finetune_job", Input: input, SubmittedBy: in.SubmittedBy,
+		WorkflowName: workflow, Input: input, SubmittedBy: in.SubmittedBy, IdempotencyKey: in.IdempotencyKey,
 	})
 	if err != nil {
 		return FinetuneSubmission{}, err
@@ -347,8 +361,12 @@ func (s *PostgresFinetuneJobStore) SubmitFinetuneJob(ctx context.Context, in Fin
 		}
 	}
 
+	outboxID, err := enqueueRootTask(ctx, tx, workflow, run, task, 2*time.Hour)
+	if err != nil {
+		return FinetuneSubmission{}, err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return FinetuneSubmission{}, fmt.Errorf("finetune store: commit submit tx: %w", err)
 	}
-	return FinetuneSubmission{Job: job, Run: run, Task: task}, nil
+	return FinetuneSubmission{Job: job, Run: run, Task: task, OutboxID: outboxID}, nil
 }

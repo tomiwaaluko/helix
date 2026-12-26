@@ -193,6 +193,12 @@ func main() {
 		reconcileFinetuneJobs(ctx, store.NewFinetuneReconciler(fjs), log)
 	}()
 
+	outboxDone := make(chan struct{})
+	go func() {
+		defer close(outboxDone)
+		dispatch.RelayOutbox(ctx, pg, publisher, log)
+	}()
+
 	<-ctx.Done()
 	log.Info("shutting down")
 
@@ -205,6 +211,7 @@ func main() {
 	grpcSrv.GracefulStop()
 	<-metricsDone
 	<-reconcileDone
+	<-outboxDone
 }
 
 func reconcileFinetuneJobs(ctx context.Context, reconciler *store.FinetuneReconciler, log *slog.Logger) {

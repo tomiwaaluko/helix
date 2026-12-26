@@ -33,23 +33,24 @@ CH_KEY: dict[str, tuple[str, ...]] = {
 # ── the restore gate ──
 
 
-def migration_problems(rows: Sequence[Sequence[str]], want: int, latest: int) -> list[str]:
-    """schema_migrations must hold exactly one clean row at exactly the pack's schema version."""
+def migration_problems(rows: Sequence[Sequence[str]], latest: int) -> list[str]:
+    """Require one clean row at the exact migration reviewed for restoring the pack."""
     errors: list[str] = []
+    want = canonical.PG_RESTORE_VERSION
     if want != latest:
-        errors.append(f"pack schema version {want} is not the latest migration {latest}")
+        errors.append(f"reviewed restore schema version {want} is not the latest migration {latest}")
     if len(rows) != 1:
         return errors + [f"schema_migrations has {len(rows)} rows, expected exactly 1"]
     version, dirty = rows[0][0], rows[0][1]
     if not version.isdigit() or int(version) != want:
-        errors.append(f"schema_migrations is at version {version}, the pack needs {want}")
+        errors.append(f"schema_migrations is at version {version}, the restore needs {want}")
     if dirty != "f":
         errors.append("schema_migrations is dirty")
     return errors
 
 
 def pg_table_problems(tables: Sequence[str], counts: Mapping[str, int]) -> list[str]:
-    """The application tables must be exactly the 12 expected and every one of them empty."""
+    """Require the exact target application tables, all empty."""
     errors: list[str] = []
     found, want = set(tables), set(canonical.PG_APP_TABLES)
     if found != want:
@@ -301,6 +302,9 @@ def compare_restore(
             if table not in rows:
                 errors.append(f"{table}: not read back")
                 continue
+            if source == "pg" and table == "runs":
+                # The reviewed migration adds this nullable column after the pack was pinned.
+                want = [{**row, "idempotency_key": None} for row in want]
             errs, found = compare_rows(
                 table,
                 want,
