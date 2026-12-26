@@ -5,6 +5,33 @@
 
 ---
 
+## 2026-12-26 11:22 -05:00 — Claude Code → next session (PR #51 second review)
+
+**Task plan position:** S5.4b, PR #51, last step of the S5 plan.
+
+**Shipped:** The orchestrator binds its listeners and opens the finetune store before it
+configures `HELIX_TASKS`, so a replica that fails to start applies no limits. Docs cover the
+wait needed before leaving `enforce`, retry eviction under a backlog larger than the cap, and
+the legacy finetune rerun.
+
+**Verification:** `gofmt`, `go build ./...`, `go vet ./cmd/...` and the collector, orchestrator
+and dispatch unit tests passed. Integration suites are left to hosted CI.
+
+**Next:** Green CI and Codex review on the new head, then merge.
+
+**Open questions and gotchas:** Stream limits apply only with `HELIX_TASK_LEASES=enforce`. The
+default is `off`, which leaves the stream unbounded. Changing the default is the maintainer's call.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+bc44443 Configure task stream limits only after startup can succeed
+HEAD detached from fa00b0f
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-26 11:05 -05:00 — Codex CLI → next session (PR #51 review fixes)
 
 **Task plan position:** S5.4b review fixes are complete on the PR branch, based on `28158df`.
