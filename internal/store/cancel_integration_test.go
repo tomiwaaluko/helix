@@ -667,7 +667,7 @@ func TestLateCheckpoint_QueuedBehindACancelCannotOverwriteIt(t *testing.T) {
 
 	commit := e.beginCancel(sub.Run.ID) // mid-flight: holds the run and everything below it
 	late := async(e, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(ctx, sub.Task.ID, "evaluating")
+		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(ctx, sub.Task.ID, "evaluating", nil)
 	})
 	e.waitBlocked(1)
 	commit()
@@ -690,7 +690,7 @@ func TestLateCheckpoint_AfterCancelIsANoOp(t *testing.T) {
 	}
 	before := e.snapshot(sub.Run.ID)
 	for _, phase := range []string{"mining", "training", "evaluating"} {
-		if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, phase); err != nil {
+		if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, phase, nil); err != nil {
 			t.Fatalf("UpdateEmbeddingJobPhase(%q): %v", phase, err)
 		}
 	}
@@ -703,7 +703,7 @@ func TestLateCheckpoint_DoesNotRewindATerminalEmbeddingJob(t *testing.T) {
 	e := newEnv(t)
 	sub := e.submit(true)
 	e.exec(`UPDATE embedding_jobs SET status = 'archived' WHERE finetune_job_id = $1`, sub.Job.ID)
-	if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, "mining"); err != nil {
+	if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, "mining", nil); err != nil {
 		t.Fatalf("UpdateEmbeddingJobPhase: %v", err)
 	}
 	if got := e.ejStatus(sub.Job.ID); got != "archived" {

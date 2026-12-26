@@ -41,12 +41,10 @@ type EmbeddingJobStore interface {
 	// artifactURI is the s3:// URI of the uploaded checkpoint ("" leaves it NULL).
 	UpdateEmbeddingJobOutcome(ctx context.Context, finetuneJobID, status string, triplets int, metricsJSON, configJSON []byte, artifactURI string, promoted bool) error
 
-	// UpdateEmbeddingJobPhase sets an intermediate status on the embedding job linked to taskID.
-	// Looks up via tasks→runs→finetune_jobs→embedding_jobs join.
-	// Phase is one of "mining", "training", "evaluating".
-	// No-op when no embedding_jobs row is linked to taskID's finetune_job workflow,
-	// or when the task is already cancelled, succeeded or failed.
-	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error
+	// UpdateEmbeddingJobPhase advances the jobs linked to the task's run in one transaction.
+	// Only mining, training and evaluating are recognized. Only training can set configJSON.
+	// Unlinked or terminal runs and tasks, and phases behind the stored progress, are ignored.
+	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string, configJSON json.RawMessage) error
 }
 
 // PostgresEmbeddingJobStore implements EmbeddingJobStore against Postgres.
@@ -246,14 +244,31 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 	return nil
 }
 
-func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error {
+func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string, configJSON json.RawMessage) error {
+	embeddingPhases := [...]string{"queued", "mining", "training", "evaluating"}
+	finetunePhases := [...]string{"pending", "mining", "training", "promoting"}
+	var stage int
+	switch phase {
+	case "mining":
+		stage = 1
+	case "training":
+		stage = 2
+	case "evaluating":
+		stage = 3
+	default:
+		return nil
+	}
+	if phase != "training" || isJSONNull(configJSON) || len(configJSON) == 0 {
+		configJSON = nil
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("embedding store: begin phase tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
 
-	// Same lock order as CancelRun and CompleteTask: run, then task, then the embedding job. The
+	// Same lock order as CancelRun and finalization: run, task, finetune job, then embedding job. The
 	// phase applies only while both are live, so a checkpoint queued behind a cancel sees the
 	// cancelled state once it gets the lock instead of overwriting it.
 	runID, live, err := lockRunAndTask(ctx, tx, taskID)
@@ -264,14 +279,25 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobPhase(ctx context.Context,
 		return fmt.Errorf("embedding store: %w", err)
 	}
 
+	// Check both jobs' progress because existing runs may have an embedding phase ahead of their
+	// finetune phase. An equal phase can backfill the mirror or the config from an older worker.
 	if _, err = tx.Exec(ctx, `
+		WITH advanced AS (
+		    UPDATE finetune_jobs fj
+		    SET    status = $2,
+		           updated_at = CASE WHEN fj.status <> $2 THEN now() ELSE fj.updated_at END
+		    WHERE  fj.run_id = $1
+		      AND  fj.status = ANY($3::text[])
+		      AND  NOT EXISTS (SELECT 1 FROM embedding_jobs ej
+		                       WHERE ej.finetune_job_id = fj.id AND ej.status::text <> ALL($4::text[]))
+		    RETURNING fj.id
+		)
 		UPDATE embedding_jobs ej
-		SET    status = $2
-		FROM   finetune_jobs fj
-		WHERE  fj.run_id = $1
-		  AND  ej.finetune_job_id = fj.id
-		  AND  ej.status IN `+embeddingJobActive,
-		runID, phase,
+		SET    status = $5::embedding_job_status,
+		       config = COALESCE($6::jsonb, ej.config)
+		FROM   advanced
+		WHERE  ej.finetune_job_id = advanced.id`,
+		runID, finetunePhases[stage], finetunePhases[:stage+1], embeddingPhases[:stage+1], phase, configJSON,
 	); err != nil {
 		return fmt.Errorf("embedding store: update phase: %w", err)
 	}

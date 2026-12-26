@@ -361,6 +361,79 @@ func TestFinalize_OutputWithoutAJobIDStillFinalizesTheLinkedJobs(t *testing.T) {
 	}
 }
 
+func TestFinetuneCheckpoint_AdvancesBothJobsAndRecordsTrainingConfig(t *testing.T) {
+	e := newEnv(t)
+	srv, sub := e.server(), e.submit(true)
+	for _, step := range []struct{ state, finetune, embedding, batchSize string }{
+		{`{"phase":"mining","config":{"batch_size":99}}`, "mining", "mining", "<null>"},
+		// This config cannot be stored as JSONB. Both phase changes must roll back.
+		{`{"phase":"training","config":1e1000000}`, "mining", "mining", "<null>"},
+		{`{"phase":"training","config":{"batch_size":4}}`, "training", "training", "4"},
+		{`{"phase":"training","config":null}`, "training", "training", "4"},
+		{`{"phase":"evaluating"}`, "promoting", "evaluating", "4"},
+		{`{"phase":"training","config":{"batch_size":64}}`, "promoting", "evaluating", "4"},
+		{`{"phase":"mining"}`, "promoting", "evaluating", "4"},
+	} {
+		if _, err := srv.Checkpoint(e.ctx, &helixv1.CheckpointRequest{
+			TaskId: sub.Task.ID, AttemptNumber: 1, State: []byte(step.state),
+		}); err != nil {
+			t.Fatalf("Checkpoint(%s): %v", step.state, err)
+		}
+		fj, ej, batchSize := e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID), e.ejField(sub.Job.ID, `config->>'batch_size'`)
+		if fj != step.finetune || ej != step.embedding || batchSize != step.batchSize {
+			t.Errorf("after %s: statuses %s/%s, batch_size %s, want %s/%s, batch_size %s",
+				step.state, fj, ej, batchSize, step.finetune, step.embedding, step.batchSize)
+		}
+	}
+}
+
+func TestFinetuneCheckpoint_BackfillsAnExistingPhaseWithoutRegression(t *testing.T) {
+	e := newEnv(t)
+	sub := e.submit(true)
+	e.setEmbedding(sub.Job.ID, "training", "")
+	for _, step := range []struct{ phase, finetune string }{
+		{"mining", "pending"},
+		{"promoted", "pending"},
+		{"training", "training"},
+	} {
+		if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, step.phase, nil); err != nil {
+			t.Fatalf("UpdateEmbeddingJobPhase(%q): %v", step.phase, err)
+		}
+		if fj, ej := e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID); fj != step.finetune || ej != "training" {
+			t.Errorf("after %q: statuses %s/%s, want %s/training", step.phase, fj, ej, step.finetune)
+		}
+	}
+}
+
+func TestFinalize_TrainingConfigSurvivesUnlessCompletionSuppliesIt(t *testing.T) {
+	for _, tc := range []struct{ name, status, output, batchSize string }{
+		{"omitted", "succeeded", `{"outcome":"archived"}`, "4"},
+		{"null", "succeeded", `{"outcome":"archived","config":null}`, "4"},
+		{"explicit", "succeeded", `{"outcome":"archived","config":{"batch_size":8}}`, "8"},
+		{"empty output", "succeeded", ``, "4"},
+		{"failed", "failed", ``, "4"},
+		{"cancelled", "cancelled", ``, "4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			srv, w, sub := e.server(), e.worker(), e.submit(true)
+			if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, "training", []byte(`{"batch_size":4}`)); err != nil {
+				t.Fatalf("UpdateEmbeddingJobPhase: %v", err)
+			}
+			if tc.status == "cancelled" {
+				if err := e.s.CancelRun(e.ctx, sub.Run.ID); err != nil {
+					t.Fatalf("CancelRun: %v", err)
+				}
+			} else if d := e.complete(srv, sub.Task.ID, w, tc.status, tc.output); d != "accepted" {
+				t.Fatalf("disposition = %q, want accepted", d)
+			}
+			if got := e.ejField(sub.Job.ID, `config->>'batch_size'`); got != tc.batchSize {
+				t.Errorf("batch_size = %s, want %s", got, tc.batchSize)
+			}
+		})
+	}
+}
+
 func TestFinalize_FailedTaskFailsBothJobsAndMarksPhaseReached(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -719,7 +792,7 @@ func TestFinalize_LockOrderAgreesWithCancelAndPhaseUpdates(t *testing.T) {
 	cancel := cancelAsync(e, sub.Run.ID)
 	e.waitBlocked(2)
 	phase := async(e, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(ctx, sub.Task.ID, "evaluating")
+		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(ctx, sub.Task.ID, "evaluating", nil)
 	})
 	e.waitBlocked(3)
 	release()

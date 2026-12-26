@@ -2,6 +2,7 @@ package grpcserver_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -238,10 +239,16 @@ func (r *recordingJobs) FinalizeFinetuneJob(_ context.Context, taskID string) er
 
 // phaseOnlyJobs is the embedding-job side the server still uses: checkpoint phases. A completion
 // must not reach it, so any call to it from CompleteTask is a failure.
-type phaseOnlyJobs struct{ phases []string }
+type phaseOnlyJobs struct {
+	phases []string
+	config json.RawMessage
+}
 
-func (p *phaseOnlyJobs) UpdateEmbeddingJobPhase(_ context.Context, taskID, phase string) error {
+func (p *phaseOnlyJobs) UpdateEmbeddingJobPhase(_ context.Context, taskID, phase string, config json.RawMessage) error {
 	p.phases = append(p.phases, taskID+":"+phase)
+	if phase == "training" {
+		p.config = config
+	}
 	return nil
 }
 
@@ -411,10 +418,15 @@ func TestCheckpoint_ForwardsOnlyInProgressPhases(t *testing.T) {
 		UpsertCheckpointFn: func(context.Context, string, int, []byte) error { return nil },
 	}
 	srv := grpcserver.NewServer(ms, nil, quietLogger()).WithEmbeddingJobs(phases)
+	const config = `{"batch_size":4}`
 	for _, phase := range []string{"mining", "promoted", "training", "archived", "failed", "queued", "bogus", "", "evaluating"} {
+		payload := fmt.Sprintf(`{"phase":%q}`, phase)
+		if phase == "training" {
+			payload = fmt.Sprintf(`{"phase":"training","config":%s}`, config)
+		}
 		_, err := srv.Checkpoint(context.Background(), &helixv1.CheckpointRequest{
 			TaskId: "task-1",
-			State:  []byte(fmt.Sprintf(`{"phase":%q}`, phase)),
+			State:  []byte(payload),
 		})
 		if err != nil {
 			t.Fatalf("Checkpoint(%q): %v", phase, err)
@@ -423,5 +435,8 @@ func TestCheckpoint_ForwardsOnlyInProgressPhases(t *testing.T) {
 	want := []string{"task-1:mining", "task-1:training", "task-1:evaluating"}
 	if !reflect.DeepEqual(phases.phases, want) {
 		t.Errorf("forwarded phases = %v, want %v", phases.phases, want)
+	}
+	if string(phases.config) != config {
+		t.Errorf("forwarded training config = %s, want %s", phases.config, config)
 	}
 }

@@ -806,6 +806,15 @@
 
 ## Fine-tune loop
 
+### Late phase checkpoints rolled back visible finetune progress
+
+- **Date / session:** 2026-12-26, Codex
+- **Symptom:** An earlier checkpoint could replace a later embedding phase while the linked finetune job still showed `pending`. Finalization without a config wrote `{}`.
+- **Root cause:** The gRPC handler filtered phase names, but the store accepted any new status for an active embedding job and did not update the finetune job. The training checkpoint carried only a phase name.
+- **Fix:** `UpdateEmbeddingJobPhase` checks both jobs' progress and projects the phase and training config in one transaction. Finalization keeps the stored config unless supplied with a non-null value.
+- **Guard:** The Postgres checkpoint and finalization tests cover delayed phases, older rows, rollback, and config retention after completion, failure and cancellation.
+- **Watch for:** A job showing an earlier phase after evaluation started, or a lost `config` after training.
+
 ### An S3 resolver test dialed a real MinIO when the shell exported `S3_ENDPOINT`
 
 - **Date / session:** 2026-12-19, Devin
@@ -1167,6 +1176,10 @@
   assignment in `make lint`; `make test` requires pytest installed under the specific
   `python3.12` executable. The integrity check passes with `PYTHONPATH` set in PowerShell.
   The Linux CI jobs are the reference for the full lint and test run.
+- **2026-12-26 follow-up (Codex):** The three newline and path failures also reproduced on
+  `origin/master` under Windows Python 3.12. The local `httpx` 0.29.0 and Click 8.5.1 installs
+  lacked `py.typed`. Strict mypy passed with typed `httpx` 0.28.1 and Click 8.1.8 on a temporary
+  `PYTHONPATH` overlay.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.

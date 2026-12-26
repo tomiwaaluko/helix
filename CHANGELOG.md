@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Finetune checkpoints advance both job statuses together and record the training configuration before fitting. Completion preserves it when the result omits it or supplies `null` (S5 §5).
+
 - The orchestrator retries overdue finetune and embedding job updates from committed task results after a failed inline finalization (S5.2a).
 
 - Removed the unused NATS completion subscriber. Workers report results through gRPC `CompleteTask`.

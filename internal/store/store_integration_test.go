@@ -210,7 +210,7 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 	}
 
 	for _, phase := range []string{"mining", "training", "evaluating"} {
-		if err := ejs.UpdateEmbeddingJobPhase(ctx, task.ID, phase); err != nil {
+		if err := ejs.UpdateEmbeddingJobPhase(ctx, task.ID, phase, nil); err != nil {
 			t.Fatalf("UpdateEmbeddingJobPhase(%q): %v", phase, err)
 		}
 		if got := status(); got != phase {
@@ -231,7 +231,7 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 	if err := s.CancelRun(ctx, run.ID); err != nil {
 		t.Fatalf("CancelRun: %v", err)
 	}
-	if err := ejs.UpdateEmbeddingJobPhase(ctx, task.ID, "mining"); err != nil {
+	if err := ejs.UpdateEmbeddingJobPhase(ctx, task.ID, "mining", nil); err != nil {
 		t.Fatalf("UpdateEmbeddingJobPhase after cancel: %v", err)
 	}
 	if got := status(); got != "archived" {

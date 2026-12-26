@@ -49,7 +49,7 @@ type finalization struct {
 
 	embeddingStatus  string // embedding_jobs.status: promoted, archived or failed
 	embeddingMetrics []byte // embedding_jobs.metrics, without the reached_evaluating marker
-	embeddingConfig  []byte // embedding_jobs.config, "{}" when there is none
+	embeddingConfig  []byte // nil preserves the stored config
 	promoted         bool   // sets embedding_jobs.promoted_at
 }
 
@@ -103,7 +103,6 @@ func planFinalization(outputJSON []byte, taskStatus string) (p finalization, ok 
 		return finalization{}, false, fmt.Errorf("finetune store: marshal embedding metrics: %w", err)
 	}
 
-	p.embeddingConfig = []byte("{}")
 	if p.typed && len(p.out.Config) > 0 && !isJSONNull(p.out.Config) {
 		p.embeddingConfig = p.out.Config
 	}
@@ -350,7 +349,7 @@ func finalizeSucceededTask(ctx context.Context, tx pgx.Tx, runID string, p final
 		       metrics        = $4::jsonb || CASE WHEN $8::boolean
 		                                          THEN jsonb_build_object('reached_evaluating', ej.status = 'evaluating')
 		                                          ELSE '{}'::jsonb END,
-		       config         = $5,
+		       config         = COALESCE($5::jsonb, ej.config),
 		       artifact_uri   = COALESCE($6, ej.artifact_uri),
 		       promoted_at    = CASE WHEN $7::boolean THEN now() ELSE NULL END
 		FROM   finetune_jobs fj

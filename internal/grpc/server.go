@@ -24,10 +24,10 @@ type finetuneJobCompleter interface {
 	FinalizeFinetuneJob(ctx context.Context, taskID string) error
 }
 
-// embeddingJobFinalizer is a narrow interface for the embedding_jobs phase a checkpoint reports.
+// embeddingJobFinalizer is a narrow interface for projecting the phase a checkpoint reports.
 // The embedding job's outcome is written by finetuneJobCompleter, together with the finetune job.
 type embeddingJobFinalizer interface {
-	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error
+	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string, configJSON json.RawMessage) error
 }
 
 // Server implements helixv1.OrchestratorServer.
@@ -196,7 +196,7 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 }
 
 // Checkpoint stores an in-progress task's state for crash recovery and, for
-// finetune_job tasks, updates the linked embedding_jobs phase (best-effort). A checkpoint for a
+// finetune_job tasks, updates the linked job phases (best-effort). A checkpoint for a
 // task or run that is already terminal (a late one after a cancel) is acknowledged with the same
 // empty response and ignored by the store, so the worker contract is unchanged.
 func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest) (*helixv1.CheckpointResponse, error) {
@@ -210,13 +210,14 @@ func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest)
 		return nil, status.Errorf(codes.Internal, "upsert checkpoint: %v", err)
 	}
 
-	// Best-effort: detect a {"phase": "..."} state payload and update embedding_jobs.status.
+	// Best-effort: project a recognized phase and its optional training config.
 	if s.embeddingJobs != nil && len(req.GetState()) > 0 {
 		var phasePayload struct {
-			Phase string `json:"phase"`
+			Phase  string          `json:"phase"`
+			Config json.RawMessage `json:"config"`
 		}
 		if jsonErr := json.Unmarshal(req.GetState(), &phasePayload); jsonErr == nil && checkpointPhases[phasePayload.Phase] {
-			if phErr := s.embeddingJobs.UpdateEmbeddingJobPhase(ctx, req.GetTaskId(), phasePayload.Phase); phErr != nil {
+			if phErr := s.embeddingJobs.UpdateEmbeddingJobPhase(ctx, req.GetTaskId(), phasePayload.Phase, phasePayload.Config); phErr != nil {
 				s.logger.WarnContext(ctx, "UpdateEmbeddingJobPhase failed (non-fatal)",
 					"task_id", req.GetTaskId(),
 					"phase", phasePayload.Phase,

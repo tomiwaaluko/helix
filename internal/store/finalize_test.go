@@ -128,8 +128,8 @@ func TestPlanFinalization_IncompleteResultsFailBothJobsWithAStoreOwnedReason(t *
 			} else if m["outcome"] != *tt.wantOutcome {
 				t.Errorf("metrics.outcome = %v, want %q", m["outcome"], *tt.wantOutcome)
 			}
-			if string(p.embeddingConfig) != `{}` {
-				t.Errorf("embeddingConfig = %q, want {}", p.embeddingConfig)
+			if p.embeddingConfig != nil {
+				t.Errorf("embeddingConfig = %q, want nil", p.embeddingConfig)
 			}
 			if !embeddingJobStatuses[p.embeddingStatus] {
 				t.Errorf("embedding status %q is not in the enum", p.embeddingStatus)
@@ -272,8 +272,8 @@ func TestPlanFinalization_EmptyConfigBecomesAnEmptyObject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(p.embeddingConfig) != `{}` {
-		t.Errorf("embeddingConfig = %q, want {} (embedding_jobs.config is NOT NULL)", p.embeddingConfig)
+	if p.embeddingConfig != nil {
+		t.Errorf("embeddingConfig = %q, want nil to preserve the stored config", p.embeddingConfig)
 	}
 }
 
@@ -395,7 +395,7 @@ func TestPlanFinalization_MetricsFieldsAreOpaqueJSON(t *testing.T) {
 	}
 
 	p, _, _ = planFinalization([]byte(`{"outcome":"archived","config":null,"gate":null}`), "succeeded")
-	if string(p.embeddingConfig) != `{}` {
-		t.Errorf("a null config became %s, want {}", p.embeddingConfig)
+	if p.embeddingConfig != nil {
+		t.Errorf("a null config became %s, want nil to preserve the stored config", p.embeddingConfig)
 	}
 }
