@@ -227,7 +227,8 @@ message HeartbeatResponse { bool drain = 1; repeated TaskRef cancel_tasks = 2; }
   returns `superseded`) and acknowledging the message.
 - Before `set_alias`, the worker re-checks any enabled lease, then sends a one-shot heartbeat
   naming the task and attempt, even with leases disabled or `ClaimTask` unavailable.
-  A matching cancellation or a failed heartbeat aborts the swap. Cancellation can still race
+  A matching cancellation, or a heartbeat that still fails after the claim retry delays, aborts the
+  swap. Cancellation can still race
   with the Qdrant swap after the final check because the two systems do not commit together (D6).
 - An older orchestrator sends no `cancel_tasks` and still permits promotion after a successful
   heartbeat. Upgrade checkpoint readers before enabling the new fine-tune worker. Updated readers

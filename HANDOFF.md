@@ -5,6 +5,38 @@
 
 ---
 
+## 2026-12-26 10:17 -05:00 — Claude Code → next session (PR #50 pre-swap heartbeat retry)
+
+**Task plan position:** S5.3 is PR #50, open. S5.4b is not started.
+
+**Shipped:** The pre-swap heartbeat now retries with the claim delays before failing a fine-tune.
+Documented the S5.3 upgrade and rollback order in `infra/helm/README.md`.
+
+**Verification:** `ruff check` and `ruff format` clean; 160 targeted tests pass, 2 known Windows failures.
+
+**Next:** Codex review and CI, merge, then S5.4b.
+
+**Open questions and gotchas:** A cancellation first seen by the pre-swap heartbeat reports
+`succeeded` with an archived outcome, which the store supersedes. Left as is.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+97d9514 Record PR 50 cancellation follow-up handoff
+HEAD detached at 97d9514
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   docs/s5-plan.md
+	modified:   infra/helm/README.md
+	modified:   worker/helix/runtime/remote_engine.py
+	modified:   worker/tests/test_finetune_worker.py
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+---
+
 ## 2026-12-26 10:08 -05:00 — Codex CLI → next session (PR #50 review fixes)
 
 **Task plan position:** S5.3 review fixes are ready for PR #50. S5.4b remains next.

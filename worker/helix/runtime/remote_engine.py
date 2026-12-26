@@ -613,15 +613,30 @@ class RemoteEngine:
             )
 
         assert self._stub is not None
-        call = self._stub.Heartbeat(request())
-        try:
-            async with asyncio.timeout(self._heartbeat_response_timeout_s):
-                response = await anext(aiter(call))
-        except (grpc.aio.AioRpcError, TimeoutError, StopAsyncIteration) as err:
-            raise RuntimeError("pre-swap heartbeat could not confirm task liveness") from err
-        finally:
-            if callable(cancel := getattr(call, "cancel", None)):
-                cancel()
+        # Retried, so that one dropped heartbeat does not discard a finished training run.
+        delays = iter(self._claim_retry_delays)
+        while True:
+            call = self._stub.Heartbeat(request())
+            try:
+                async with asyncio.timeout(self._heartbeat_response_timeout_s):
+                    response = await anext(aiter(call))
+                break
+            except (grpc.aio.AioRpcError, TimeoutError, StopAsyncIteration) as err:
+                delay = next(delays, None)
+                if delay is None:
+                    raise RuntimeError(
+                        "pre-swap heartbeat could not confirm task liveness"
+                    ) from err
+                logger.warning(
+                    "pre-swap heartbeat for %s attempt %d failed; retrying in %ss",
+                    task_id,
+                    attempt,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            finally:
+                if callable(cancel := getattr(call, "cancel", None)):
+                    cancel()
         return not any(
             cancelled.task_id == task_id and cancelled.attempt_number in (0, attempt)
             for cancelled in response.cancel_tasks

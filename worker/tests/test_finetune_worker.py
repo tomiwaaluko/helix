@@ -1309,6 +1309,7 @@ async def test_cancel_at_evaluating_before_gate_leaves_alias_unchanged(
         ("off", "error", False),
         ("off", "no_response", False),
         ("off", "legacy", True),
+        ("off", "flaky", True),
         ("granted", "legacy", True),
         ("superseded", "legacy", False),
     ],
@@ -1369,7 +1370,10 @@ async def test_pre_swap_checks_task_liveness_through_promote_job(
             gate=GateConfig(min_n=1, min_effect=0.0, alpha=0.99),
         )
 
-    h = Harness(task_leases=lease != "off", claim_retry_delays=())
+    h = Harness(
+        task_leases=lease != "off",
+        claim_retry_delays=(0.0,) if heartbeat == "flaky" else (),
+    )
     h.engine.register_workflow("finetune_job", _handler, at_most_once=True)
 
     async def _claim(
@@ -1388,7 +1392,7 @@ async def test_pre_swap_checks_task_liveness_through_promote_job(
     ) -> AsyncIterator[orchestrator_pb2.HeartbeatResponse]:
         async for request in requests:
             checked.append(request)
-            if heartbeat == "error":
+            if heartbeat == "error" or (heartbeat == "flaky" and len(checked) == 1):
                 raise grpc.aio.AioRpcError(
                     grpc.StatusCode.UNAVAILABLE, grpc.aio.Metadata(), grpc.aio.Metadata()
                 )
@@ -1430,7 +1434,8 @@ async def test_pre_swap_checks_task_liveness_through_promote_job(
         assert len(h.stub.claims) == 2
         assert not checked
     else:
-        (request,) = checked
+        assert len(checked) == (2 if heartbeat == "flaky" else 1)
+        request = checked[-1]
         assert request.worker_id == "worker-1"
         assert [(ref.task_id, ref.attempt_number) for ref in request.in_flight_tasks] == [
             ("task-1", 1)
