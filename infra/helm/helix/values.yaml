@@ -22,6 +22,8 @@ orchestrator:
   replicaCount: 1
   port: 8080
   grpcPort: 50051
+  taskLeases: "off" # off, claim, enforce. See docs/api.md for rollout order.
+  redispatchAfter: "15m"
   resources: {}
   # resources:
   #   requests:

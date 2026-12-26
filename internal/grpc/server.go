@@ -33,6 +33,7 @@ type embeddingJobFinalizer interface {
 // Server implements helixv1.OrchestratorServer.
 type Server struct {
 	helixv1.UnimplementedOrchestratorServer
+	taskLeases bool
 
 	store         store.Store
 	logger        *slog.Logger
@@ -118,6 +119,10 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 				"error", drainErr,
 			)
 			return status.Errorf(codes.Internal, "check draining: %v", drainErr)
+		}
+
+		if err := s.renewTaskLeases(ctx, workerID, req.GetInFlightTasks()); err != nil {
+			return err
 		}
 
 		if sendErr := stream.Send(&helixv1.HeartbeatResponse{Drain: draining}); sendErr != nil {

@@ -49,6 +49,20 @@ class FakeStub:
         self.errors = list(errors or [])
         self.attempts: list[types_pb2.TaskResult] = []
         self.results: list[types_pb2.TaskResult] = []
+        self.claims: list[orchestrator_pb2.ClaimTaskRequest] = []
+        self.lease_disposition: str | grpc.StatusCode = grpc.StatusCode.UNIMPLEMENTED
+
+    async def ClaimTask(
+        self, request: orchestrator_pb2.ClaimTaskRequest, **_: Any
+    ) -> orchestrator_pb2.ClaimTaskResponse:
+        self.claims.append(request)
+        if isinstance(self.lease_disposition, grpc.StatusCode):
+            raise grpc.aio.AioRpcError(
+                self.lease_disposition, grpc.aio.Metadata(), grpc.aio.Metadata()
+            )
+        return orchestrator_pb2.ClaimTaskResponse(
+            disposition=self.lease_disposition, lease_seconds=30
+        )
 
     async def CompleteTask(
         self, request: orchestrator_pb2.CompleteTaskRequest, **_: Any
@@ -115,6 +129,55 @@ async def test_acks_only_after_the_report_succeeds() -> None:
     assert h.events == ["handler", "reported", "ack"]
     assert h.stub.results[0].status == "succeeded"
     assert h.redis.store[_KEY] == b"done"
+    assert h.stub.claims[0].task_id == "task-1"
+
+
+@pytest.mark.parametrize(
+    ("disposition", "settlement"),
+    [("held", "nak"), ("superseded", "ack"), (grpc.StatusCode.UNAVAILABLE, "nak")],
+)
+async def test_lease_rejections_skip_the_handler(
+    disposition: str | grpc.StatusCode, settlement: str
+) -> None:
+    h = Harness(at_most_once=True)
+    h.stub.lease_disposition = disposition
+    msg = h.msg()
+    await h.engine._process(msg)
+    assert h.events == [settlement]
+    assert not h.redis.store
+    assert not h.stub.results
+    if disposition == "held":
+        assert msg.nak_delays == [30]
+
+
+async def test_leased_attempt_survives_duplicate_delivery_and_reports_refs_in_heartbeat() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler() -> dict[str, str]:
+        started.set()
+        await release.wait()
+        return {"answer": "ok"}
+
+    h = Harness(handler, at_most_once=True)
+    h.stub.lease_disposition = "granted"
+    delivery = asyncio.create_task(h.engine._process(h.msg()))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        claim = h.stub.claims[0]
+        assert (claim.task_id, claim.attempt_number, claim.worker_id) == ("task-1", 1, "worker-1")
+        assert list(h.engine._heartbeat_request().in_flight_tasks) == [
+            types_pb2.TaskRef(task_id="task-1", attempt_number=1)
+        ]
+        await h.engine._process(h.msg())
+        assert h.runs == 1 and len(h.stub.claims) == 1
+        assert h.events == ["handler", "nak"]
+    finally:
+        release.set()
+        await delivery
+    assert h.events == ["handler", "nak", "reported", "ack"]
+    assert not h.engine._heartbeat_request().in_flight_tasks
+    assert not h.redis.store
 
 
 async def test_claim_error_runs_unguarded_and_acks() -> None:

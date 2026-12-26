@@ -10,8 +10,9 @@ unacked, so NATS redelivers it after ``ack_wait``, up to ``max_deliver`` times. 
 failed report is retried on its own; it never re-runs the handler. Every Redis call
 for a delivery has a deadline, so a stalled Redis cannot stop the keepalive.
 
-A workflow registered with ``at_most_once`` is instead acked before its handler runs
-and is never redelivered.
+When task leases are enabled, the worker claims each attempt before running and
+renews its active leases via heartbeat. With a legacy orchestrator, workflows
+registered with ``at_most_once`` are still acked before their handler runs.
 
 Usage (via ``make worker`` / ``python -m helix.worker``):
 
@@ -32,7 +33,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -69,6 +70,8 @@ _STREAM = "HELIX_TASKS"  # created by the orchestrator (internal/dispatch/nats.g
 _STREAM_NOT_FOUND = 10059
 _REPORT_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)  # the last one repeats
 _REPORT_TIMEOUT_S = 30.0
+_CLAIM_TIMEOUT_S = 5.0
+_HEARTBEAT_INTERVAL_S = 10.0
 _ACK_SYNC_TIMEOUT_S = 5.0
 # A Redis call for a delivery is abandoned after ack_wait divided by this, so the keepalive
 # period stays at most ack_wait/3 + ack_wait/6 however long Redis stalls.
@@ -239,6 +242,8 @@ class RemoteEngine:
         # Exactly-once sentinel; a no-op when redis is None (M2 behavior).
         self._idempotency = Idempotency(redis, ttl_s=ack_wait_s)
         self._inflight: set[asyncio.Task[None]] = set()
+        self._claiming: set[tuple[str, int]] = set()
+        self._leased: set[tuple[str, int]] = set()
         # Tasks whose report is rejected for auth; no new work is fetched meanwhile.
         self._auth_failing: set[str] = set()
         self._fetch_allowed = asyncio.Event()
@@ -428,31 +433,59 @@ class RemoteEngine:
         if self._stub is None:
             return
 
-        async def request_iter() -> Any:
+        async def request_iter() -> AsyncIterator[orchestrator_pb2.HeartbeatRequest]:
             while self._running:
                 yield self._heartbeat_request()
-                await asyncio.sleep(10)
+                await asyncio.sleep(_HEARTBEAT_INTERVAL_S)
 
-        try:
-            async for _ in self._stub.Heartbeat(request_iter()):
-                pass
-        except grpc.aio.AioRpcError as e:
-            logger.warning("heartbeat stream ended: %s", e)
+        while self._running:
+            try:
+                async for _ in self._stub.Heartbeat(request_iter()):
+                    pass
+            except grpc.aio.AioRpcError as e:
+                logger.warning("heartbeat stream ended: %s", e)
+            # A connection or replica failure must not stop later lease renewals.
+            if self._running:
+                await asyncio.sleep(1)
 
     def _heartbeat_request(self) -> orchestrator_pb2.HeartbeatRequest:
         return orchestrator_pb2.HeartbeatRequest(
             worker_id=self._worker_id,
             in_flight=len(self._inflight),
             capacity=self._max_concurrency,
+            in_flight_tasks=[
+                types_pb2.TaskRef(task_id=task_id, attempt_number=attempt)
+                for task_id, attempt in sorted(self._leased)
+            ],
         )
+
+    async def _claim_task(self, key: tuple[str, int]) -> orchestrator_pb2.ClaimTaskResponse | None:
+        assert self._stub is not None
+        if key in self._claiming or key in self._leased:
+            # ClaimTask lets an owner retry a lost response. Two deliveries in this
+            # process share that owner ID, so keep their handlers mutually exclusive.
+            return orchestrator_pb2.ClaimTaskResponse(disposition="held")
+        task_id, attempt = key
+        self._claiming.add(key)
+        try:
+            return await self._stub.ClaimTask(
+                orchestrator_pb2.ClaimTaskRequest(
+                    task_id=task_id, attempt_number=attempt, worker_id=self._worker_id
+                ),
+                timeout=_CLAIM_TIMEOUT_S,
+            )
+        except grpc.aio.AioRpcError as err:
+            if err.code() is grpc.StatusCode.UNIMPLEMENTED:
+                return None
+            raise
+        finally:
+            self._claiming.remove(key)
 
     async def _process(self, msg: Msg) -> None:
         """Run one delivery and settle it.
 
-        The message is acked once its result is reported or, for an at-most-once
-        workflow, before the handler starts. A ``(task_id, attempt)`` already settled
-        is acked without running; one claimed by another delivery is nak'd until that
-        claim can have expired.
+        A superseded attempt is acked without running, and a held attempt is nak'd
+        with a delay. Only a legacy at-most-once delivery is acked before execution.
         """
         envelope = types_pb2.TaskEnvelope()
         try:
@@ -464,14 +497,29 @@ class RemoteEngine:
 
         task_id = envelope.task_id
         attempt = envelope.attempt_number
+        key = (task_id, attempt)
         at_most_once = envelope.workflow_name in self._at_most_once
         ticker = asyncio.create_task(
             self._keepalive(msg, task_id, attempt, in_progress=not at_most_once)
         )
-        claimed = acked = False
+        claimed = leased = acked = False
         outcome: _Report | None = None
         nak_delay: float | None = self._ack_wait_s
         try:
+            lease = await self._claim_task(key)
+            if lease is not None:
+                if lease.disposition == "superseded":
+                    outcome = _Report.REPORTED
+                elif lease.disposition == "granted":
+                    self._leased.add(key)
+                    leased = True
+                    outcome = await self._handle_envelope(envelope)
+                elif lease.disposition == "held":
+                    nak_delay = lease.lease_seconds or self._ack_wait_s
+                else:
+                    logger.error("unknown lease disposition for task %s: %s", task_id, lease)
+                return
+
             try:
                 async with self._redis_deadline():
                     claim = await self._idempotency.claim(task_id, attempt, self._worker_id)
@@ -504,9 +552,15 @@ class RemoteEngine:
         except asyncio.CancelledError:
             nak_delay = None  # shutting down: redeliver now
             raise
+        except grpc.aio.AioRpcError as err:
+            if err.code() is grpc.StatusCode.INVALID_ARGUMENT:
+                outcome = _Report.PERMANENT
+            logger.warning("could not claim task %s attempt %d: %s", task_id, attempt, err.code())
         except Exception:  # noqa: BLE001
             logger.exception("processing task %s attempt %d failed", task_id, attempt)
         finally:
+            if leased:
+                self._leased.remove(key)
             # Stopped first: a late refresh would shorten the "done" TTL.
             ticker.cancel()
             await asyncio.wait([ticker])
@@ -586,13 +640,16 @@ class RemoteEngine:
     async def _keepalive(self, msg: Msg, task_id: str, attempt: int, *, in_progress: bool) -> None:
         while True:
             await asyncio.sleep(self._ack_wait_s / 3)
-            # Claim first, so it has expired by the time NATS redelivers after a crash.
-            try:
-                async with self._redis_deadline():
-                    await self._idempotency.refresh(task_id, attempt, self._worker_id)
-            except Exception:  # noqa: BLE001
-                logger.warning("claim refresh failed for task %s", task_id, exc_info=True)
-            if not in_progress:
+            key = (task_id, attempt)
+            using_leases = key in self._leased or key in self._claiming
+            if not using_leases:
+                # Refresh Redis first so it expires by redelivery after a legacy crash.
+                try:
+                    async with self._redis_deadline():
+                        await self._idempotency.refresh(task_id, attempt, self._worker_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning("claim refresh failed for task %s", task_id, exc_info=True)
+            if not in_progress and not using_leases:
                 continue
             try:
                 await msg.in_progress()

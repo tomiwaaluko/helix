@@ -91,6 +91,12 @@ type TaskResult struct {
 	DurationMS    int
 }
 
+// TaskRef identifies a particular delivery attempt of a task.
+type TaskRef struct {
+	TaskID        string
+	AttemptNumber int
+}
+
 // Store is the persistence interface for all orchestrator state.
 // All methods take a context.Context as their first argument.
 type Store interface {
@@ -123,12 +129,18 @@ type Store interface {
 	// UpdateHeartbeat refreshes the last_heartbeat timestamp for a worker.
 	UpdateHeartbeat(ctx context.Context, workerID string) error
 
+	// ClaimTask takes or renews the lease for a dispatched attempt.
+	ClaimTask(ctx context.Context, workerID string, task TaskRef) (string, error)
+
+	// RenewTaskLeases extends the worker's still-live leases for the supplied attempts.
+	RenewTaskLeases(ctx context.Context, workerID string, tasks []TaskRef) error
+
 	// IsWorkerDraining returns true if the worker's status is "draining".
 	IsWorkerDraining(ctx context.Context, workerID string) (bool, error)
 
 	// CompleteTask records a task attempt result and advances run/task status.
 	// Returns "accepted", or "superseded" (nothing written) when the task is already
-	// succeeded/failed/cancelled/dead or its run is already terminal.
+	// succeeded/failed/cancelled/dead, its run is already terminal, or enforcement rejects the attempt.
 	CompleteTask(ctx context.Context, result TaskResult) (disposition string, err error)
 
 	// UpsertCheckpoint stores or replaces a task's checkpoint state. For a terminal task or run it

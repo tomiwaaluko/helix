@@ -42,6 +42,10 @@
 - **Guard:** Tests refuse stale, newer, dirty and unreviewed migration versions
   before any write, check the target table set against migrations and reject
   populated untouched tables or missing and non-null idempotency keys after restore.
+- **S5.2c follow-up:** The reviewed target is now `202612240002`. The same comparison
+  requires `attempt = 1`, a null lease owner and a null expiry on every restored task.
+  Run the static sandbox check before Next.js generates `web/next-env.d.ts`, or
+  remove that generated file before checking the build context.
 
 ### The sandbox netless shell tests require Unix host tools
 
@@ -53,6 +57,9 @@
 - **Fix:** Run these tests in the Linux Python 3.12 container using a read-only
   sandbox mount. All 20 `test_packenv.py` cases passed there.
 - **Guard:** The hosted sandbox rehearsal runs the suite on Linux.
+- **S5.2c follow-up:** With Git Bash coreutils on PATH, three Unix shim tests failed
+  because the temporary commands did not override the Windows host probe. All 20
+  cases passed again in the Linux Python 3.12 container.
 
 ### The hourly canary has no answer for a pack deployment (open: needs a decision)
 
@@ -579,7 +586,7 @@
 
 ## Worker
 
-### A run cancelled while queued still executes (open)
+### A run cancelled while queued could still execute
 
 - **Date / session:** 2026-12-25, Claude Code (T3 sub-agent), from the independent review of PR #39
 - **Symptom:** `POST /api/v1/runs/{run_id}/cancel` marks a queued run `cancelled`, yet the worker
@@ -589,10 +596,24 @@
   response carries only `drain`. `CompleteTask` then discards the result as superseded. It
   predates PR #39, but renaming the pool exposes every run cancelled while nothing consumed it.
   S5.2b can also publish a queued task after cancellation when the inline publish failed.
-- **Fix:** none yet; it needs a proto or dispatch change, so a plan first. For the upgrade
-  backlog, "Upgrading from the `research` worker pool" in `infra/helm/README.md` skips the queue.
-- **Guard:** none.
+- **Fix:** In claim and enforce modes, `ClaimTask` supersedes a queued delivery once
+  cancellation commits. Legacy workers can still execute queued work during rollout.
+- **Guard:** Postgres and worker tests verify that a superseded claim skips execution.
 - **Watch for:** `llm_calls` rows for a `cancelled` run.
+
+### Broker deduplication could allow two executions of one attempt
+
+- **Date / session:** 2026-12-26, Codex (S5.2c)
+- **Symptom:** The outbox relay can republish a stored message after the broker's duplicate
+  window if Postgres never received the publish acknowledgment.
+- **Root cause:** JetStream tracks duplicate IDs for a finite window. The Redis guard is
+  optional, and two deliveries in one process share the same worker ID.
+- **Fix:** Claims share a run-first lock order with completion, cancellation and sweeping.
+  Only the sweeper advances an expired attempt. The worker excludes concurrent claims for
+  the same attempt locally. Unclaimed republishes use new dispatch numbers but spend a
+  separate budget from actual executions.
+- **Guard:** The JetStream integration test repeats a publish after its duplicate window.
+  Postgres and Python tests cover expired and concurrent claims and same-process deliveries.
 
 ### The NATS users cannot purge the stream or delete the pull consumers (rollback open)
 
@@ -1248,6 +1269,9 @@
   assignment in `make lint`; `make test` requires pytest installed under the specific
   `python3.12` executable. The integrity check passes with `PYTHONPATH` set in PowerShell.
   The Linux CI jobs are the reference for the full lint and test run.
+- **2026-12-26 follow-up (Codex, S5.2c):** A reused editable Python environment imported
+  `helix` from its previous worktree. Use the current worktree's `worker` directory
+  as `PYTHONPATH` and verify `helix.__file__` before running the worker tests.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.

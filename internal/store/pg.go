@@ -16,11 +16,12 @@ import (
 
 // postgresStore implements Store against a Postgres database via pgxpool.
 type postgresStore struct {
-	pool *pgxpool.Pool
+	pool              *pgxpool.Pool
+	enforceTaskLeases bool
 }
 
 // NewPostgresStore creates a new Postgres-backed Store using the given connection URL.
-func NewPostgresStore(ctx context.Context, databaseURL string) (Store, error) {
+func NewPostgresStore(ctx context.Context, databaseURL string, enforceTaskLeases bool) (*postgresStore, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("store: failed to create pgxpool: %w", err)
@@ -29,7 +30,7 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: failed to ping postgres: %w", err)
 	}
-	return &postgresStore{pool: pool}, nil
+	return &postgresStore{pool: pool, enforceTaskLeases: enforceTaskLeases}, nil
 }
 
 // queryer is the slice of pgxpool.Pool and pgx.Tx that the shared helpers need.
@@ -356,7 +357,7 @@ func (s *postgresStore) CancelRun(ctx context.Context, runID string) error {
 
 	// Succeeded, failed and dead tasks keep their status and attempt history.
 	if _, err = tx.Exec(ctx,
-		`UPDATE tasks SET status = 'cancelled'
+		`UPDATE tasks SET status = 'cancelled', claimed_by = NULL, lease_expires_at = NULL
 		 WHERE run_id = $1 AND status IN ('pending','ready','running')`,
 		runID,
 	); err != nil {
@@ -421,7 +422,7 @@ func (s *postgresStore) RegisterWorker(ctx context.Context, pool string, capabil
 	return Worker{
 		ID:           workerID,
 		Pool:         pool,
-		LeaseSeconds: 30,
+		LeaseSeconds: TaskLeaseSeconds,
 	}, nil
 }
 
@@ -470,8 +471,16 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 	if !live {
 		return "superseded", nil
 	}
+	if s.enforceTaskLeases {
+		var attempt int
+		if err := tx.QueryRow(ctx, `SELECT attempt FROM tasks WHERE id = $1`, result.TaskID).Scan(&attempt); err != nil {
+			return "", fmt.Errorf("store: read current attempt: %w", err)
+		}
+		if attempt != result.AttemptNumber {
+			return "superseded", nil
+		}
+	}
 
-	finishedAt := time.Now()
 	var errorJSON []byte
 	if result.Error != "" {
 		errorJSON, err = json.Marshal(map[string]string{"message": result.Error})
@@ -482,17 +491,20 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 
 	_, err = tx.Exec(ctx,
 		`INSERT INTO task_attempts (task_id, attempt_number, worker_id, status, finished_at, error, span_id)
-		 VALUES ($1, $2, $3, $4::task_status, $5, $6::jsonb, $7)
-		 ON CONFLICT (task_id, attempt_number) DO NOTHING`,
+		 VALUES ($1, $2, $3, $4::task_status, clock_timestamp(), $5::jsonb, $6)
+		 ON CONFLICT (task_id, attempt_number) DO UPDATE SET
+		   worker_id = EXCLUDED.worker_id, status = EXCLUDED.status, finished_at = EXCLUDED.finished_at,
+		   error = EXCLUDED.error, span_id = EXCLUDED.span_id`,
 		result.TaskID, result.AttemptNumber, result.WorkerID, result.Status,
-		finishedAt, errorJSON, result.SpanID,
+		errorJSON, result.SpanID,
 	)
 	if err != nil {
 		return "", fmt.Errorf("store: insert task_attempt: %w", err)
 	}
 
 	_, err = tx.Exec(ctx,
-		`UPDATE tasks SET status = $1::task_status, output = $2::jsonb, attempts = attempts + 1 WHERE id = $3`,
+		`UPDATE tasks SET status = $1::task_status, output = $2::jsonb, attempts = attempts + 1,
+		 claimed_by = NULL, lease_expires_at = NULL WHERE id = $3`,
 		result.Status, result.OutputJSON, result.TaskID,
 	)
 	if err != nil {

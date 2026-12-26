@@ -302,9 +302,8 @@ def compare_restore(
             if table not in rows:
                 errors.append(f"{table}: not read back")
                 continue
-            if source == "pg" and table == "runs":
-                # The reviewed migration adds this nullable column after the pack was pinned.
-                want = [{**row, "idempotency_key": None} for row in want]
+            if source == "pg" and table in canonical.PG_RESTORE_DEFAULTS:
+                want = [{**row, **canonical.PG_RESTORE_DEFAULTS[table]} for row in want]
             errs, found = compare_rows(
                 table,
                 want,

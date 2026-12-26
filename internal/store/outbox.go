@@ -52,6 +52,10 @@ func enqueueRootTask(ctx context.Context, tx pgx.Tx, workflow string, run Run, t
 		TraceId:         run.TraceID,
 		Deadline:        time.Now().Add(deadline).Format(time.RFC3339),
 	}
+	return enqueueTaskEnvelope(ctx, tx, workflow, env)
+}
+
+func enqueueTaskEnvelope(ctx context.Context, tx pgx.Tx, pool string, env *helixv1.TaskEnvelope) (int64, error) {
 	data, err := proto.Marshal(env)
 	if err != nil {
 		return 0, fmt.Errorf("store: marshal task envelope: %w", err)
@@ -60,7 +64,7 @@ func enqueueRootTask(ctx context.Context, tx pgx.Tx, workflow string, run Run, t
 	err = tx.QueryRow(ctx, `
 		INSERT INTO task_outbox (task_id, attempt_number, pool, envelope)
 		VALUES ($1, $2, $3, $4) RETURNING id`,
-		task.ID, env.AttemptNumber, workflow, data,
+		env.TaskId, env.AttemptNumber, pool, data,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("store: enqueue task: %w", err)

@@ -138,6 +138,7 @@ type HeartbeatRequest struct {
 	WorkerId      string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
 	InFlight      int32                  `protobuf:"varint,2,opt,name=in_flight,json=inFlight,proto3" json:"in_flight,omitempty"`
 	Capacity      int32                  `protobuf:"varint,3,opt,name=capacity,proto3" json:"capacity,omitempty"`
+	InFlightTasks []*TaskRef             `protobuf:"bytes,4,rep,name=in_flight_tasks,json=inFlightTasks,proto3" json:"in_flight_tasks,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -191,6 +192,13 @@ func (x *HeartbeatRequest) GetCapacity() int32 {
 		return x.Capacity
 	}
 	return 0
+}
+
+func (x *HeartbeatRequest) GetInFlightTasks() []*TaskRef {
+	if x != nil {
+		return x.InFlightTasks
+	}
+	return nil
 }
 
 type HeartbeatResponse struct {
@@ -421,6 +429,118 @@ func (*CheckpointResponse) Descriptor() ([]byte, []int) {
 	return file_helix_v1_orchestrator_proto_rawDescGZIP(), []int{7}
 }
 
+type ClaimTaskRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	AttemptNumber int32                  `protobuf:"varint,2,opt,name=attempt_number,json=attemptNumber,proto3" json:"attempt_number,omitempty"`
+	WorkerId      string                 `protobuf:"bytes,3,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClaimTaskRequest) Reset() {
+	*x = ClaimTaskRequest{}
+	mi := &file_helix_v1_orchestrator_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaimTaskRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaimTaskRequest) ProtoMessage() {}
+
+func (x *ClaimTaskRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_helix_v1_orchestrator_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaimTaskRequest.ProtoReflect.Descriptor instead.
+func (*ClaimTaskRequest) Descriptor() ([]byte, []int) {
+	return file_helix_v1_orchestrator_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ClaimTaskRequest) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *ClaimTaskRequest) GetAttemptNumber() int32 {
+	if x != nil {
+		return x.AttemptNumber
+	}
+	return 0
+}
+
+func (x *ClaimTaskRequest) GetWorkerId() string {
+	if x != nil {
+		return x.WorkerId
+	}
+	return ""
+}
+
+type ClaimTaskResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Disposition   string                 `protobuf:"bytes,1,opt,name=disposition,proto3" json:"disposition,omitempty"` // granted | held | superseded
+	LeaseSeconds  int32                  `protobuf:"varint,2,opt,name=lease_seconds,json=leaseSeconds,proto3" json:"lease_seconds,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClaimTaskResponse) Reset() {
+	*x = ClaimTaskResponse{}
+	mi := &file_helix_v1_orchestrator_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaimTaskResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaimTaskResponse) ProtoMessage() {}
+
+func (x *ClaimTaskResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_helix_v1_orchestrator_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaimTaskResponse.ProtoReflect.Descriptor instead.
+func (*ClaimTaskResponse) Descriptor() ([]byte, []int) {
+	return file_helix_v1_orchestrator_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ClaimTaskResponse) GetDisposition() string {
+	if x != nil {
+		return x.Disposition
+	}
+	return ""
+}
+
+func (x *ClaimTaskResponse) GetLeaseSeconds() int32 {
+	if x != nil {
+		return x.LeaseSeconds
+	}
+	return 0
+}
+
 var File_helix_v1_orchestrator_proto protoreflect.FileDescriptor
 
 const file_helix_v1_orchestrator_proto_rawDesc = "" +
@@ -432,11 +552,12 @@ const file_helix_v1_orchestrator_proto_rawDesc = "" +
 	"\x0fmax_concurrency\x18\x03 \x01(\x05R\x0emaxConcurrency\"Z\n" +
 	"\x16RegisterWorkerResponse\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12#\n" +
-	"\rlease_seconds\x18\x02 \x01(\x05R\fleaseSeconds\"h\n" +
+	"\rlease_seconds\x18\x02 \x01(\x05R\fleaseSeconds\"\xa3\x01\n" +
 	"\x10HeartbeatRequest\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12\x1b\n" +
 	"\tin_flight\x18\x02 \x01(\x05R\binFlight\x12\x1a\n" +
-	"\bcapacity\x18\x03 \x01(\x05R\bcapacity\")\n" +
+	"\bcapacity\x18\x03 \x01(\x05R\bcapacity\x129\n" +
+	"\x0fin_flight_tasks\x18\x04 \x03(\v2\x11.helix.v1.TaskRefR\rinFlightTasks\")\n" +
 	"\x11HeartbeatResponse\x12\x14\n" +
 	"\x05drain\x18\x01 \x01(\bR\x05drain\"C\n" +
 	"\x13CompleteTaskRequest\x12,\n" +
@@ -447,13 +568,21 @@ const file_helix_v1_orchestrator_proto_rawDesc = "" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
 	"\x0eattempt_number\x18\x02 \x01(\x05R\rattemptNumber\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\fR\x05state\"\x14\n" +
-	"\x12CheckpointResponse2\xc5\x02\n" +
+	"\x12CheckpointResponse\"o\n" +
+	"\x10ClaimTaskRequest\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
+	"\x0eattempt_number\x18\x02 \x01(\x05R\rattemptNumber\x12\x1b\n" +
+	"\tworker_id\x18\x03 \x01(\tR\bworkerId\"Z\n" +
+	"\x11ClaimTaskResponse\x12 \n" +
+	"\vdisposition\x18\x01 \x01(\tR\vdisposition\x12#\n" +
+	"\rlease_seconds\x18\x02 \x01(\x05R\fleaseSeconds2\x8b\x03\n" +
 	"\fOrchestrator\x12S\n" +
 	"\x0eRegisterWorker\x12\x1f.helix.v1.RegisterWorkerRequest\x1a .helix.v1.RegisterWorkerResponse\x12H\n" +
 	"\tHeartbeat\x12\x1a.helix.v1.HeartbeatRequest\x1a\x1b.helix.v1.HeartbeatResponse(\x010\x01\x12M\n" +
 	"\fCompleteTask\x12\x1d.helix.v1.CompleteTaskRequest\x1a\x1e.helix.v1.CompleteTaskResponse\x12G\n" +
 	"\n" +
-	"Checkpoint\x12\x1b.helix.v1.CheckpointRequest\x1a\x1c.helix.v1.CheckpointResponseB6Z4github.com/tomiwaaluko/helix/gen/go/helix/v1;helixv1b\x06proto3"
+	"Checkpoint\x12\x1b.helix.v1.CheckpointRequest\x1a\x1c.helix.v1.CheckpointResponse\x12D\n" +
+	"\tClaimTask\x12\x1a.helix.v1.ClaimTaskRequest\x1a\x1b.helix.v1.ClaimTaskResponseB6Z4github.com/tomiwaaluko/helix/gen/go/helix/v1;helixv1b\x06proto3"
 
 var (
 	file_helix_v1_orchestrator_proto_rawDescOnce sync.Once
@@ -467,7 +596,7 @@ func file_helix_v1_orchestrator_proto_rawDescGZIP() []byte {
 	return file_helix_v1_orchestrator_proto_rawDescData
 }
 
-var file_helix_v1_orchestrator_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_helix_v1_orchestrator_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_helix_v1_orchestrator_proto_goTypes = []any{
 	(*RegisterWorkerRequest)(nil),  // 0: helix.v1.RegisterWorkerRequest
 	(*RegisterWorkerResponse)(nil), // 1: helix.v1.RegisterWorkerResponse
@@ -477,23 +606,29 @@ var file_helix_v1_orchestrator_proto_goTypes = []any{
 	(*CompleteTaskResponse)(nil),   // 5: helix.v1.CompleteTaskResponse
 	(*CheckpointRequest)(nil),      // 6: helix.v1.CheckpointRequest
 	(*CheckpointResponse)(nil),     // 7: helix.v1.CheckpointResponse
-	(*TaskResult)(nil),             // 8: helix.v1.TaskResult
+	(*ClaimTaskRequest)(nil),       // 8: helix.v1.ClaimTaskRequest
+	(*ClaimTaskResponse)(nil),      // 9: helix.v1.ClaimTaskResponse
+	(*TaskRef)(nil),                // 10: helix.v1.TaskRef
+	(*TaskResult)(nil),             // 11: helix.v1.TaskResult
 }
 var file_helix_v1_orchestrator_proto_depIdxs = []int32{
-	8, // 0: helix.v1.CompleteTaskRequest.result:type_name -> helix.v1.TaskResult
-	0, // 1: helix.v1.Orchestrator.RegisterWorker:input_type -> helix.v1.RegisterWorkerRequest
-	2, // 2: helix.v1.Orchestrator.Heartbeat:input_type -> helix.v1.HeartbeatRequest
-	4, // 3: helix.v1.Orchestrator.CompleteTask:input_type -> helix.v1.CompleteTaskRequest
-	6, // 4: helix.v1.Orchestrator.Checkpoint:input_type -> helix.v1.CheckpointRequest
-	1, // 5: helix.v1.Orchestrator.RegisterWorker:output_type -> helix.v1.RegisterWorkerResponse
-	3, // 6: helix.v1.Orchestrator.Heartbeat:output_type -> helix.v1.HeartbeatResponse
-	5, // 7: helix.v1.Orchestrator.CompleteTask:output_type -> helix.v1.CompleteTaskResponse
-	7, // 8: helix.v1.Orchestrator.Checkpoint:output_type -> helix.v1.CheckpointResponse
-	5, // [5:9] is the sub-list for method output_type
-	1, // [1:5] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	10, // 0: helix.v1.HeartbeatRequest.in_flight_tasks:type_name -> helix.v1.TaskRef
+	11, // 1: helix.v1.CompleteTaskRequest.result:type_name -> helix.v1.TaskResult
+	0,  // 2: helix.v1.Orchestrator.RegisterWorker:input_type -> helix.v1.RegisterWorkerRequest
+	2,  // 3: helix.v1.Orchestrator.Heartbeat:input_type -> helix.v1.HeartbeatRequest
+	4,  // 4: helix.v1.Orchestrator.CompleteTask:input_type -> helix.v1.CompleteTaskRequest
+	6,  // 5: helix.v1.Orchestrator.Checkpoint:input_type -> helix.v1.CheckpointRequest
+	8,  // 6: helix.v1.Orchestrator.ClaimTask:input_type -> helix.v1.ClaimTaskRequest
+	1,  // 7: helix.v1.Orchestrator.RegisterWorker:output_type -> helix.v1.RegisterWorkerResponse
+	3,  // 8: helix.v1.Orchestrator.Heartbeat:output_type -> helix.v1.HeartbeatResponse
+	5,  // 9: helix.v1.Orchestrator.CompleteTask:output_type -> helix.v1.CompleteTaskResponse
+	7,  // 10: helix.v1.Orchestrator.Checkpoint:output_type -> helix.v1.CheckpointResponse
+	9,  // 11: helix.v1.Orchestrator.ClaimTask:output_type -> helix.v1.ClaimTaskResponse
+	7,  // [7:12] is the sub-list for method output_type
+	2,  // [2:7] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_helix_v1_orchestrator_proto_init() }
@@ -508,7 +643,7 @@ func file_helix_v1_orchestrator_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_helix_v1_orchestrator_proto_rawDesc), len(file_helix_v1_orchestrator_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

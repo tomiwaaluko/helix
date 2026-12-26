@@ -37,6 +37,10 @@ spec:
               containerPort: {{ .Values.orchestrator.grpcPort }}
               protocol: TCP
           env:
+            - name: HELIX_TASK_LEASES
+              value: {{ .Values.orchestrator.taskLeases | quote }}
+            - name: HELIX_REDISPATCH_AFTER
+              value: {{ .Values.orchestrator.redispatchAfter | quote }}
             # Pods must listen on the pod interface or the ClusterIP Service
             # cannot reach them; the binary default is 127.0.0.1.
             - name: BIND_ADDR

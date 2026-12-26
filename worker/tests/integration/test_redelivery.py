@@ -1,13 +1,17 @@
-"""At-least-once task delivery against a real NATS server and a fake orchestrator.
+"""Task delivery against real NATS, including a lease recovery case with real Postgres.
 
 Needs ``nats-server -js`` at NATS_URL (default nats://localhost:4222); REDIS_URL is
 optional. Skipped unless HELIX_NATS_INTEGRATION=1.
+
+For the lease recovery case, also set HELIX_LEASES_INTEGRATION=1 and run an
+orchestrator on the same NATS broker with HELIX_TASK_LEASES=enforce.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -19,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import grpc
+import httpx
 import nats
 import pytest
 from nats.js.errors import NotFoundError
@@ -178,6 +183,70 @@ async def test_task_of_a_killed_worker_is_redelivered(
     finally:
         for proc in procs:
             proc.kill()
+            proc.wait()
+        for log in logs:
+            if log.exists():
+                sys.stdout.write(log.read_text(errors="replace"))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("HELIX_LEASES_INTEGRATION"), reason="needs an enforce server"
+)
+async def test_a_killed_worker_loses_its_lease(pool: str, tmp_path: Path) -> None:
+    grpc_url = os.environ.get("ORCHESTRATOR_GRPC", "127.0.0.1:50051").removeprefix("grpc://")
+    http_url = os.environ.get("ORCHESTRATOR_HTTP", "http://127.0.0.1:8080")
+    logs = [tmp_path / "lease-owner.log", tmp_path / "lease-retry.log"]
+    procs: list[subprocess.Popen[bytes]] = []
+    try:
+        async with httpx.AsyncClient(
+            base_url=http_url,
+            headers={"Authorization": f"Bearer {os.environ.get('HELIX_API_TOKEN', 'dev-token')}"},
+        ) as http:
+            procs.append(_spawn(grpc_url, pool, "slow", logs[0], "", "3", pool))
+            response = await http.post("/api/v1/runs", json={"workflow_name": pool, "input": {}})
+            assert response.status_code == 201, response.text
+            run_id = response.json()["id"]
+
+            def owner_started() -> bool:
+                return logs[0].exists() and "slow handler started" in logs[0].read_text()
+
+            await _until(owner_started, limit_s=60)
+            worker = re.search(r"registered worker ([0-9a-f-]{36})", logs[0].read_text())
+            assert worker is not None
+            run = (await http.get(f"/api/v1/runs/{run_id}")).json()
+            [task] = run["tasks"]
+            assert task["status"] == "running"
+            procs[0].kill()
+            procs[0].wait()
+            procs.append(_spawn(grpc_url, pool, "fast", logs[1], "", "3", pool))
+
+            deadline = time.monotonic() + 60
+            while run["status"] in ("pending", "running"):
+                assert time.monotonic() < deadline, "lease recovery timed out"
+                await asyncio.sleep(0.25)
+                run = (await http.get(f"/api/v1/runs/{run_id}")).json()
+            assert run["status"] == "succeeded"
+            assert run["tasks"][0]["attempts"] == 2
+
+        async with grpc.aio.insecure_channel(grpc_url) as channel:
+            stub = orchestrator_pb2_grpc.OrchestratorStub(channel)
+            response = await stub.CompleteTask(
+                orchestrator_pb2.CompleteTaskRequest(
+                    result=types_pb2.TaskResult(
+                        task_id=task["id"],
+                        attempt_number=1,
+                        worker_id=worker.group(1),
+                        status="succeeded",
+                        output_json=b"{}",
+                    )
+                ),
+                timeout=5,
+            )
+            assert response.disposition == "superseded"
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
             proc.wait()
         for log in logs:
             if log.exists():

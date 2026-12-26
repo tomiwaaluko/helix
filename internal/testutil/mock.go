@@ -20,6 +20,8 @@ type MockStore struct {
 	CancelRunFn        func(ctx context.Context, runID string) error
 	RegisterWorkerFn   func(ctx context.Context, pool string, caps []string, max int) (store.Worker, error)
 	UpdateHeartbeatFn  func(ctx context.Context, workerID string) error
+	ClaimTaskFn        func(ctx context.Context, workerID string, task store.TaskRef) (string, error)
+	RenewTaskLeasesFn  func(ctx context.Context, workerID string, tasks []store.TaskRef) error
 	IsWorkerDrainingFn func(ctx context.Context, workerID string) (bool, error)
 	CompleteTaskFn     func(ctx context.Context, result store.TaskResult) (string, error)
 	UpsertCheckpointFn func(ctx context.Context, taskID string, attempt int, state []byte) error
@@ -96,6 +98,20 @@ func (m *MockStore) RegisterWorker(ctx context.Context, pool string, caps []stri
 func (m *MockStore) UpdateHeartbeat(ctx context.Context, workerID string) error {
 	if m.UpdateHeartbeatFn != nil {
 		return m.UpdateHeartbeatFn(ctx, workerID)
+	}
+	return nil
+}
+
+func (m *MockStore) ClaimTask(ctx context.Context, workerID string, task store.TaskRef) (string, error) {
+	if m.ClaimTaskFn != nil {
+		return m.ClaimTaskFn(ctx, workerID, task)
+	}
+	return "granted", nil
+}
+
+func (m *MockStore) RenewTaskLeases(ctx context.Context, workerID string, tasks []store.TaskRef) error {
+	if m.RenewTaskLeasesFn != nil {
+		return m.RenewTaskLeasesFn(ctx, workerID, tasks)
 	}
 	return nil
 }

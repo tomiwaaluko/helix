@@ -62,7 +62,7 @@ func main() {
 	}
 	log.Info("migrations applied")
 
-	pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL)
+	pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL, cfg.TaskLeases == config.TaskLeasesEnforce)
 	if err != nil {
 		log.Error("postgres connect failed", "err", redact.URLError(err, cfg.DatabaseURL))
 		os.Exit(1)
@@ -154,6 +154,7 @@ func main() {
 
 	grpcSrv := grpc.NewServer(grpcOpts...)
 	grpcHandler := grpcserver.NewServer(metrics.InstrumentStore(pg, reg), publisher, log)
+	grpcHandler = grpcHandler.WithTaskLeases(cfg.TaskLeases != config.TaskLeasesOff)
 	grpcHandler = grpcHandler.WithFinetuneJobs(fjs)
 	if ejs != nil {
 		grpcHandler = grpcHandler.WithEmbeddingJobs(ejs)
@@ -202,6 +203,14 @@ func main() {
 		dispatch.RelayOutbox(ctx, pg, publisher, log)
 	}()
 
+	leaseSweepDone := make(chan struct{})
+	go func() {
+		defer close(leaseSweepDone)
+		if cfg.TaskLeases == config.TaskLeasesEnforce {
+			sweepTaskLeases(ctx, pg.NewTaskLeaseSweeper(cfg.RedispatchAfter), log)
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("shutting down")
 
@@ -215,6 +224,23 @@ func main() {
 	<-metricsDone
 	<-reconcileDone
 	<-outboxDone
+	<-leaseSweepDone
+}
+
+func sweepTaskLeases(ctx context.Context, sweeper *store.TaskLeaseSweeper, log *slog.Logger) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := sweeper.Sweep(ctx); err != nil && ctx.Err() == nil {
+				log.WarnContext(ctx, "task lease sweep failed", "err", err)
+			}
+		}
+	}
 }
 
 func reconcileFinetuneJobs(ctx context.Context, reconciler *store.FinetuneReconciler, log *slog.Logger) {

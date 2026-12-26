@@ -21,6 +21,58 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type TaskRef struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	AttemptNumber int32                  `protobuf:"varint,2,opt,name=attempt_number,json=attemptNumber,proto3" json:"attempt_number,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskRef) Reset() {
+	*x = TaskRef{}
+	mi := &file_helix_v1_types_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskRef) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskRef) ProtoMessage() {}
+
+func (x *TaskRef) ProtoReflect() protoreflect.Message {
+	mi := &file_helix_v1_types_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskRef.ProtoReflect.Descriptor instead.
+func (*TaskRef) Descriptor() ([]byte, []int) {
+	return file_helix_v1_types_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *TaskRef) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
+	}
+	return ""
+}
+
+func (x *TaskRef) GetAttemptNumber() int32 {
+	if x != nil {
+		return x.AttemptNumber
+	}
+	return 0
+}
+
 type TaskEnvelope struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	TaskId          string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
@@ -39,7 +91,7 @@ type TaskEnvelope struct {
 
 func (x *TaskEnvelope) Reset() {
 	*x = TaskEnvelope{}
-	mi := &file_helix_v1_types_proto_msgTypes[0]
+	mi := &file_helix_v1_types_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51,7 +103,7 @@ func (x *TaskEnvelope) String() string {
 func (*TaskEnvelope) ProtoMessage() {}
 
 func (x *TaskEnvelope) ProtoReflect() protoreflect.Message {
-	mi := &file_helix_v1_types_proto_msgTypes[0]
+	mi := &file_helix_v1_types_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -64,7 +116,7 @@ func (x *TaskEnvelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskEnvelope.ProtoReflect.Descriptor instead.
 func (*TaskEnvelope) Descriptor() ([]byte, []int) {
-	return file_helix_v1_types_proto_rawDescGZIP(), []int{0}
+	return file_helix_v1_types_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *TaskEnvelope) GetTaskId() string {
@@ -153,7 +205,7 @@ type TaskResult struct {
 
 func (x *TaskResult) Reset() {
 	*x = TaskResult{}
-	mi := &file_helix_v1_types_proto_msgTypes[1]
+	mi := &file_helix_v1_types_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -165,7 +217,7 @@ func (x *TaskResult) String() string {
 func (*TaskResult) ProtoMessage() {}
 
 func (x *TaskResult) ProtoReflect() protoreflect.Message {
-	mi := &file_helix_v1_types_proto_msgTypes[1]
+	mi := &file_helix_v1_types_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -178,7 +230,7 @@ func (x *TaskResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskResult.ProtoReflect.Descriptor instead.
 func (*TaskResult) Descriptor() ([]byte, []int) {
-	return file_helix_v1_types_proto_rawDescGZIP(), []int{1}
+	return file_helix_v1_types_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *TaskResult) GetTaskId() string {
@@ -241,7 +293,10 @@ var File_helix_v1_types_proto protoreflect.FileDescriptor
 
 const file_helix_v1_types_proto_rawDesc = "" +
 	"\n" +
-	"\x14helix/v1/types.proto\x12\bhelix.v1\"\xdd\x02\n" +
+	"\x14helix/v1/types.proto\x12\bhelix.v1\"I\n" +
+	"\aTaskRef\x12\x17\n" +
+	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
+	"\x0eattempt_number\x18\x02 \x01(\x05R\rattemptNumber\"\xdd\x02\n" +
 	"\fTaskEnvelope\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12#\n" +
@@ -282,10 +337,11 @@ func file_helix_v1_types_proto_rawDescGZIP() []byte {
 	return file_helix_v1_types_proto_rawDescData
 }
 
-var file_helix_v1_types_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_helix_v1_types_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_helix_v1_types_proto_goTypes = []any{
-	(*TaskEnvelope)(nil), // 0: helix.v1.TaskEnvelope
-	(*TaskResult)(nil),   // 1: helix.v1.TaskResult
+	(*TaskRef)(nil),      // 0: helix.v1.TaskRef
+	(*TaskEnvelope)(nil), // 1: helix.v1.TaskEnvelope
+	(*TaskResult)(nil),   // 2: helix.v1.TaskResult
 }
 var file_helix_v1_types_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for method output_type
@@ -300,15 +356,15 @@ func file_helix_v1_types_proto_init() {
 	if File_helix_v1_types_proto != nil {
 		return
 	}
-	file_helix_v1_types_proto_msgTypes[0].OneofWrappers = []any{}
 	file_helix_v1_types_proto_msgTypes[1].OneofWrappers = []any{}
+	file_helix_v1_types_proto_msgTypes[2].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_helix_v1_types_proto_rawDesc), len(file_helix_v1_types_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -40,6 +40,8 @@ def simulate(anchor: datetime = ANCHOR) -> tuple[dict, dict]:
         ch = {t: copy.deepcopy(rows) for t, rows in EXPECT["ch"].items()}
         for run in pg["runs"]:
             run["idempotency_key"] = None
+        for task in pg["tasks"]:
+            task.update(attempt=1, claimed_by=None, lease_expires_at=None)
         for rows, cols, fmt in (
             (pg, canonical.PG_TIME_COLUMNS, pg_ts),
             (ch, canonical.CH_TIME_COLUMNS, ch_ts),
@@ -71,6 +73,19 @@ def test_restored_runs_require_a_present_null_idempotency_key():
     assert compare(pg, ch)[0] == [f"runs: row {(run['id'],)} differs in ['idempotency_key']"]
     run["idempotency_key"] = "unexpected-submission"
     assert compare(pg, ch)[0] == [f"runs: row {(run['id'],)} differs in ['idempotency_key']"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("attempt", 2), ("claimed_by", "worker"), ("lease_expires_at", "2026-12-19")]
+)
+def test_restored_tasks_require_lease_defaults(key, value):
+    pg, ch = simulate()
+    task = pg["tasks"][0]
+    del task[key]
+    expected = [f"tasks: row {(task['id'],)} differs in [{key!r}]"]
+    assert compare(pg, ch)[0] == expected
+    task[key] = value
+    assert compare(pg, ch)[0] == expected
 
 
 def test_every_table_the_pack_writes_is_compared():

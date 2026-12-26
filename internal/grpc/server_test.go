@@ -27,13 +27,18 @@ const bufSize = 1 << 20 // 1 MB
 // startServer spins up an in-memory gRPC server and returns a connected client.
 func startServer(t *testing.T, ms *testutil.MockStore) helixv1.OrchestratorClient {
 	t.Helper()
+	return startServerWithLeases(t, ms, false)
+}
+
+func startServerWithLeases(t *testing.T, ms *testutil.MockStore, leases bool) helixv1.OrchestratorClient {
+	t.Helper()
 	lis := bufconn.Listen(bufSize)
 	t.Cleanup(func() { _ = lis.Close() })
 
 	srv := grpc.NewServer()
 	helixv1.RegisterOrchestratorServer(
 		srv,
-		grpcserver.NewServer(ms, nil, slog.New(slog.NewTextHandler(io.Discard, nil))),
+		grpcserver.NewServer(ms, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).WithTaskLeases(leases),
 	)
 
 	go func() {

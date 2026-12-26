@@ -79,7 +79,7 @@ func databaseURL(t *testing.T) string {
 func openStore(t *testing.T) (store.Store, string) {
 	t.Helper()
 	dsn := databaseURL(t)
-	s, err := store.NewPostgresStore(context.Background(), dsn)
+	s, err := store.NewPostgresStore(context.Background(), dsn, false)
 	if err != nil {
 		t.Fatalf("NewPostgresStore: %v", err)
 	}

@@ -1,0 +1,121 @@
+package grpcserver_test
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
+	"github.com/tomiwaaluko/helix/internal/store"
+	"github.com/tomiwaaluko/helix/internal/testutil"
+)
+
+const (
+	leaseWorkerID = "35ee1ea4-1442-4bd6-baa8-1f6bd500b517"
+	leaseTaskID   = "1a114ff4-61fe-44d0-8e60-9e5b0c827551"
+)
+
+func TestClaimTask(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		enabled     bool
+		attempt     int32
+		disposition string
+		storeErr    error
+		wantCode    codes.Code
+	}{
+		{name: "off", attempt: 2, wantCode: codes.Unimplemented},
+		{name: "granted", enabled: true, attempt: 2, disposition: "granted"},
+		{name: "held", enabled: true, attempt: 2, disposition: "held"},
+		{name: "superseded", enabled: true, attempt: 2, disposition: "superseded"},
+		{name: "invalid", enabled: true, wantCode: codes.InvalidArgument},
+		{name: "store unavailable", enabled: true, attempt: 2, storeErr: errors.New("down"), wantCode: codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type claim struct {
+				worker string
+				task   store.TaskRef
+			}
+			calls := make(chan claim, 1)
+			client := startServerWithLeases(t, &testutil.MockStore{
+				ClaimTaskFn: func(_ context.Context, worker string, task store.TaskRef) (string, error) {
+					calls <- claim{worker, task}
+					return tc.disposition, tc.storeErr
+				},
+			}, tc.enabled)
+			response, err := client.ClaimTask(t.Context(), &helixv1.ClaimTaskRequest{
+				WorkerId: leaseWorkerID, TaskId: leaseTaskID, AttemptNumber: tc.attempt,
+			})
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("ClaimTask: %v, want %s", err, tc.wantCode)
+			}
+			if tc.enabled && tc.attempt > 0 {
+				want := claim{leaseWorkerID, store.TaskRef{TaskID: leaseTaskID, AttemptNumber: 2}}
+				select {
+				case got := <-calls:
+					if got != want {
+						t.Errorf("store claim = %+v, want %+v", got, want)
+					}
+				default:
+					t.Error("missing store call")
+				}
+			} else if len(calls) != 0 {
+				t.Error("disabled or invalid claim reached the store")
+			}
+			if err == nil && (response.GetDisposition() != tc.disposition || response.GetLeaseSeconds() != 30) {
+				t.Errorf("response = %v, want %s with 30 seconds", response, tc.disposition)
+			}
+		})
+	}
+}
+
+func TestHeartbeatRenewsOnlyWithLeasesEnabled(t *testing.T) {
+	for _, mode := range []struct {
+		name    string
+		enabled bool
+	}{{"off", false}, {"claim", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			type renewal struct {
+				worker string
+				tasks  []store.TaskRef
+			}
+			calls := make(chan renewal, 1)
+			client := startServerWithLeases(t, &testutil.MockStore{
+				RenewTaskLeasesFn: func(_ context.Context, worker string, tasks []store.TaskRef) error {
+					calls <- renewal{worker, tasks}
+					return nil
+				},
+			}, mode.enabled)
+			stream, err := client.Heartbeat(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			// An old worker can still heartbeat without refs.
+			for _, refs := range [][]*helixv1.TaskRef{nil, {{TaskId: leaseTaskID, AttemptNumber: 2}}} {
+				if err := stream.Send(&helixv1.HeartbeatRequest{WorkerId: leaseWorkerID, InFlightTasks: refs}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stream.Recv(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode.enabled {
+				want := renewal{leaseWorkerID, []store.TaskRef{{TaskID: leaseTaskID, AttemptNumber: 2}}}
+				select {
+				case got := <-calls:
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("renewal = %+v, want %+v", got, want)
+					}
+				default:
+					t.Error("missing renewal")
+				}
+			} else if len(calls) != 0 {
+				t.Error("off mode renewed leases")
+			}
+		})
+	}
+}
