@@ -509,6 +509,20 @@
 - **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
 - **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
 
+## Task dispatch
+
+### Retrying the oldest outbox rows can starve later tasks
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** a task that repeatedly fails to publish can keep other committed tasks out of the relay's batch.
+- **Root cause:** an unpublished row keeps its ID and sorts ahead of newer work on every scan.
+  Without an upper bound, continuous inserts can also prevent a scan from wrapping back to earlier failures.
+- **Fix:** the relay advances past each attempted ID, including failures, and wraps at the last
+  pending ID captured at the start of its sweep. It takes one row lock per transaction and bounds
+  each broker publish to 500 ms.
+- **Guard:** Postgres integration tests exercise competing publishers, timeout and retry state.
+  The JetStream integration test verifies relay recovery after a broker failure and a lost acknowledgment.
+
 ## Worker
 
 ### A run cancelled while queued still executes (open)
@@ -520,6 +534,7 @@
   worker never asks for the run's status: the gRPC service has no call for it and the heartbeat
   response carries only `drain`. `CompleteTask` then discards the result as superseded. It
   predates PR #39, but renaming the pool exposes every run cancelled while nothing consumed it.
+  S5.2b can also publish a queued task after cancellation when the inline publish failed.
 - **Fix:** none yet; it needs a proto or dispatch change, so a plan first. For the upgrade
   backlog, "Upgrading from the `research` worker pool" in `infra/helm/README.md` skips the queue.
 - **Guard:** none.
@@ -1059,6 +1074,18 @@
 - **Root cause:** The Docker Desktop Linux engine is unavailable in this session.
 - **Fix:** Compile the integration tests locally and run them in the Postgres CI job.
 - **Guard:** The CI `store` job starts Postgres 15 and runs `make test-store`.
+- **S5.2b follow-up:** `docker desktop start` brought the local engine up. Using `127.0.0.1`
+  for the test database avoided the slow `localhost` connections that used up the store
+  suite's timeout. The outbox tests ran against local Postgres 15 and NATS 2.10.
+
+### Go lint descends into the dashboard's installed dependencies
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** `golangci-lint run ./...` reports `govet` findings in
+  `web/node_modules/flatted/golang/pkg/flatted` after `make lint` installs web dependencies.
+- **Root cause:** The npm package includes a Go package, and the root Go wildcard discovers it.
+- **Fix:** Lint repository packages with `golangci-lint run ./cmd/... ./internal/... ./gen/...`.
+  The Go CI job starts from a checkout without installed dashboard dependencies.
 
 ### MinIO images are gone from Docker Hub
 

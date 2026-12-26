@@ -92,14 +92,35 @@ Request bodies are capped at 1 MiB; a larger body gets `413 {"error":"request bo
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/v1/runs` | Submit a run. Body: `{workflow_id, input, idempotency_key?}` |
+| POST | `/api/v1/runs` | Submit a run. Body: `{workflow_name, input?, submitted_by?}` |
 | GET | `/api/v1/runs/{run_id}` | Fetch run state including task tree |
 | GET | `/api/v1/runs` | List runs, filterable by `workflow_id`, `status`, `created_after` |
 | POST | `/api/v1/runs/{run_id}/cancel` | Cancel a run that has not finished. Repeating it on a cancelled run is a no-op. See "Cancelling a run". |
 | GET | `/api/v1/runs/{run_id}/events` | SSE stream of lifecycle events (`task.started`, `task.completed`, `task.failed`, `run.completed`, `run.failed`, `checkpoint.created`) |
 | POST | `/api/v1/runs/{run_id}/replay` | Create a new run that replays this one. Body: `{mode: "deterministic"|"live", overrides?}` |
 
-`idempotency_key` is honored for 24h; resubmitting the same key returns the original run_id.
+#### Submitting runs and finetune jobs
+
+`POST /api/v1/runs` and `POST /api/v1/finetune-jobs` return `201 Created` once the resource and
+its task dispatch are committed to Postgres. The orchestrator tries to publish inline and retries
+pending dispatches in the background. A failed inline publish still returns `201`.
+JetStream deduplicates attempts to publish the same task within its duplicate window, which
+defaults to two minutes.
+
+Send an optional `Idempotency-Key` header to safely retry a submission after a lost response.
+A repeat on the same endpoint returns `200 OK` with the current representation of the original
+run or job. The first successful submission wins even if a later valid body differs. A repeat
+creates no rows and uses no additional finetune canary slot. Keys are case-sensitive, scoped to
+`submitted_by`, and retained with the run. The run endpoint uses the optional body field
+(`""` when omitted). The finetune endpoint uses the fixed submitter `api`.
+
+Both endpoints share the key namespace. If that submitter already used the key on the other
+endpoint, the response is `409 Conflict`. Supply a single UTF-8 value up to 255 bytes. An empty
+or omitted key makes each valid request a new submission.
+
+During a rolling upgrade, enable keyed clients once all orchestrators support the header.
+Older replicas ignore it. The migration queues new submissions only. Before rolling back the
+orchestrators, drain unpublished outbox rows so pending tasks can reach JetStream.
 
 > **Implemented (M1–M5):** `POST`/`GET`/list/cancel/trace on `/api/v1/runs`. As of M4,
 > `GET /api/v1/runs/{run_id}` returns run fields plus a `tasks` array. As of M5,
@@ -188,14 +209,9 @@ finished for a minute. Recovery treats a `dead` task as failed.
 
 Failure and rollout notes:
 
-- **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST
-  /api/v1/finetune-jobs` commits the job, run, task and embedding row together, then publishes the
-  task to NATS. If the publish fails, or the response is lost after the commit, the client sees a
-  `500` although the job exists. It counts toward its eval split's canary use count even after cancellation. Check for the original job (`GET /api/v1/finetune-jobs`) before retrying the `POST`,
-  or a retry creates a second job. The job can be cancelled from the dashboard either way. Durable
-  recovery of an undispatched task is the later S5.2 slice (no outbox here).
 - **Cancel does not interrupt a worker.** A running task keeps computing until it reports, and the
-  report is then superseded (worker-side propagation is S5.3).
+  report is then superseded (worker-side propagation is S5.3). Until workers claim tasks,
+  cancelling can also leave a queued task eligible to start, including one still in the outbox.
 - **Runs cancelled before this change are not reconciled.** The old cancel marked only the run and
   its tasks, so a legacy cancelled run can still have a live finetune job or an in-flight embedding
   job. Repeating the cancel on it returns `200` and, by design, changes nothing; this slice makes no

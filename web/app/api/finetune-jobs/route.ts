@@ -9,9 +9,11 @@ export async function GET(): Promise<Response> {
 
 export async function POST(req: NextRequest): Promise<Response> {
   const body = await req.text();
+  const key = req.headers.get("Idempotency-Key");
   const res = await orchestratorFetch("/api/v1/finetune-jobs", {
     method: "POST",
     body,
+    headers: key === null ? undefined : { "Idempotency-Key": key },
   });
   return proxyJSON(res);
 }

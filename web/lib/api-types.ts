@@ -14,7 +14,8 @@ export interface paths {
         /** List runs, optionally filtered by status. */
         get: operations["listRuns"];
         put?: never;
-        post?: never;
+        /** Submit a workflow run. */
+        post: operations["createRun"];
         delete?: never;
         options?: never;
         head?: never;
@@ -230,6 +231,13 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        CreateRunRequest: {
+            workflow_name: string;
+            /** @description JSON input to the root task. Defaults to an empty object when omitted. */
+            input?: unknown;
+            /** @description Submitter namespace for the idempotency key. Defaults to the empty string. */
+            submitted_by?: string;
+        };
         /** @enum {string} */
         RunStatus: "pending" | "running" | "succeeded" | "failed" | "cancelled";
         /** @enum {string} */
@@ -405,8 +413,39 @@ export interface components {
             corpus_alias?: string;
         };
     };
-    responses: never;
-    parameters: never;
+    responses: {
+        /** @description The submitter used this key on the other submission endpoint. */
+        IdempotencyConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
+        /** @description The body exceeds 1 MiB. */
+        BodyTooLarge: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
+        /** @description Unexpected error submitting the request. */
+        SubmissionFailed: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
+    };
+    parameters: {
+        /** @description Case-sensitive key as a single UTF-8 value of up to 255 bytes. A repeat on the same endpoint returns the original resource for the same submitted_by, even if its valid request body differs. Keys are retained with the run. An empty key is treated as absent. */
+        IdempotencyKey: string;
+    };
     requestBodies: never;
     headers: never;
     pathItems: never;
@@ -433,6 +472,54 @@ export interface operations {
                     "application/json": components["schemas"]["Run"][];
                 };
             };
+        };
+    };
+    createRun: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Case-sensitive key as a single UTF-8 value of up to 255 bytes. A repeat on the same endpoint returns the original resource for the same submitted_by, even if its valid request body differs. Keys are retained with the run. An empty key is treated as absent. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Current representation of the original keyed run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Run created and task queued for dispatch. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Invalid body or idempotency header. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            409: components["responses"]["IdempotencyConflict"];
+            413: components["responses"]["BodyTooLarge"];
+            500: components["responses"]["SubmissionFailed"];
         };
     };
     getRun: {
@@ -738,7 +825,10 @@ export interface operations {
     createFinetuneJob: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Case-sensitive key as a single UTF-8 value of up to 255 bytes. A repeat on the same endpoint returns the original resource for the same submitted_by, even if its valid request body differs. Keys are retained with the run. An empty key is treated as absent. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -748,7 +838,16 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Job created and dispatched. */
+            /** @description Current representation of the original keyed finetune job. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FinetuneJob"];
+                };
+            };
+            /** @description Job created and task queued for dispatch. */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -757,7 +856,7 @@ export interface operations {
                     "application/json": components["schemas"]["FinetuneJob"];
                 };
             };
-            /** @description Invalid request body. */
+            /** @description Invalid body or idempotency header. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -766,6 +865,9 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            409: components["responses"]["IdempotencyConflict"];
+            413: components["responses"]["BodyTooLarge"];
+            500: components["responses"]["SubmissionFailed"];
             /** @description Finetune service not configured. */
             503: {
                 headers: {

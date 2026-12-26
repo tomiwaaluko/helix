@@ -90,12 +90,13 @@ func openStore(t *testing.T) (store.Store, string) {
 func TestCreateRun_GetRun(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()
-	run, task, err := s.CreateRun(ctx, store.CreateRunInput{
+	sub, err := s.CreateRun(ctx, store.CreateRunInput{
 		WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest",
 	})
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
+	run, task := sub.Run, sub.Task
 	got, err := s.GetRun(ctx, run.ID)
 	if err != nil {
 		t.Fatalf("GetRun: %v", err)
@@ -122,26 +123,27 @@ func TestRegisterWorker_IDsAreUUIDs(t *testing.T) {
 
 func TestCreateRun_TraceIDIsW3C(t *testing.T) {
 	s, _ := openStore(t)
-	run, _, err := s.CreateRun(context.Background(), store.CreateRunInput{
+	sub, err := s.CreateRun(context.Background(), store.CreateRunInput{
 		WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest",
 	})
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
-	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(run.TraceID) {
-		t.Fatalf("trace id %q is not 32 lowercase hex chars", run.TraceID)
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(sub.Run.TraceID) {
+		t.Fatalf("trace id %q is not 32 lowercase hex chars", sub.Run.TraceID)
 	}
 }
 
 func TestCompleteTask_AfterCancel_IsSuperseded(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()
-	run, task, err := s.CreateRun(ctx, store.CreateRunInput{
+	sub, err := s.CreateRun(ctx, store.CreateRunInput{
 		WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest",
 	})
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
+	run, task := sub.Run, sub.Task
 	w, err := s.RegisterWorker(ctx, "itest", nil, 1)
 	if err != nil {
 		t.Fatalf("RegisterWorker: %v", err)
@@ -186,12 +188,13 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateFinetuneJob: %v", err)
 	}
-	run, task, err := s.CreateRun(ctx, store.CreateRunInput{
+	sub, err := s.CreateRun(ctx, store.CreateRunInput{
 		WorkflowName: "finetune_job", Input: []byte(`{}`), SubmittedBy: "itest",
 	})
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
+	run, task := sub.Run, sub.Task
 	if err := fjs.SetFinetuneJobRun(ctx, fj.ID, run.ID); err != nil {
 		t.Fatalf("SetFinetuneJobRun: %v", err)
 	}
@@ -307,12 +310,13 @@ func TestCreateFinetuneJob_CountsCanaryUsesPerEvalSplit(t *testing.T) {
 func TestCompleteTask_UnstorableOutput_IsDataError(t *testing.T) {
 	s, _ := openStore(t)
 	ctx := context.Background()
-	_, task, err := s.CreateRun(ctx, store.CreateRunInput{
+	sub, err := s.CreateRun(ctx, store.CreateRunInput{
 		WorkflowName: "itest_workflow", Input: []byte(`{}`), SubmittedBy: "itest",
 	})
 	if err != nil {
 		t.Fatalf("CreateRun: %v", err)
 	}
+	task := sub.Task
 	w, err := s.RegisterWorker(ctx, "itest", nil, 1)
 	if err != nil {
 		t.Fatalf("RegisterWorker: %v", err)

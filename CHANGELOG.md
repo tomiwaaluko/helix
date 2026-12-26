@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Run and finetune submissions commit task dispatch to a Postgres outbox with JetStream retries. Optional idempotency keys let clients recover the original submission without using another canary slot (S5.2b).
+
 - The orchestrator retries overdue finetune and embedding job updates from committed task results after a failed inline finalization (S5.2a).
 
 - Removed the unused NATS completion subscriber. Workers report results through gRPC `CompleteTask`.

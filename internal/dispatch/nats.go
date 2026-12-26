@@ -14,7 +14,7 @@ import (
 
 // Publisher is the minimal interface the API layer needs from the dispatcher.
 type Publisher interface {
-	PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error
+	PublishTaskEnvelope(ctx context.Context, pool, msgID string, env *helixv1.TaskEnvelope) error
 	// IsConnected reports whether the NATS connection is up (logged by GET /readyz).
 	IsConnected() bool
 	// IsClosed reports whether the connection is permanently closed (fails GET /healthz).
@@ -64,14 +64,14 @@ func NewClient(natsURL string) (*Client, error) {
 
 // PublishTaskEnvelope marshals a TaskEnvelope proto and publishes it to
 // helix.tasks.dispatch.<pool>.
-func (c *Client) PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error {
+func (c *Client) PublishTaskEnvelope(ctx context.Context, pool, msgID string, env *helixv1.TaskEnvelope) error {
 	data, err := proto.Marshal(env)
 	if err != nil {
 		return fmt.Errorf("dispatch: marshal TaskEnvelope: %w", err)
 	}
 
 	subject := "helix.tasks.dispatch." + pool
-	if _, err := c.js.Publish(subject, data); err != nil {
+	if _, err := c.js.Publish(subject, data, nats.Context(ctx), nats.MsgId(msgID)); err != nil {
 		return fmt.Errorf("dispatch: publish to %q: %w", subject, err)
 	}
 	return nil

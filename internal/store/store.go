@@ -64,10 +64,19 @@ type Worker struct {
 
 // CreateRunInput holds the parameters for creating a new run.
 type CreateRunInput struct {
-	WorkflowName string
-	Input        []byte
-	SubmittedBy  string
-	TraceID      string
+	WorkflowName   string
+	Input          []byte
+	SubmittedBy    string
+	TraceID        string
+	IdempotencyKey string
+}
+
+// RunSubmission contains the run and, for a new submission, its root task and outbox ID.
+type RunSubmission struct {
+	Run      Run
+	Task     Task
+	OutboxID int64
+	Replayed bool
 }
 
 // TaskResult carries the outcome of a completed task attempt.
@@ -88,8 +97,10 @@ type Store interface {
 	// EnsureWorkflow upserts a workflow by name and returns its UUID.
 	EnsureWorkflow(ctx context.Context, name string) (workflowID string, err error)
 
-	// CreateRun creates a new run and its root task, returning both.
-	CreateRun(ctx context.Context, in CreateRunInput) (Run, Task, error)
+	// CreateRun creates a run and queues its root task, or returns an existing keyed run.
+	CreateRun(ctx context.Context, in CreateRunInput) (RunSubmission, error)
+
+	OutboxStore
 
 	// GetRun retrieves a run by ID, populating TaskIDs. An unknown or malformed ID wraps ErrNotFound.
 	GetRun(ctx context.Context, runID string) (Run, error)

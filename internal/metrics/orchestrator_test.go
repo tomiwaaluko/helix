@@ -14,7 +14,7 @@ import (
 
 type fakePublisher struct{ err error }
 
-func (f *fakePublisher) PublishTaskEnvelope(context.Context, string, *helixv1.TaskEnvelope) error {
+func (f *fakePublisher) PublishTaskEnvelope(context.Context, string, string, *helixv1.TaskEnvelope) error {
 	return f.err
 }
 func (f *fakePublisher) IsConnected() bool { return true }
@@ -35,11 +35,11 @@ func TestInstrumentPublisher(t *testing.T) {
 	fake := &fakePublisher{}
 	p := InstrumentPublisher(fake, reg)
 
-	if err := p.PublishTaskEnvelope(context.Background(), "pool", nil); err != nil {
+	if err := p.PublishTaskEnvelope(context.Background(), "pool", "task:1", nil); err != nil {
 		t.Fatal(err)
 	}
 	fake.err = errors.New("down")
-	if err := p.PublishTaskEnvelope(context.Background(), "pool", nil); !errors.Is(err, fake.err) {
+	if err := p.PublishTaskEnvelope(context.Background(), "pool", "task:1", nil); !errors.Is(err, fake.err) {
 		t.Fatalf("err = %v, want the publisher's error", err)
 	}
 
