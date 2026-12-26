@@ -68,6 +68,10 @@ jobs:
           done
           docker logs store-nats
           exit 1
+      - name: Task stream limits and in-place upgrade
+        run: go test -tags integration ./internal/dispatch/... -count=1 -v
+        env:
+          HELIX_TEST_NATS_UPGRADE_URL: nats://localhost:4222
       - name: Postgres store tests
         run: make test-store
         env:

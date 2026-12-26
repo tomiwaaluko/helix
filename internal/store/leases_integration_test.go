@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
+	"github.com/tomiwaaluko/helix/internal/config"
 	"github.com/tomiwaaluko/helix/internal/dispatch"
 	"github.com/tomiwaaluko/helix/internal/store"
 )
@@ -242,7 +243,7 @@ func TestTaskLeaseJetStreamDuplicateAndRecovery(t *testing.T) {
 	}
 	e := newEnv(t)
 	s := openLeaseStore(t, e, true)
-	broker, err := dispatch.NewClient(url)
+	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,6 +332,128 @@ func TestTaskLeaseJetStreamDuplicateAndRecovery(t *testing.T) {
 	requireCompletion(e, s, sub.Task.ID, 1, owner, "superseded")
 	requireCompletion(e, s, sub.Task.ID, attempt, other, "accepted")
 	if err := retry.AckSync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTaskLeaseRecoversExpiredJetStreamMessages(t *testing.T) {
+	url := os.Getenv("HELIX_TEST_NATS_URL")
+	if url == "" {
+		t.Skip("HELIX_TEST_NATS_URL not set")
+	}
+	e := newEnv(t)
+	s := openLeaseStore(t, e, true)
+	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(broker.Close)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const stream = "HELIX_TASKS"
+	pool := e.app + "-expiration"
+	subject := "helix.tasks.dispatch." + pool
+	sub, err := js.PullSubscribe(subject, "", nats.BindStream(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	fetch := func() (*nats.Msg, *helixv1.TaskEnvelope) {
+		t.Helper()
+		msgs, err := sub.Fetch(1, nats.MaxWait(5*time.Second))
+		if err != nil || len(msgs) != 1 {
+			t.Fatalf("fetch = %d messages, %v", len(msgs), err)
+		}
+		var envelope helixv1.TaskEnvelope
+		if err := proto.Unmarshal(msgs[0].Data, &envelope); err != nil {
+			t.Fatal(err)
+		}
+		return msgs[0], &envelope
+	}
+	running := createLeaseRun(e, pool).Task.ID
+	// Publish via the real relay and leave the first delivery unacked.
+	startOutboxRelay(t, e, broker)
+	_, first := fetch()
+	if first.TaskId != running || first.AttemptNumber != 1 {
+		t.Fatalf("unexpected initial dispatch: %s", first)
+	}
+	owner, replacement := e.worker(), e.worker()
+	requireClaim(e, s, running, 1, owner, "granted")
+	queued := createLeaseRun(e, pool)
+	if err := s.PublishOutbox(e.ctx, queued.OutboxID, broker.PublishTaskEnvelope); err != nil {
+		t.Fatal(err)
+	}
+
+	original, err := js.StreamInfo(stream, &nats.StreamInfoRequest{SubjectsFilter: subject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if original.State.Subjects[subject] != 2 {
+		t.Fatalf("expected both original deliveries in JetStream: %+v", original.State)
+	}
+	short := original.Config
+	short.MaxAge = 250 * time.Millisecond
+	short.Duplicates = 100 * time.Millisecond // NATS requires the duplicate window to fit in MaxAge.
+	if _, err := js.UpdateStream(&short); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := js.UpdateStream(&original.Config); err != nil {
+			t.Error(err)
+		}
+	})
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		info, err := js.StreamInfo(stream, &nats.StreamInfoRequest{SubjectsFilter: subject})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.State.Subjects[subject] == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("JetStream did not expire the running and queued messages")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, err := js.UpdateStream(&original.Config); err != nil {
+		t.Fatal(err)
+	}
+
+	sweeper := s.NewTaskLeaseSweeper(15 * time.Minute)
+	e.exec(`UPDATE task_outbox SET published_at = now() - interval '8 days' WHERE id = $1`, queued.OutboxID)
+	if err := sweeper.Sweep(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	msg, retry := fetch()
+	if retry.TaskId != queued.Task.ID || retry.AttemptNumber != 2 || e.attempts(queued.Task.ID) != 0 {
+		t.Fatalf("expected an unclaimed redispatch: %s", retry)
+	}
+	requireClaim(e, s, retry.TaskId, 2, replacement, "granted")
+	requireCompletion(e, s, retry.TaskId, 2, replacement, "accepted")
+	if err := msg.AckSync(); err != nil {
+		t.Fatal(err)
+	}
+	requireClaim(e, s, running, 1, replacement, "held")
+
+	expireLease(e, running)
+	if err := sweeper.Sweep(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	msg, retry = fetch()
+	if retry.TaskId != running || retry.AttemptNumber != 2 {
+		t.Fatalf("expected a replacement for the expired lease: %s", retry)
+	}
+	requireClaim(e, s, running, 2, replacement, "granted")
+	requireCompletion(e, s, running, 1, owner, "superseded")
+	requireCompletion(e, s, running, 2, replacement, "accepted")
+	if err := msg.AckSync(); err != nil {
 		t.Fatal(err)
 	}
 }

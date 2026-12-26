@@ -462,9 +462,11 @@ Reads typically filter on `source` and optionally `published_at`. Indexed payloa
 
 ## Event schemas (NATS)
 
-### `helix.tasks.dispatch`
+### `helix.tasks.dispatch.<pool>`
 
-Published by the orchestrator. Consumed by workers in the target pool.
+Published by the orchestrator to `HELIX_TASKS` and consumed by workers in the target pool.
+Limits retention keeps acknowledged messages until they expire or are evicted. Postgres keeps
+the latest outbox envelope for live tasks so the lease sweeper can recover removed deliveries.
 
 ```json
 {

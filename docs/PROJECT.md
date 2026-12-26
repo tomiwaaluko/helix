@@ -221,7 +221,8 @@ lost).
 
 NATS JetStream with the streams:
 
-- `helix.tasks.dispatch.<pool>` — orchestrator → workers. Persistent, at-least-once.
+- `HELIX_TASKS` stores `helix.tasks.dispatch.<pool>` for up to seven days, subject to its byte
+  cap. Workers pull dispatches and report results through gRPC `CompleteTask`.
 - `helix.events.heartbeat` — workers → orchestrator, every 5s.
 - `helix.events.checkpoint` — workers → orchestrator on checkpoint.
 

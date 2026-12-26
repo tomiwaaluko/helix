@@ -69,7 +69,7 @@ func main() {
 	}
 	defer pg.Close()
 
-	nc, err := dispatch.NewClient(cfg.NATSURL)
+	nc, err := dispatch.NewClient(cfg.NATSURL, cfg.TasksMaxBytes)
 	if err != nil {
 		log.Error("nats connect failed", "err", err)
 		os.Exit(1)

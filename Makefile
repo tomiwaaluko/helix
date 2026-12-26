@@ -73,6 +73,7 @@ build:
 	go build -o bin/collector ./cmd/collector/
 
 # Run orchestrator against local dev stack
+orchestrator: export HELIX_TASKS_MAX_BYTES ?= 1073741824
 orchestrator: build
 	DATABASE_URL=postgres://helix:helix@localhost:5432/helix?sslmode=disable \
 	NATS_URL=nats://orchestrator:orchestrator-dev@localhost:4222 \

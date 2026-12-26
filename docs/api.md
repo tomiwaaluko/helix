@@ -111,6 +111,20 @@ A task that exhausts either budget becomes `dead`, the run becomes `failed`, and
 dead-letter row records `lease_expired` or `never_claimed`. The projection reconciler
 then fails any linked finetune and embedding jobs still in flight.
 
+#### Task stream limits
+
+`HELIX_TASKS` uses Limits retention with a seven-day maximum age, a 1 GiB default byte cap,
+oldest-first eviction, file storage, one replica and a two-minute publish deduplication window.
+Set `HELIX_TASKS_MAX_BYTES` on the orchestrator to a positive integer in bytes. Every replica
+uses it on startup to create or update the same stream. Keep the value consistent across replicas.
+
+Either limit can remove an undelivered or unacknowledged message. JetStream can acknowledge a
+publish and immediately evict the message if it alone exceeds the cap. Size the cap
+above the largest stored dispatch, including NATS headers and storage overhead. In enforce
+mode, the recovery rules above apply even after the broker has removed the original message.
+A running task can still renew its lease and complete through gRPC. A ready task needs an
+outbox row for automatic redispatch. [Upgrade procedure](../infra/helm/README.md#s54b-task-stream-upgrade)
+
 ### EvalRunner service
 
 ```proto
