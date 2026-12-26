@@ -5,6 +5,42 @@
 
 ---
 
+## 2026-12-26 10:42 -05:00 — Codex CLI → next session (S5.4b task stream limits)
+
+**Task plan position:** S5.4b is implemented on `t3/s5-4b-stream-limits`, based on the S5.3
+merge `b5a620f`. S5.4c was already in master.
+
+**Shipped:** Orchestrator startup creates or updates `HELIX_TASKS` in place with a seven-day
+age limit and a configurable byte cap. The local Make target, sandbox Compose and Helm expose
+the 1 GiB default and support overrides.
+
+**Verification:** Go formatting, vet, unit tests and the Go integration suite passed with
+disposable NATS 2.10.29, Postgres 15 and ClickHouse 24.3. The Linux test container also passed
+vet, unit tests and repeat runs of the stream upgrade, lease and outbox tests. NATS accepted the
+update with both the Compose and rendered Helm orchestrator credentials and denied it for
+workers. Helm lint and the Make, Compose and Helm default and override checks passed.
+
+**Next:** Review the PR against master. For an existing deployment, complete the documented
+lease-enforcement rollout and drain queued tasks from before the outbox migration before
+applying the limits.
+
+**Open questions and gotchas:** A resize can evict live deliveries. Even an oversized publish
+can receive an ACK before immediate eviction. With enforcement, ready tasks with outbox rows
+and abandoned leases recover subject to their budgets. A Kubernetes rollout was not exercised.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+7309e2b Bound the HELIX_TASKS JetStream stream in place (S5.4b)
+On branch t3/s5-4b-stream-limits
+Your branch is ahead of 'origin/master' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-26 10:17 -05:00 — Claude Code → next session (PR #50 pre-swap heartbeat retry)
 
 **Task plan position:** S5.3 is PR #50, open. S5.4b is not started.
