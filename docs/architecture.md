@@ -38,10 +38,9 @@ flowchart TB
     NATS -->|tasks| W1
     NATS -->|tasks| W2
     NATS -->|tasks| W3
-    W1 -->|completion| NATS
-    W2 -->|completion| NATS
-    W3 -->|completion| NATS
-    NATS -->|events| ORCH
+    W1 -->|gRPC CompleteTask| ORCH
+    W2 -->|gRPC CompleteTask| ORCH
+    W3 -->|gRPC CompleteTask| ORCH
     W1 -.->|spans| OTEL
     W2 -.->|spans| OTEL
     W3 -.->|spans| OTEL
@@ -82,7 +81,7 @@ Postgres 15+. Ten core tables. Schema is normalized; Postgres handles all transa
 
 ### Workers
 
-Stateless Python processes. Each worker subscribes to one or more NATS subjects (pool topics), executes tasks pulled from those subjects, and emits OTel spans plus completion events.
+Stateless Python processes. Each worker subscribes to one or more NATS subjects (pool topics), executes tasks pulled from those subjects, emits OTel spans, and reports results over gRPC.
 
 Worker lifecycle:
 
@@ -117,11 +116,12 @@ Optional. For agents that execute model-generated code, Helix supports a Docker-
 
 ## Event bus
 
-NATS JetStream with three streams:
+NATS JetStream subjects:
 
 - `helix.tasks.*` — task dispatch from orchestrator to workers. Persistent, at-least-once.
-- `helix.events.*` — completion events from workers to orchestrator. Persistent, at-least-once.
 - `helix.telemetry.*` — fire-and-forget span data. Persistent, at-most-once is acceptable here because the OTel collector also retries.
+
+Workers report task results through gRPC `CompleteTask`.
 
 Why NATS over Kafka: lower operational overhead, faster cold starts, native support for request/reply and key-value buckets we use for worker heartbeats. Why NATS over Redis Streams: stronger persistence guarantees and a clearer subject/stream model.
 
@@ -216,7 +216,7 @@ Implementation: the worker accepts a `replay_token` in the task envelope. When p
 |---|---|---|
 | Worker crash mid-task | NATS `ack_wait` expires | Message redelivered to another worker, which runs the task again from the start (`finetune_job` is not retried) |
 | Orchestrator crash | K8s liveness probe | Restart; in-flight gRPC retried by clients; run state intact in Postgres |
-| Postgres unavailable | Connection error | Orchestrator returns 503; workers buffer events in NATS until reconnect |
+| Postgres unavailable | Connection error | Orchestrator readiness returns 503. Workers hold completed results in memory and retry `CompleteTask`. |
 | ClickHouse unavailable | OTel exporter error | Spans buffer at collector (disk-backed queue) up to 1 hour |
 | NATS unavailable | Connection error | Critical path: orchestrator falls back to direct gRPC dispatch (degraded mode) |
 | LLM provider rate-limit | LiteLLM error | Retry with exponential backoff; after N retries, fail over to secondary provider |

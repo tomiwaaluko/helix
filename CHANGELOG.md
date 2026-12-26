@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Removed the unused NATS completion subscriber. Workers report results through gRPC `CompleteTask`.
+
 - Helm now defaults to the published 0.2.0 orchestrator, collector and worker images.
 
 - **MinIO mirror, installable chart defaults, REST pool fix.** The two pinned Chainguard MinIO

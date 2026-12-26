@@ -193,8 +193,9 @@ Stateless Python worker processes (`worker/helix/worker/__main__.py`). Each work
 1. Connects to the orchestrator over gRPC. Registers pool name, capabilities, max
    concurrency.
 2. Subscribes to NATS subjects derived from its pool name.
-3. Loops: pull task → deserialize input → look up the workflow handler in the local
-   registry → call it → emit spans → ack the message → post a completion event.
+3. Pulls tasks, runs the registered workflow handler, emits spans, and reports each result
+   over gRPC `CompleteTask`. Workers ack after reporting, except for `finetune_job`, which
+   is acked before execution.
 
 Workers are killable at any point. If a worker dies mid-task, the NATS unacked
 message redelivers after the visibility timeout (default 30s). The orchestrator
@@ -221,7 +222,6 @@ lost).
 NATS JetStream with the streams:
 
 - `helix.tasks.dispatch.<pool>` — orchestrator → workers. Persistent, at-least-once.
-- `helix.events.completion` — workers → orchestrator. Persistent, at-least-once.
 - `helix.events.heartbeat` — workers → orchestrator, every 5s.
 - `helix.events.checkpoint` — workers → orchestrator on checkpoint.
 
@@ -399,10 +399,9 @@ alias-swap API call** — and the inverse is one call, so rollback is trivial.
 
 ### 6.4 NATS event schemas
 
-`helix.tasks.dispatch` (orchestrator → worker), `helix.events.completion` (worker →
-orchestrator), `helix.events.heartbeat` (every 5s), `helix.events.checkpoint`. Each
-carries `task_id`, `attempt_number`, and the relevant payload. The completion event
-carries `status`, `output`, `error`, `span_id`, `duration_ms`.
+The orchestrator sends each task envelope to `helix.tasks.dispatch.<pool>`. Workers
+report task results back through the gRPC `CompleteTask` call. See the
+[gRPC API](api.md#orchestrator-service) for the completion contract.
 
 ### 6.5 Dataset format
 

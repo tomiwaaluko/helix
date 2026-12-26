@@ -22,10 +22,8 @@ type Publisher interface {
 }
 
 const (
-	streamName      = "HELIX_TASKS"
-	streamSubjects  = "helix.tasks.dispatch.*"
-	completionSubj  = "helix.events.completion"
-	durableConsumer = "orchestrator-completions"
+	streamName     = "HELIX_TASKS"
+	streamSubjects = "helix.tasks.dispatch.*"
 )
 
 // connectOptions retry reconnects forever; the nats.go default gives up after ~2 minutes and
@@ -76,42 +74,6 @@ func (c *Client) PublishTaskEnvelope(ctx context.Context, pool string, env *heli
 	if _, err := c.js.Publish(subject, data); err != nil {
 		return fmt.Errorf("dispatch: publish to %q: %w", subject, err)
 	}
-	return nil
-}
-
-// SubscribeCompletions subscribes to helix.events.completion on a durable
-// consumer and calls handler for each received TaskResult. The subscription
-// runs in a background goroutine; errors from handler are logged via the
-// returned error channel. The goroutine exits when ctx is cancelled.
-func (c *Client) SubscribeCompletions(ctx context.Context, handler func(result *helixv1.TaskResult) error) error {
-	sub, err := c.js.QueueSubscribe(
-		completionSubj,
-		durableConsumer,
-		func(msg *nats.Msg) {
-			var result helixv1.TaskResult
-			if unmarshalErr := proto.Unmarshal(msg.Data, &result); unmarshalErr != nil {
-				// Nak so it can be retried; do not ack malformed messages.
-				_ = msg.Nak()
-				return
-			}
-			if handlerErr := handler(&result); handlerErr != nil {
-				_ = msg.Nak()
-				return
-			}
-			_ = msg.Ack()
-		},
-		nats.Durable(durableConsumer),
-		nats.ManualAck(),
-	)
-	if err != nil {
-		return fmt.Errorf("dispatch: subscribe to completions: %w", err)
-	}
-
-	go func() {
-		<-ctx.Done()
-		_ = sub.Unsubscribe()
-	}()
-
 	return nil
 }
 
