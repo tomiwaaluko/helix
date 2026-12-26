@@ -5,6 +5,44 @@
 
 ---
 
+## 2026-12-26 05:20 -05:00 — Codex CLI → next session (S5.2c)
+
+**Task plan position:** S5.2c is complete on `2056c97` (PR #45). The implementation
+commit is `b2e460dd5141d9c803b001b8fb8a959da85f72b8`.
+
+**Shipped:** Per-task claims, heartbeat renewals, and the `off`, `claim`, and
+`enforce` rollout modes. The sweeper uses the outbox to recover expired and
+unclaimed deliveries, fences stale completions in enforce mode, and records terminal
+failures in the dead-letter queue for the existing job projection reconciler. The
+migration and sandbox verifier preserve the pinned pack's original insert schema.
+
+**Verification:** `make proto`, `make fmt`, Go unit and integration suites, Go lint,
+Ruff, strict mypy with a typed dependency overlay, Helm render and lint, Compose
+validation, and 128 web tests passed. The worker had 78 targeted passes, four live
+legacy delivery passes, and a live worker-kill test that completed attempt 2 and
+superseded attempt 1. Sandbox static and 164 restore tests passed. The live pinned
+restore verified 73 Postgres and 353 ClickHouse rows plus seven untouched tables.
+The full sandbox suite had 1,058 passes, 25 skips, and three Windows shell failures.
+All 20 tests in the affected file passed on Linux. The Windows worker unit suite
+had 499 passes, 104 skips, and three existing path and newline failures. `make test`
+stopped at the newline failure. The temporary containers were removed.
+
+**Next:** Review the S5.2c PR. The rollout starts in `claim` after deploying the
+orchestrators and moves to `enforce` after rolling the workers and draining legacy work.
+
+**Open questions and gotchas:** PR #46 at `089b473` passed combined Go lease and
+checkpoint tests and eight Python checkpoint and lease tests. Its project log edits
+overlap with this branch. Finetuning gets one execution. Other workflow pools get
+three, and up to three unclaimed republishes use a separate budget.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b2e460d Add task leases and recover abandoned dispatches (S5.2c)
+On branch t3/task-leases-sweeper
+nothing to commit, working tree clean
+```
+
 ## 2026-12-26 04:34 -05:00 — Codex → next session (PR #45 dispatch validation)
 
 **Task plan position:** Implemented and verified the two S5.2b review fixes.
