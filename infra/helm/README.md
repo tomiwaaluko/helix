@@ -205,6 +205,83 @@ kubectl exec -n helix helix-postgresql-0 -- \
 
 A new API token also has to reach whatever calls the API.
 
+### S5.4a retention upgrade
+
+**ClickHouse.** Collector startup adds a 90-day TTL to `llm_calls` and `retrievals`
+where a table TTL is absent. It leaves an existing TTL in place, so a longer period
+set by an operator survives restarts. Startup queues no mutation and deletes nothing.
+
+Under the default TTL, a row becomes eligible at midnight UTC, 90 days after the UTC
+calendar date of its `start_time`. What ClickHouse deletes after the upgrade, and when:
+
+- Rows written after the upgrade are deleted by background merges once eligible.
+- Rows in pre-upgrade parts have no expiration metadata. An eligible row there is
+  deleted only when a background merge rewrites its part or when an operator runs
+  the catch-up below. A closed daily partition that is already a single part stays
+  as it is, however old.
+- `spans` already had its TTL, and `eval_events` has none. Neither changes.
+
+Before upgrading the collector, export any `llm_calls` or `retrievals` rows older than
+90 days that you need. To keep a longer period, set it on both tables first. The
+collector will leave it in place:
+
+```sql
+ALTER TABLE llm_calls MODIFY TTL toStartOfDay(start_time) + INTERVAL 180 DAY
+  SETTINGS materialize_ttl_after_modify = 0;
+```
+
+Run the catch-up in a maintenance window after upgrading the collector. First verify
+the intended TTL on both tables with `SHOW CREATE TABLE`. The catch-up **permanently
+deletes** eligible rows from each selected partition while it runs and initializes
+expiration metadata for any remaining rows. It affects only the table and partition
+named in the command. Skip this procedure on the isolated sandbox pack, which
+deliberately removes those TTLs.
+
+Connect to the application's ClickHouse database and list daily partitions that
+still contain parts with no delete TTL metadata. Review their sizes before running
+the catch-up.
+
+```sql
+SELECT table, partition_id, count() AS parts, sum(bytes_on_disk) AS bytes
+FROM system.parts
+WHERE database = currentDatabase() AND active
+  AND table IN ('llm_calls', 'retrievals')
+  AND rows > 0 AND delete_ttl_info_min = toDateTime(0)
+GROUP BY table, partition_id
+ORDER BY partition_id, table;
+```
+
+Process one table and one listed partition at a time. Replace the example partition
+ID with the value from the query. Include newer partitions in the catch-up so their
+pre-upgrade parts can also expire on schedule. Wait for one command to finish before
+starting the next, and rerun the inventory when done.
+
+```sql
+ALTER TABLE llm_calls MATERIALIZE TTL IN PARTITION ID '20260901'
+  SETTINGS mutations_sync = 1;
+```
+
+If the client disconnects or times out, check `system.mutations` in the same database
+for the pending command and its `latest_fail_reason` before retrying. Use the same
+procedure for Helm and Compose installations.
+
+**MinIO.** The Helm setup job and Compose `minio-init` replace the original
+tag-only rule if present. The replacement rule requires both the key prefix `2`
+and the `helix-retention=span-payload` tag. Span payload keys start with the year
+(`2026/12/26/<span_id>.bin`). A matching object is eligible 90 days after upload
+and is deleted asynchronously by MinIO. The rule cannot match `artifacts/` or
+untagged objects. If a previous setup installed the tag-only rule, run the updated
+job before relying on this protection. Use `mc ilm rule ls` to review any separate
+operator-managed rules.
+
+`mc ilm rule add` and `rm` read and replace the bucket's entire lifecycle
+configuration, and S3 has no conditional write for it. The setup job makes no
+lifecycle write when the correct rule is in place. It writes once on a new bucket and
+twice when it replaces the tag-only rule. An edit by anyone else between the read
+and the write of one of those commands is lost, and a setup write can be lost the
+same way. Do not run Helm upgrades, Compose initialization or manual lifecycle edits
+on the same bucket at the same time. Check `mc ilm rule ls` afterwards if they overlapped.
+
 ### Upgrading to the hardened chart (S4.2-S4.5b, S1.6)
 
 Read this before you run `helm upgrade` on a release installed before this change.

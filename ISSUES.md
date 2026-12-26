@@ -1429,18 +1429,49 @@
 
 ## Third-party bugs / traps
 
-### MinIO adds a duplicate lifecycle rule on every repeated add
+### A tag-only MinIO rule can expire model artifacts
 
 - **Date / session:** 2026-12-26, Codex (S5.4a)
-- **Symptom:** Two identical `mc ilm rule add` invocations returned different rule IDs.
-  The worker's S3 user also needs tagging permission for an inline tagged upload.
-- **Root cause:** The pinned client generates IDs for every add. S3 authorizes the
-  object write and its tagging separately.
-- **Fix:** Read the rules before setup, add only the missing span rule, and scope
-  `s3:PutObjectTagging` to dated span keys. Existing lifecycle rules stay in place.
-- **Guard:** Local verification with the pinned images ran setup twice, then used the
-  scoped user for a tagged span upload, an untagged artifact upload and a rejected attempt
-  to tag that artifact.
+- **Symptom:** A tagged object could expire under `artifacts/`. Repeated identical
+  `mc ilm rule add` commands generated different rule IDs. The worker's S3 user also
+  needs tagging permission for an inline tagged upload.
+- **Root cause:** A tag-only lifecycle filter applies across the bucket. The client
+  assigns a new ID for each add and replaces the full configuration for each edit.
+  S3 authorizes the object write and its tagging separately.
+- **Fix:** The shared setup script replaces the legacy rule with one rule that requires
+  both the key prefix `2` (dated span keys start with the year) and the span tag. It
+  makes no write on repeat setup. The upgrade guide says lifecycle writers must not
+  overlap on a bucket. The app policy scopes `s3:PutObjectTagging` to dated span keys.
+- **Guard:** `infra/helm/ci/check-span-lifecycle.sh` runs in the `compose-auth` job on
+  the pinned images. It checks expiration headers for tagged dated payloads, tagged
+  artifacts, untagged dated blobs and an unrelated operator rule. It also rejects any
+  lifecycle write on a second setup.
+
+### A ClickHouse TTL added at startup can leave old parts behind and reset overrides
+
+- **Date / session:** 2026-12-26, Codex (S5.4a review)
+- **Symptom:** Old parts can stay past 90 days. A collector restart reset operator TTLs to 90 days.
+- **Root cause:** The startup ALTER deliberately suppresses the materialization mutation.
+  It previously ran even when the table already had a TTL.
+- **Fix:** Read the existing table TTL before applying the default. The upgrade guide
+  documents explicit catch-up, one daily partition at a time, for pre-upgrade parts.
+  It also says that an ordinary merge of pre-upgrade parts deletes their expired rows.
+- **Guard:** ClickHouse integration covers a longer TTL across restarts, startup
+  without metadata for old parts, and one-partition materialization.
+
+### Worker retention needs to coordinate with incoming task claims
+
+- **Date / session:** 2026-12-26, Codex (S5.4a review)
+- **Symptom:** The old task-table lock delayed unrelated writes. A later claim could
+  still reference a worker already deleted by the janitor.
+- **Root cause:** Task writers have no worker constraint on the initial lease schema.
+  A table lock can order the writes but cannot validate the reference after deletion.
+- **Fix:** Lock bounded sets of worker rows, skip locked rows and recheck references
+  before deleting. On a lease schema, enable worker pruning only when an immediate,
+  validated foreign key guards `tasks.claimed_by`. Otherwise the pass deletes no
+  worker and the orchestrator logs a warning.
+- **Guard:** Postgres integration holds a claim transaction open through the janitor
+  run, checks rejection of a pruned owner and covers a lease schema without the FK.
 
 ### Default embedder fails to load on transformers 5 (5.17 and later)
 
