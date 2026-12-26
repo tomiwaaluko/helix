@@ -554,6 +554,8 @@ async def _run(
         tls_ca_file=grpc_tls_ca_file,
         ack_wait_s=float(os.environ.get("HELIX_NATS_ACK_WAIT_S", "30")),
         max_deliver=int(os.environ.get("HELIX_NATS_MAX_DELIVER", "5")),
+        # Opt-in: a worker that claims cannot start a task while the orchestrator is down.
+        task_leases=os.environ.get("HELIX_WORKER_TASK_LEASES", "").lower() in ("1", "true", "yes"),
     ) as engine:
         engine.register_workflow("deep_research", handle_deep_research)
         engine.register_workflow("finetune_job", handle_finetune_job, at_most_once=True)

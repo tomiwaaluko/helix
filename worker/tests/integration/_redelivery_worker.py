@@ -37,6 +37,7 @@ async def main(
         pool=pool,
         redis=get_redis(os.environ.get("REDIS_URL")),
         ack_wait_s=float(ack_wait_s),
+        task_leases=os.environ.get("HELIX_WORKER_TASK_LEASES") == "1",
     ) as engine:
         engine.register_workflow(workflow_name, workflow, at_most_once=once == "once")
         await engine.run()

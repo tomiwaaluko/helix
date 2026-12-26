@@ -146,12 +146,18 @@ async def _engine(
             await asyncio.gather(run, return_exceptions=True)
 
 
-def _spawn(url: str, pool: str, mode: str, log: Path, *extra: str) -> subprocess.Popen[bytes]:
+def _spawn(
+    url: str, pool: str, mode: str, log: Path, *extra: str, leases: bool = False
+) -> subprocess.Popen[bytes]:
     worker_dir = str(_WORKER.parents[2])
     with log.open("wb") as out:
         return subprocess.Popen(
             [sys.executable, str(_WORKER), url, pool, mode, *extra],
-            env={**os.environ, "PYTHONPATH": worker_dir},
+            env={
+                **os.environ,
+                "PYTHONPATH": worker_dir,
+                "HELIX_WORKER_TASK_LEASES": "1" if leases else "",
+            },
             cwd=worker_dir,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -202,7 +208,7 @@ async def test_a_killed_worker_loses_its_lease(pool: str, tmp_path: Path) -> Non
             base_url=http_url,
             headers={"Authorization": f"Bearer {os.environ.get('HELIX_API_TOKEN', 'dev-token')}"},
         ) as http:
-            procs.append(_spawn(grpc_url, pool, "slow", logs[0], "", "3", pool))
+            procs.append(_spawn(grpc_url, pool, "slow", logs[0], "", "3", pool, leases=True))
             response = await http.post("/api/v1/runs", json={"workflow_name": pool, "input": {}})
             assert response.status_code == 201, response.text
             run_id = response.json()["id"]
@@ -218,9 +224,11 @@ async def test_a_killed_worker_loses_its_lease(pool: str, tmp_path: Path) -> Non
             assert task["status"] == "running"
             procs[0].kill()
             procs[0].wait()
-            procs.append(_spawn(grpc_url, pool, "fast", logs[1], "", "3", pool))
+            procs.append(_spawn(grpc_url, pool, "fast", logs[1], "", "3", pool, leases=True))
 
-            deadline = time.monotonic() + 60
+            deadline = (
+                time.monotonic() + 90
+            )  # one lease (30 s), one sweep tick (10 s), then attempt 2
             while run["status"] in ("pending", "running"):
                 assert time.monotonic() < deadline, "lease recovery timed out"
                 await asyncio.sleep(0.25)

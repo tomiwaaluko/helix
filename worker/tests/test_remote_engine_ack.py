@@ -50,19 +50,32 @@ class FakeStub:
         self.attempts: list[types_pb2.TaskResult] = []
         self.results: list[types_pb2.TaskResult] = []
         self.claims: list[orchestrator_pb2.ClaimTaskRequest] = []
+        self.claim_errors: list[grpc.StatusCode] = []  # raised first, one per call
         self.lease_disposition: str | grpc.StatusCode = grpc.StatusCode.UNIMPLEMENTED
+        self.registrations = 0
+        self.checkpoints: list[orchestrator_pb2.CheckpointRequest] = []
+
+    async def RegisterWorker(
+        self, request: orchestrator_pb2.RegisterWorkerRequest, **_: Any
+    ) -> orchestrator_pb2.RegisterWorkerResponse:
+        await asyncio.sleep(0)  # let a concurrent caller reach the registration lock
+        self.registrations += 1
+        return orchestrator_pb2.RegisterWorkerResponse(worker_id=f"worker-{self.registrations + 1}")
+
+    async def Checkpoint(
+        self, request: orchestrator_pb2.CheckpointRequest, **_: Any
+    ) -> orchestrator_pb2.CheckpointResponse:
+        self.checkpoints.append(request)
+        return orchestrator_pb2.CheckpointResponse()
 
     async def ClaimTask(
         self, request: orchestrator_pb2.ClaimTaskRequest, **_: Any
     ) -> orchestrator_pb2.ClaimTaskResponse:
         self.claims.append(request)
-        if isinstance(self.lease_disposition, grpc.StatusCode):
-            raise grpc.aio.AioRpcError(
-                self.lease_disposition, grpc.aio.Metadata(), grpc.aio.Metadata()
-            )
-        return orchestrator_pb2.ClaimTaskResponse(
-            disposition=self.lease_disposition, lease_seconds=30
-        )
+        code = self.claim_errors.pop(0) if self.claim_errors else self.lease_disposition
+        if isinstance(code, grpc.StatusCode):
+            raise grpc.aio.AioRpcError(code, grpc.aio.Metadata(), grpc.aio.Metadata())
+        return orchestrator_pb2.ClaimTaskResponse(disposition=code, lease_seconds=30)
 
     async def CompleteTask(
         self, request: orchestrator_pb2.CompleteTaskRequest, **_: Any
@@ -129,7 +142,7 @@ async def test_acks_only_after_the_report_succeeds() -> None:
     assert h.events == ["handler", "reported", "ack"]
     assert h.stub.results[0].status == "succeeded"
     assert h.redis.store[_KEY] == b"done"
-    assert h.stub.claims[0].task_id == "task-1"
+    assert not h.stub.claims  # task leases are opt-in
 
 
 @pytest.mark.parametrize(
@@ -139,7 +152,7 @@ async def test_acks_only_after_the_report_succeeds() -> None:
 async def test_lease_rejections_skip_the_handler(
     disposition: str | grpc.StatusCode, settlement: str
 ) -> None:
-    h = Harness(at_most_once=True)
+    h = Harness(at_most_once=True, task_leases=True, claim_retry_delays=())
     h.stub.lease_disposition = disposition
     msg = h.msg()
     await h.engine._process(msg)
@@ -159,7 +172,7 @@ async def test_leased_attempt_survives_duplicate_delivery_and_reports_refs_in_he
         await release.wait()
         return {"answer": "ok"}
 
-    h = Harness(handler, at_most_once=True)
+    h = Harness(handler, at_most_once=True, task_leases=True)
     h.stub.lease_disposition = "granted"
     delivery = asyncio.create_task(h.engine._process(h.msg()))
     try:
