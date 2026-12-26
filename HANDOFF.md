@@ -5,6 +5,34 @@
 
 ---
 
+## 2026-12-25 19:34 -0500 — Codex → next session (S5.2a)
+
+**Task plan position:** S5.2a is implemented on top of the S5.4c merge (#43).
+
+**Shipped:** Inline completion and replay use the committed task status and JSONB.
+The orchestrator retries overdue finetune and embedding projections in bounded
+batches, follows the existing transaction lock order, and joins the loop at shutdown.
+
+**Verification:** `make fmt`, Go unit tests, integration-tagged Go vet, holdout
+integrity, web lint/typecheck, and 127 web tests passed. Windows Make rejected
+the POSIX environment assignment in `make lint`, and Python 3.12 lacks pytest
+for `make test`. The Postgres tests compiled and skipped locally because the
+Docker Desktop Linux engine was unavailable.
+
+**Next:** Review the focused PR and confirm the Postgres 15 CI results before
+landing S5.2a. S5.2b follows.
+
+**Open questions:** None. The two-second replay timeout per job lets a
+contended candidate wait for another pass while the cursor continues.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+bf2e84b Replay finetune job projections from committed task results
+On branch t3/s5-2a-replay-finalizer
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 19:27 -0500 - Codex CLI to next session (S5 merge)
 
 The S5 plan merged in `40699dc` (#30). Brought it into #43 and kept both

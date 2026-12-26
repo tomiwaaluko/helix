@@ -1,5 +1,7 @@
 ## Unreleased
 
+- The orchestrator retries overdue finetune and embedding job updates from committed task results after a failed inline finalization (S5.2a).
+
 - Removed the unused NATS completion subscriber. Workers report results through gRPC `CompleteTask`.
 - Documented the approved S5 plan for durable dispatch, task leases, cancellation and retention.
 

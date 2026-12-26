@@ -1052,6 +1052,14 @@
 
 ## Environment & tooling
 
+### Windows worktree cannot reach the Docker Desktop Linux engine
+
+- **Date / session:** 2026-12-25, Codex (S5.2a)
+- **Symptom:** `docker info` cannot open the `dockerDesktopLinuxEngine` named pipe. Port 5432 also has no local listener.
+- **Root cause:** The Docker Desktop Linux engine is unavailable in this session.
+- **Fix:** Compile the integration tests locally and run them in the Postgres CI job.
+- **Guard:** The CI `store` job starts Postgres 15 and runs `make test-store`.
+
 ### MinIO images are gone from Docker Hub
 
 - **Date / session:** 2026-12-24, Devin (T3 Code)
