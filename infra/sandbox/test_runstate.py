@@ -238,6 +238,7 @@ def test_pinned_env_forces_one_endpoint_and_drops_overrides():
         "DOCKER_CERT_PATH": "/c",
         "COMPOSE_FILE": "x.yml",
         "HELIX_PG_PASSWORD": "stale",
+        "HELIX_TASKS_MAX_BYTES": "512",
         "SANDBOX_EDGE_LISTEN": "0.0.0.0",
     }
     assert runstate.pinned_env(env, LOCAL_ENDPOINT) == {

@@ -167,6 +167,10 @@ make collector
 make worker
 ```
 
+The orchestrator defaults to a 1 GiB cap for the JetStream task stream. Override it with
+`make orchestrator HELIX_TASKS_MAX_BYTES=2147483648`. See the upgrade procedure before applying
+limits to an existing dev stack. [Task stream upgrade](infra/helm/README.md#s54b-task-stream-upgrade)
+
 ---
 
 ## Commands reference

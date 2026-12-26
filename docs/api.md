@@ -96,7 +96,11 @@ and `Checkpoint` by attempt and owner. The mode controls only `ClaimTask`, renew
 3. After all workers claim and any legacy work in progress has drained, roll orchestrators
    to `enforce`, which adds the sweep. `claim` and `enforce` replicas of this release can run
    side by side during the roll, because both fence.
-4. Before rollback, drain active claimed work, turn the worker setting off, set `off` and let
+4. Before leaving `enforce`, for a rollback or a return to `claim` or `off`, stop new
+   submissions and wait until no task is `ready` or `running`. Leaving `enforce` stops the
+   sweeper, and a `ready` task whose message the stream already evicted has no other way back:
+   it has no unpublished outbox row and nobody has claimed it. Restoring `enforce` recovers it.
+   Then drain active claimed work, turn the worker setting off, set `off` and let
    the relay drain unpublished outbox rows before downgrading. `off` is the default and leaves
    the outbox relay enabled. It still fences: a task left claimed accepts only its owner's
    result and stays `running` until an `enforce` replica sweeps it.
@@ -110,6 +114,25 @@ the most recent execution retry. Unclaimed deliveries consume only the redispatc
 A task that exhausts either budget becomes `dead`, the run becomes `failed`, and the
 dead-letter row records `lease_expired` or `never_claimed`. The projection reconciler
 then fails any linked finetune and embedding jobs still in flight.
+
+#### Task stream limits
+
+`HELIX_TASKS` uses Limits retention, oldest-first eviction, file storage, one replica, and a
+two-minute publish deduplication window. With `HELIX_TASK_LEASES=enforce`, orchestrator startup
+sets a seven-day maximum age and a 1 GiB default byte cap. Set `HELIX_TASKS_MAX_BYTES` to a
+positive integer in bytes to change the cap. In `off` (the default) and `claim`, startup removes
+both limits because recovery of evicted dispatches requires enforcement. Keep the mode and cap
+consistent across replicas. The last successful startup determines the shared stream settings.
+
+Either limit can remove an undelivered or unacknowledged message. JetStream can acknowledge a
+publish and immediately evict the message if it alone exceeds the cap. Size the cap
+above the largest stored dispatch, including NATS headers and storage overhead. In enforce
+mode, the recovery rules above apply even after the broker has removed the original message.
+The stream does not distinguish retries from new work, so while the backlog exceeds the
+cap, a republished dispatch can evict another one, including an earlier retry. The sweeper
+handles at most 100 tasks of each kind every 10 seconds, and a task that keeps losing this race
+ends as `never_claimed`. A running task can still renew its lease and complete through gRPC. A ready task needs an
+outbox row for automatic redispatch. [Upgrade procedure](../infra/helm/README.md#s54b-task-stream-upgrade)
 
 ### EvalRunner service
 

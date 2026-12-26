@@ -268,19 +268,24 @@ the production ClickHouse TTLs, then removes them before loading the pinned tele
 
 ### S5.4b — `HELIX_TASKS` limits (event-bus config, not message shape)
 
-Replace the create-or-ignore at `nats.go:54-61` with create-then-`UpdateStream`:
-`Retention=Limits`, `MaxAge=7d`, `MaxBytes=$HELIX_TASKS_MAX_BYTES` (default 1 GiB),
-`Discard=Old`, `Duplicates=2m`, `Storage=File`, `Replicas=1` (Helm NATS is one replica,
-`infra/helm/helix/templates/nats-statefulset.yaml:10`). Ship **after S5.2c**: a message dropped by
-the limits is then re-dispatched by the sweeper instead of lost. Old orchestrators do not undo it
-(their `AddStream` is a no-op on an existing stream). Tests: stream config after start equals the
-spec; restart with changed env updates it.
+Orchestrator startup creates the stream or updates it in place with `Retention=Limits`,
+`Discard=Old`, `Duplicates=2m`, `Storage=File`, and `Replicas=1`. With
+`HELIX_TASK_LEASES=enforce`, startup sets `MaxAge=7d` and `MaxBytes=$HELIX_TASKS_MAX_BYTES`
+(default 1 GiB). In `off` (the default) and `claim`, startup clears both limits because
+those modes cannot recover evicted deliveries. When replicas disagree on mode or cap, the
+last successful startup determines the shared stream settings. Complete the S5.2c lease rollout
+before enabling limits on an existing deployment.
+
+The NATS 2.10 integration test checks all modes, stream identity, retention of acked and pending
+messages, durable ACK position, eviction at capacity, and retention after switching back to
+`off`. The Postgres and NATS recovery test ages out live deliveries on a dedicated disposable
+broker (`HELIX_TEST_NATS_EXPIRY_URL`) and verifies lease and outbox recovery.
+See the [stream upgrade procedure](../infra/helm/README.md#s54b-task-stream-upgrade).
 
 ### S5.4c — remove `SubscribeCompletions` (no sign-off needed)
 
-Delete `nats.go:81-115` and the constants at `:26-27`; fix `docs/data-model.md:462-477` and
-`docs/PROJECT.md:224`, `:402` to say completions go through gRPC `CompleteTask`. Nothing publishes
-or calls it. Can ship any time.
+Implemented before S5.4b. The subscriber and subject constants were removed. Workers report
+results through gRPC `CompleteTask`.
 
 ## 5. Smaller deferred items: mostly already on disk
 
@@ -301,7 +306,7 @@ or calls it. Can ship any time.
 | D5 | Unclaimed `ready` policy | Republish after 15 min, `dead` after 3 republishes |
 | D6 | Cancel vs alias swap | Accept the window after the pre-swap heartbeat response until Qdrant commits the swap |
 | D7 | Retention | 90 d for `llm_calls`/`retrievals`/span blobs; keep `eval_events`, `runs`, `tasks`, promoted artifacts; 7 d for checkpoints, outbox, dead workers |
-| D8 | Stream retention: Limits + MaxAge/MaxBytes, or WorkQueue | Limits: in-place update. WorkQueue would need a drain and stream recreate (server rule, verify on nats 2.10) |
+| D8 | Stream retention: Limits + MaxAge/MaxBytes, or WorkQueue | Limits with an in-place update. NATS 2.10 rejects switching to WorkQueue on an existing stream. |
 | D9 | Ship order | S5.4c, S5.2a → S5.2b → S5.2c → S5.3 → S5.4b; S5.4a and §5 any time |
 
 Docs to update per slice: `docs/api.md`, `docs/data-model.md`, `docs/architecture.md:93`, `:209`

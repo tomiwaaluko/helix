@@ -90,9 +90,14 @@ async def js() -> AsyncIterator[Any]:
     nc = await nats.connect(NATS_URL)
     context = nc.jetstream()
     # Same stream as internal/dispatch/nats.go; the orchestrator creates it in production.
-    await context.add_stream(name=STREAM, subjects=["helix.tasks.dispatch.*"])
-    yield context
-    await nc.close()
+    try:
+        try:
+            await context.stream_info(STREAM)
+        except NotFoundError:
+            await context.add_stream(name=STREAM, subjects=["helix.tasks.dispatch.*"])
+        yield context
+    finally:
+        await nc.close()
 
 
 @pytest.fixture

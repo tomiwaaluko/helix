@@ -5,6 +5,101 @@
 
 ---
 
+## 2026-12-26 11:22 -05:00 — Claude Code → next session (PR #51 second review)
+
+**Task plan position:** S5.4b, PR #51, last step of the S5 plan.
+
+**Shipped:** The orchestrator binds its listeners and opens the finetune store before it
+configures `HELIX_TASKS`, so a replica that fails to start applies no limits. Docs cover the
+wait needed before leaving `enforce`, retry eviction under a backlog larger than the cap, and
+the legacy finetune rerun.
+
+**Verification:** `gofmt`, `go build ./...`, `go vet ./cmd/...` and the collector, orchestrator
+and dispatch unit tests passed. Integration suites are left to hosted CI.
+
+**Next:** Green CI and Codex review on the new head, then merge.
+
+**Open questions and gotchas:** Stream limits apply only with `HELIX_TASK_LEASES=enforce`. The
+default is `off`, which leaves the stream unbounded. Changing the default is the maintainer's call.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+bc44443 Configure task stream limits only after startup can succeed
+HEAD detached from fa00b0f
+nothing to commit, working tree clean
+```
+
+---
+
+## 2026-12-26 11:05 -05:00 — Codex CLI → next session (PR #51 review fixes)
+
+**Task plan position:** S5.4b review fixes are complete on the PR branch, based on `28158df`.
+
+**Shipped:** Startup gates both `HELIX_TASKS` limits on lease enforcement and clears existing
+limits in `off` or `claim`. The forced-expiry test requires a dedicated disposable broker.
+Startup errors identify the cap setting, the upgrade docs cover quota checks and mixed-replica
+behavior, the sandbox honors its run env file, and the redelivery fixture reuses existing streams.
+
+**Verification:** `gofmt`, `go vet`, Go unit and integration suites, Ruff, and all seven worker
+redelivery tests passed. A live enforce-to-off restart retained dispatches above the former cap.
+Helm lint, rendering, NATS permissions with Compose and rendered Helm credentials, and sandbox
+static and Compose precedence checks passed. Sandbox pytest had 1,026 passes and 28 skips on
+Windows. The four Unix shell tests that failed there passed in Linux Python 3.12.
+
+**Next:** Review the updated PR and its hosted checks. Follow the Helm upgrade steps when
+rolling out stream limits.
+
+**Open questions and gotchas:** A Kubernetes rollout and the live demo-pack rehearsal were
+outside local verification. The last successful startup sets the shared stream limits, so use
+the same mode and cap on all orchestrator replicas.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+c3f62f7 Gate task stream limits on lease enforcement
+HEAD detached from 28158df
+nothing to commit, working tree clean
+```
+
+---
+
+## 2026-12-26 10:42 -05:00 — Codex CLI → next session (S5.4b task stream limits)
+
+**Task plan position:** S5.4b is implemented on `t3/s5-4b-stream-limits`, based on the S5.3
+merge `b5a620f`. S5.4c was already in master.
+
+**Shipped:** Orchestrator startup creates or updates `HELIX_TASKS` in place with a seven-day
+age limit and a configurable byte cap. The local Make target, sandbox Compose and Helm expose
+the 1 GiB default and support overrides.
+
+**Verification:** Go formatting, vet, unit tests and the Go integration suite passed with
+disposable NATS 2.10.29, Postgres 15 and ClickHouse 24.3. The Linux test container also passed
+vet, unit tests and repeat runs of the stream upgrade, lease and outbox tests. NATS accepted the
+update with both the Compose and rendered Helm orchestrator credentials and denied it for
+workers. Helm lint and the Make, Compose and Helm default and override checks passed.
+
+**Next:** Review the PR against master. For an existing deployment, complete the documented
+lease-enforcement rollout and drain queued tasks from before the outbox migration before
+applying the limits.
+
+**Open questions and gotchas:** A resize can evict live deliveries. Even an oversized publish
+can receive an ACK before immediate eviction. With enforcement, ready tasks with outbox rows
+and abandoned leases recover subject to their budgets. A Kubernetes rollout was not exercised.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+7309e2b Bound the HELIX_TASKS JetStream stream in place (S5.4b)
+On branch t3/s5-4b-stream-limits
+Your branch is ahead of 'origin/master' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-26 10:17 -05:00 — Claude Code → next session (PR #50 pre-swap heartbeat retry)
 
 **Task plan position:** S5.3 is PR #50, open. S5.4b is not started.

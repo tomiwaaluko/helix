@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/nats-io/nats.go"
+	"github.com/tomiwaaluko/helix/internal/config"
 )
 
 func TestConnectOptions_ReconnectForever(t *testing.T) {
@@ -20,7 +21,7 @@ func TestConnectOptions_ReconnectForever(t *testing.T) {
 }
 
 func TestNewClient_ErrorRedactsPassword(t *testing.T) {
-	_, err := NewClient("nats://worker:s3cret@127.0.0.1:1")
+	_, err := NewClient("nats://worker:s3cret@127.0.0.1:1", config.DefaultTasksMaxBytes, false)
 	if err == nil {
 		t.Fatal("NewClient to a closed port succeeded")
 	}

@@ -25,6 +25,24 @@
 
 ## Local sandbox
 
+### A shell byte cap overrode the sandbox run env file
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** A launcher with `HELIX_TASKS_MAX_BYTES` set rendered that value even when
+  the sandbox run env file specified a different one.
+- **Root cause:** Compose prefers the inherited environment to `--env-file`, and the cap
+  was missing from the sandbox environment scrubber.
+- **Fix:** Drop the inherited cap along with the other Compose inputs.
+- **Guard:** `test_pinned_env_forces_one_endpoint_and_drops_overrides`.
+
+### Inline Linux test scripts lost their quotes in Windows PowerShell
+
+- **Date / session:** 2026-12-26, Codex CLI (S5.4b)
+- **Symptom:** Docker's `sh -c` test runner exited with a syntax error near a command substitution.
+- **Root cause:** Windows PowerShell's native argument handling split the multiline command
+  containing shell quotes.
+- **Fix:** Bind-mount an LF-terminated script and run it as a file inside the test container.
+
 ### Postgres appeared ready before its TCP listener started
 
 - **Date / session:** 2026-12-26, Codex (S5.4a)
@@ -573,6 +591,18 @@
 
 ## Task dispatch
 
+### Stream limits stranded tasks when lease enforcement was disabled
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** A live dispatch can expire or be evicted after its outbox row is published.
+  In `off` and `claim`, the task then has no path to redispatch from the outbox.
+- **Root cause:** Startup applied broker limits in every lease mode, while only `enforce`
+  starts the sweeper that recovers evicted dispatches.
+- **Fix:** Gate both limits on enforcement and clear previously applied limits otherwise.
+- **Guard:** `TestTaskStreamLimits` checks the three modes and reads retained dispatches after
+  a restart in `off`. The expiry recovery test uses a dedicated disposable broker because
+  forcing a short age limit on a shared broker would also expire unrelated messages.
+
 ### A `claim` replica accepted a result that an `enforce` replica had superseded
 
 - **Date / session:** 2026-12-26, Devin (review of PR #48)
@@ -664,6 +694,17 @@
   The JetStream integration test verifies relay recovery after a broker failure and a lost acknowledgment.
 
 ## Worker
+
+### Redelivery tests tried to recreate the orchestrator's stream
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** The worker NATS integration fixture failed with `stream name already in use
+  with a different configuration`.
+- **Root cause:** The real orchestrator created the stream with limits, and the fixture
+  tried to create it again using the broker defaults.
+- **Fix:** Look up the stream and create it only when NATS reports that it is missing.
+- **Guard:** `worker-nats-integration` runs the redelivery tests with an enforce-mode
+  orchestrator on the same broker.
 
 ### Promotion could pass a cancellation when the claim RPC was disabled
 
@@ -871,9 +912,8 @@
   recreates the push consumer `worker-{pool}` and replays the pool's whole history. Drain, stop and
   purge the pool's subject first (`infra/helm/README.md`). The Helm worker Deployments use `Recreate`.
 - **Open limit:** deleting `worker-{pool}-pull` on a live stream re-creates it with
-  `DeliverPolicy.ALL` and replays the pool's history, `finetune_job` included (the "done" claim
-  lasts 10 minutes). A fix needs orchestrator-side state or different stream retention
-  (WorkQueue cannot be applied to an existing stream).
+  `DeliverPolicy.ALL` and replays retained history. With worker claims and lease enforcement,
+  the orchestrator supersedes deliveries for finished tasks. See the S5.4b limits entry below.
 - **Guard:** `worker/tests/test_remote_engine_ack.py`; `tests/integration/test_redelivery.py`
   (CI job `worker-nats-integration`).
 - **Watch for:** a task stuck `running`: `max_deliver` used up, an abandoned `finetune_job`
@@ -882,6 +922,24 @@
   recreates the legacy consumer, which the next new worker deletes again.
   On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
   `localhost` can exceed the client's 2s connect timeout.
+
+### JetStream can acknowledge a dispatch it immediately evicts
+
+- **Date / session:** 2026-12-26, Codex CLI (S5.4b)
+- **Symptom:** On NATS 2.10, a publish larger than the stream byte cap got a publish ACK, then
+  reading that sequence returned message not found. An in-place update from Limits to WorkQueue
+  also failed with `stream configuration update can not change retention policy to/from workqueue`.
+- **Root cause:** `DiscardOld` evicts oldest messages to enforce `MaxBytes`. A message that
+  cannot fit by itself can evict the entire backlog and then be evicted too. NATS 2.10 also
+  forbids changing an existing stream to or from WorkQueue retention.
+- **Fix:** S5.4b retains Limits and updates the stream in place. Size the cap for the largest
+  stored dispatch and the expected backlog. The lease sweeper recovers evicted or expired
+  deliveries through the outbox, subject to the task's budgets. Drain queued work from before
+  the outbox migration before applying limits.
+- **Guard:** `TestTaskStreamLimits` and `TestTaskLeaseRecoversExpiredJetStreamMessages`.
+- **Watch for:** rising redispatches or `never_claimed` dead-letter rows while the task stream
+  is at its byte cap.
+
 ## Worker image
 
 ### A strict checkpoint load kept the base model's input limit, so long inputs embedded differently

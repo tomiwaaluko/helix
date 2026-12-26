@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
@@ -37,8 +38,8 @@ type Client struct {
 }
 
 // NewClient connects to NATS, obtains a JetStream context, and ensures the
-// HELIX_TASKS stream exists.
-func NewClient(natsURL string) (*Client, error) {
+// HELIX_TASKS stream applies limits only when lease enforcement can recover evicted deliveries.
+func NewClient(natsURL string, maxBytes int64, enforceLeases bool) (*Client, error) {
 	conn, err := nats.Connect(natsURL, connectOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("dispatch: connect to NATS: %w", redact.URLError(err, natsURL))
@@ -50,13 +51,32 @@ func NewClient(natsURL string) (*Client, error) {
 		return nil, fmt.Errorf("dispatch: get JetStream context: %w", err)
 	}
 
-	_, err = js.AddStream(&nats.StreamConfig{
-		Name:     streamName,
-		Subjects: []string{streamSubjects},
-	})
-	if err != nil && !errors.Is(err, nats.ErrStreamNameAlreadyInUse) {
+	cfg := &nats.StreamConfig{
+		Name:       streamName,
+		Subjects:   []string{streamSubjects},
+		Retention:  nats.LimitsPolicy,
+		MaxBytes:   -1,
+		Discard:    nats.DiscardOld,
+		Duplicates: 2 * time.Minute,
+		Storage:    nats.FileStorage,
+		Replicas:   1,
+	}
+	if enforceLeases {
+		cfg.MaxAge = 7 * 24 * time.Hour
+		cfg.MaxBytes = maxBytes
+	}
+	// Create is idempotent for a matching stream. Update different limits in place
+	// so the existing stream and durable consumers keep their positions.
+	_, err = js.AddStream(cfg)
+	if errors.Is(err, nats.ErrStreamNameAlreadyInUse) {
+		_, err = js.UpdateStream(cfg)
+	}
+	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("dispatch: ensure stream %q: %w", streamName, err)
+		if enforceLeases {
+			return nil, fmt.Errorf("dispatch: configure stream %q with HELIX_TASKS_MAX_BYTES=%d: %w", streamName, maxBytes, err)
+		}
+		return nil, fmt.Errorf("dispatch: configure stream %q: %w", streamName, err)
 	}
 
 	return &Client{conn: conn, js: js}, nil

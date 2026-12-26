@@ -41,6 +41,8 @@ spec:
               value: {{ .Values.orchestrator.taskLeases | quote }}
             - name: HELIX_REDISPATCH_AFTER
               value: {{ .Values.orchestrator.redispatchAfter | quote }}
+            - name: HELIX_TASKS_MAX_BYTES
+              value: {{ .Values.orchestrator.tasksMaxBytes | quote }}
             # Pods must listen on the pod interface or the ClusterIP Service
             # cannot reach them; the binary default is 127.0.0.1.
             - name: BIND_ADDR

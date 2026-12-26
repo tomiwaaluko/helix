@@ -129,6 +129,7 @@ services:
     environment:
       DATABASE_URL: postgres://helix:${HELIX_PG_PASSWORD:?set HELIX_PG_PASSWORD in the sandbox env file}@postgres:5432/helix?sslmode=disable
       NATS_URL: nats://${HELIX_NATS_TOKEN:?set HELIX_NATS_TOKEN in the sandbox env file}@nats:4222
+      HELIX_TASKS_MAX_BYTES: "${HELIX_TASKS_MAX_BYTES:-1073741824}"
       CLICKHOUSE_URL: clickhouse://helix:${HELIX_CH_PASSWORD:?set HELIX_CH_PASSWORD in the sandbox env file}@clickhouse:9000/default
       HELIX_API_TOKEN: ${HELIX_API_TOKEN:?set HELIX_API_TOKEN in the sandbox env file}
       BIND_ADDR: 127.0.0.1
