@@ -3,7 +3,37 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestLoadTaskLeases(t *testing.T) {
+	setBaseEnv(t)
+	for _, tc := range []struct {
+		mode, redispatch string
+		wantMode         string
+		wantDelay        time.Duration
+		wantError        string
+	}{
+		{wantMode: "off", wantDelay: 15 * time.Minute},
+		{mode: "claim", wantMode: "claim", wantDelay: 15 * time.Minute},
+		{mode: "enforce", redispatch: "20m", wantMode: "enforce", wantDelay: 20 * time.Minute},
+		{mode: "on", wantError: "HELIX_TASK_LEASES"},
+		{redispatch: "0s", wantError: "HELIX_REDISPATCH_AFTER"},
+		{redispatch: "15", wantError: "HELIX_REDISPATCH_AFTER"},
+	} {
+		t.Setenv("HELIX_TASK_LEASES", tc.mode)
+		t.Setenv("HELIX_REDISPATCH_AFTER", tc.redispatch)
+		cfg, err := Load()
+		if tc.wantError != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Errorf("Load(%q,%q) = %v, want error for %s", tc.mode, tc.redispatch, err, tc.wantError)
+			}
+		} else if err != nil || cfg.TaskLeases != tc.wantMode || cfg.RedispatchAfter != tc.wantDelay {
+			t.Errorf("Load(%q,%q) = %q, %s, %v; want %q, %s",
+				tc.mode, tc.redispatch, cfg.TaskLeases, cfg.RedispatchAfter, err, tc.wantMode, tc.wantDelay)
+		}
+	}
+}
 
 // BIND_ADDR decides which interface the gRPC and HTTP listeners bind; the
 // default must stay loopback so a bare `make orchestrator` is local-only.

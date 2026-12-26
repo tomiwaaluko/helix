@@ -154,11 +154,25 @@ jobs:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
+      # For the orchestrator that the lease recovery case runs against.
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: helix
+          POSTGRES_PASSWORD: helix
+          POSTGRES_DB: helix
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U helix" --health-interval 5s --health-timeout 5s --health-retries 10
     defaults:
       run:
         working-directory: worker
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -178,11 +192,36 @@ jobs:
           done
           docker logs nats
           exit 1
+      # A killed worker loses its lease only to a real sweeper. The orchestrator keeps
+      # running after this step and shares the broker with the other cases.
+      - name: Start orchestrator (enforce)
+        working-directory: .
+        run: |
+          go build -o bin/orchestrator ./cmd/orchestrator
+          nohup ./bin/orchestrator >orchestrator.log 2>&1 &
+          for _ in $(seq 30); do
+            curl -fsS http://127.0.0.1:8080/readyz && exit 0
+            sleep 1
+          done
+          cat orchestrator.log
+          exit 1
+        env:
+          DATABASE_URL: postgres://helix:helix@localhost:5432/helix?sslmode=disable
+          NATS_URL: nats://localhost:4222
+          HELIX_API_TOKEN: ci-api-token
+          HELIX_TASK_LEASES: enforce
+          HELIX_METRICS_ADDR: "off"
       - name: Redelivery tests
         run: pytest tests/integration/test_redelivery.py -v
         env:
           HELIX_NATS_INTEGRATION: "1"
+          HELIX_LEASES_INTEGRATION: "1"
+          HELIX_API_TOKEN: ci-api-token
           REDIS_URL: redis://localhost:6379/0
+      - name: Orchestrator log
+        if: ${{ failure() }}
+        working-directory: .
+        run: cat orchestrator.log
 
   web:
     runs-on: ubuntu-latest

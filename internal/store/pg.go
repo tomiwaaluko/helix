@@ -16,12 +16,13 @@ import (
 
 // postgresStore implements Store against a Postgres database via pgxpool.
 type postgresStore struct {
-	pool      *pgxpool.Pool
-	retention retentionLimits
+	pool              *pgxpool.Pool
+	enforceTaskLeases bool
+	retention         retentionLimits
 }
 
 // NewPostgresStore creates a new Postgres-backed Store using the given connection URL.
-func NewPostgresStore(ctx context.Context, databaseURL string) (Store, error) {
+func NewPostgresStore(ctx context.Context, databaseURL string, enforceTaskLeases bool) (*postgresStore, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("store: failed to create pgxpool: %w", err)
@@ -30,7 +31,11 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: failed to ping postgres: %w", err)
 	}
-	return &postgresStore{pool: pool, retention: retentionLimits{retentionTableBudget, retentionPassDeadline}}, nil
+	return &postgresStore{
+		pool:              pool,
+		enforceTaskLeases: enforceTaskLeases,
+		retention:         retentionLimits{retentionTableBudget, retentionPassDeadline},
+	}, nil
 }
 
 // queryer is the slice of pgxpool.Pool and pgx.Tx that the shared helpers need.
@@ -355,9 +360,19 @@ func (s *postgresStore) CancelRun(ctx context.Context, runID string) error {
 		return fmt.Errorf("store: lock tasks for run %q: %w", runID, err)
 	}
 
+	// A claim opened an attempt row for each running task. Close it before the claim is cleared.
+	if _, err = tx.Exec(ctx,
+		`UPDATE task_attempts a SET status = 'cancelled', finished_at = clock_timestamp()
+		 FROM tasks t WHERE t.run_id = $1 AND t.status = 'running'
+		   AND a.task_id = t.id AND a.attempt_number = t.attempt AND a.status = 'running'`,
+		runID,
+	); err != nil {
+		return fmt.Errorf("store: cancel attempts for run %q: %w", runID, err)
+	}
+
 	// Succeeded, failed and dead tasks keep their status and attempt history.
 	if _, err = tx.Exec(ctx,
-		`UPDATE tasks SET status = 'cancelled'
+		`UPDATE tasks SET status = 'cancelled', claimed_by = NULL, lease_expires_at = NULL
 		 WHERE run_id = $1 AND status IN ('pending','ready','running')`,
 		runID,
 	); err != nil {
@@ -422,18 +437,22 @@ func (s *postgresStore) RegisterWorker(ctx context.Context, pool string, capabil
 	return Worker{
 		ID:           workerID,
 		Pool:         pool,
-		LeaseSeconds: 30,
+		LeaseSeconds: TaskLeaseSeconds,
 	}, nil
 }
 
-// UpdateHeartbeat refreshes the last_heartbeat timestamp for a worker.
+// UpdateHeartbeat refreshes the last_heartbeat timestamp for a worker. It returns
+// ErrWorkerNotRegistered for a worker that never registered or was pruned.
 func (s *postgresStore) UpdateHeartbeat(ctx context.Context, workerID string) error {
-	_, err := s.pool.Exec(ctx,
+	tag, err := s.pool.Exec(ctx,
 		`UPDATE workers SET last_heartbeat = now() WHERE id = $1`,
 		workerID,
 	)
 	if err != nil {
 		return fmt.Errorf("store: update heartbeat for worker %q: %w", workerID, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrWorkerNotRegistered
 	}
 	return nil
 }
@@ -447,16 +466,32 @@ func (s *postgresStore) IsWorkerDraining(ctx context.Context, workerID string) (
 	).Scan(&status)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return false, fmt.Errorf("store: worker %q not found", workerID)
+			return false, ErrWorkerNotRegistered
 		}
 		return false, fmt.Errorf("store: check draining for worker %q: %w", workerID, err)
 	}
 	return status == "draining", nil
 }
 
+// taskAttemptMatches reports whether a worker's write is for the task's current attempt and,
+// when the task is claimed, comes from the claim's owner. It must run with the task locked.
+// The check does not depend on the lease mode: a replica in any mode can see an attempt that
+// an enforcing replica advanced, and an unclaimed task still takes a write for its current
+// dispatch number from a worker that does not claim.
+func taskAttemptMatches(ctx context.Context, tx pgx.Tx, taskID string, attempt int, workerID string) (bool, error) {
+	var matches bool
+	if err := tx.QueryRow(ctx, `
+		SELECT attempt = $2 AND (claimed_by IS NULL OR claimed_by::text = $3)
+		FROM tasks WHERE id = $1`, taskID, attempt, workerID).Scan(&matches); err != nil {
+		return false, fmt.Errorf("store: check task attempt: %w", err)
+	}
+	return matches, nil
+}
+
 // CompleteTask records a task attempt result, advances task/run status, and returns a disposition:
 // "accepted", or "superseded" when the task or its run already reached a terminal state (a late
-// result after a cancel, a duplicate delivery). A superseded result writes nothing.
+// result after a cancel, a duplicate delivery), when the result is for another attempt, or when
+// another worker holds the claim. A superseded result writes nothing.
 func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -471,8 +506,14 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 	if !live {
 		return "superseded", nil
 	}
+	matches, err := taskAttemptMatches(ctx, tx, result.TaskID, result.AttemptNumber, result.WorkerID)
+	if err != nil {
+		return "", err
+	}
+	if !matches {
+		return "superseded", nil
+	}
 
-	finishedAt := time.Now()
 	var errorJSON []byte
 	if result.Error != "" {
 		errorJSON, err = json.Marshal(map[string]string{"message": result.Error})
@@ -483,17 +524,20 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 
 	_, err = tx.Exec(ctx,
 		`INSERT INTO task_attempts (task_id, attempt_number, worker_id, status, finished_at, error, span_id)
-		 VALUES ($1, $2, $3, $4::task_status, $5, $6::jsonb, $7)
-		 ON CONFLICT (task_id, attempt_number) DO NOTHING`,
+		 VALUES ($1, $2, $3, $4::task_status, clock_timestamp(), $5::jsonb, $6)
+		 ON CONFLICT (task_id, attempt_number) DO UPDATE SET
+		   worker_id = EXCLUDED.worker_id, status = EXCLUDED.status, finished_at = EXCLUDED.finished_at,
+		   error = EXCLUDED.error, span_id = EXCLUDED.span_id`,
 		result.TaskID, result.AttemptNumber, result.WorkerID, result.Status,
-		finishedAt, errorJSON, result.SpanID,
+		errorJSON, result.SpanID,
 	)
 	if err != nil {
 		return "", fmt.Errorf("store: insert task_attempt: %w", err)
 	}
 
 	_, err = tx.Exec(ctx,
-		`UPDATE tasks SET status = $1::task_status, output = $2::jsonb, attempts = attempts + 1 WHERE id = $3`,
+		`UPDATE tasks SET status = $1::task_status, output = $2::jsonb, attempts = attempts + 1,
+		 claimed_by = NULL, lease_expires_at = NULL WHERE id = $3`,
 		result.Status, result.OutputJSON, result.TaskID,
 	)
 	if err != nil {
@@ -527,8 +571,9 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 }
 
 // UpsertCheckpoint saves a live task's state and projects linked job progress in one transaction.
-// For a terminal task or run it does nothing and returns nil.
-func (s *postgresStore) UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, state []byte) error {
+// It does nothing and returns nil for a terminal task or run, and for a checkpoint that fails
+// the same attempt and owner check as CompleteTask.
+func (s *postgresStore) UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, workerID string, state []byte) error {
 	var payload struct {
 		Phase  string          `json:"phase"`
 		Config json.RawMessage `json:"config"`
@@ -554,6 +599,10 @@ func (s *postgresStore) UpsertCheckpoint(ctx context.Context, taskID string, att
 	}
 	if !live {
 		return nil
+	}
+	matches, err := taskAttemptMatches(ctx, tx, taskID, attemptNumber, workerID)
+	if err != nil || !matches {
+		return err
 	}
 
 	if _, err = tx.Exec(ctx,

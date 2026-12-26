@@ -74,7 +74,7 @@ async def test_task_spans_share_the_run_trace_and_nest_under_the_workflow(
     spans: InMemorySpanExporter,
 ) -> None:
     engine = _engine(_workflow)
-    await engine._handle_envelope(_envelope(_TRACE_ID))
+    await engine._handle_envelope(_envelope(_TRACE_ID), "worker-1")
 
     finished = spans.get_finished_spans()
     by_name: dict[str, list[Any]] = {}
@@ -100,7 +100,7 @@ async def test_task_spans_share_the_run_trace_and_nest_under_the_workflow(
 
 
 async def test_non_w3c_trace_id_still_nests_in_a_fresh_trace(spans: InMemorySpanExporter) -> None:
-    await _engine(_workflow)._handle_envelope(_envelope("legacy-trace-id"))
+    await _engine(_workflow)._handle_envelope(_envelope("legacy-trace-id"), "worker-1")
 
     finished = spans.get_finished_spans()
     (root,) = [s for s in finished if s.name == "deep_research"]
@@ -116,7 +116,7 @@ async def test_failing_task_marks_its_span_and_restores_the_context(
     async def _boom(question: str) -> None:
         raise RuntimeError("boom")
 
-    await _engine(_boom)._handle_envelope(_envelope(_TRACE_ID))
+    await _engine(_boom)._handle_envelope(_envelope(_TRACE_ID), "worker-1")
 
     (root,) = spans.get_finished_spans()
     assert root.status.status_code == trace.StatusCode.ERROR

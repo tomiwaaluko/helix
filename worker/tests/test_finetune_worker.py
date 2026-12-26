@@ -572,6 +572,46 @@ async def test_worker_reads_canary_uses_from_the_task_input(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "claims"),
+    [(None, False), ("", False), ("0", False), ("false", False), ("1", True), ("True", True)],
+)
+async def test_worker_claims_task_leases_only_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str | None, claims: bool
+) -> None:
+    """Unset keeps the worker off ClaimTask, so an orchestrator outage cannot stop a task."""
+    if setting is None:
+        monkeypatch.delenv("HELIX_WORKER_TASK_LEASES", raising=False)
+    else:
+        monkeypatch.setenv("HELIX_WORKER_TASK_LEASES", setting)
+    remote = MagicMock()
+    remote.return_value.__aenter__ = AsyncMock(return_value=MagicMock(run=AsyncMock()))
+    remote.return_value.__aexit__ = AsyncMock(return_value=None)
+    with (
+        patch("helix.worker.__main__.configure_otel"),
+        patch("helix.worker.__main__.signal.signal"),
+        patch("helix.worker.__main__.get_redis", return_value=None),
+        patch("helix.worker.__main__.BlobStore.from_env", return_value=None),
+        patch("helix.worker.__main__._build_deps"),
+        patch("helix.worker.__main__.require_file"),
+        patch("helix.worker.__main__.RemoteEngine", remote),
+    ):
+        await _run(
+            orchestrator="grpc://o",
+            nats_url="nats://n",
+            pool="research",
+            qdrant_url="http://q",
+            qdrant_path=None,
+            collection="corpus.active",
+            top_k=10,
+            model=None,
+            data=_data(tmp_path),
+            gate=GateConfig(),
+        )
+    assert remote.call_args.kwargs["task_leases"] is claims
+
+
+@pytest.mark.asyncio
 async def test_run_finetune_job_trains_with_shared_config(
     tmp_path: Any, span_logger: SpanLogger
 ) -> None:
@@ -583,7 +623,9 @@ async def test_run_finetune_job_trains_with_shared_config(
         assert payload == {"phase": "training", "config": config.to_dict()}
         return _TRAIN_RESULT
 
-    token = _current_task.set(_TaskCtx(task_id="task-1", attempt=1, stub=stub))
+    token = _current_task.set(
+        _TaskCtx(task_id="task-1", attempt=1, worker_id="worker-1", stub=stub)
+    )
     try:
         with _stub_pipeline(_train):
             await _run_finetune_job(

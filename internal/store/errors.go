@@ -15,6 +15,10 @@ var (
 
 	// ErrAlreadyTerminal is returned by CancelRun for a run that already succeeded or failed.
 	ErrAlreadyTerminal = errors.New("run already finished")
+
+	// ErrWorkerNotRegistered is returned for a worker ID with no workers row, such as a pruned
+	// worker. The worker must register again before it claims or renews.
+	ErrWorkerNotRegistered = errors.New("worker is not registered")
 )
 
 // pgInvalidText is SQLSTATE 22P02, which Postgres raises for an ID that is not a UUID.

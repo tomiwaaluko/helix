@@ -3,6 +3,7 @@ package grpcserver
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"time"
@@ -26,6 +27,7 @@ type finetuneJobCompleter interface {
 // Server implements helixv1.OrchestratorServer.
 type Server struct {
 	helixv1.UnimplementedOrchestratorServer
+	taskLeases bool
 
 	store        store.Store
 	logger       *slog.Logger
@@ -93,7 +95,7 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 				"worker_id", workerID,
 				"error", hbErr,
 			)
-			return status.Errorf(codes.Internal, "update heartbeat: %v", hbErr)
+			return workerError(hbErr, "update heartbeat")
 		}
 
 		draining, drainErr := s.store.IsWorkerDraining(ctx, workerID)
@@ -102,7 +104,11 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 				"worker_id", workerID,
 				"error", drainErr,
 			)
-			return status.Errorf(codes.Internal, "check draining: %v", drainErr)
+			return workerError(drainErr, "check draining")
+		}
+
+		if err := s.renewTaskLeases(ctx, workerID, req.GetInFlightTasks()); err != nil {
+			return err
 		}
 
 		if sendErr := stream.Send(&helixv1.HeartbeatResponse{Drain: draining}); sendErr != nil {
@@ -116,6 +122,15 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 			"drain", draining,
 		)
 	}
+}
+
+// workerError maps a store error from a worker-scoped call. FailedPrecondition tells the
+// worker that its ID is unknown and that it must register again before it retries.
+func workerError(err error, op string) error {
+	if errors.Is(err, store.ErrWorkerNotRegistered) {
+		return status.Error(codes.FailedPrecondition, "worker is not registered")
+	}
+	return status.Errorf(codes.Internal, "%s: %v", op, err)
 }
 
 // finalizeTimeout bounds the job finalization that follows an accepted completion.
@@ -177,9 +192,10 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 }
 
 // Checkpoint stores an in-progress task's state and linked finetune job progress together.
-// A checkpoint for a terminal task or run is acknowledged and ignored by the store.
+// The store acknowledges and ignores a checkpoint for a terminal task or run, for an attempt
+// other than the current one, and for a claimed task from a worker that does not own it.
 func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest) (*helixv1.CheckpointResponse, error) {
-	err := s.store.UpsertCheckpoint(ctx, req.GetTaskId(), int(req.GetAttemptNumber()), req.GetState())
+	err := s.store.UpsertCheckpoint(ctx, req.GetTaskId(), int(req.GetAttemptNumber()), req.GetWorkerId(), req.GetState())
 	if err != nil {
 		s.logger.ErrorContext(ctx, "Checkpoint failed",
 			"task_id", req.GetTaskId(),

@@ -66,6 +66,10 @@
 - **Guard:** Tests refuse stale, newer, dirty and unreviewed migration versions
   before any write, check the target table set against migrations and reject
   populated untouched tables or missing and non-null idempotency keys after restore.
+- **S5.2c follow-up:** The reviewed target is now `202612240002`. The same comparison
+  requires `attempt = 1`, a null lease owner and a null expiry on every restored task.
+  Run the static sandbox check before Next.js generates `web/next-env.d.ts`, or
+  remove that generated file before checking the build context.
 
 ### The sandbox netless shell tests require Unix host tools
 
@@ -77,6 +81,9 @@
 - **Fix:** Run these tests in the Linux Python 3.12 container using a read-only
   sandbox mount. All 20 `test_packenv.py` cases passed there.
 - **Guard:** The hosted sandbox rehearsal runs the suite on Linux.
+- **S5.2c follow-up:** With Git Bash coreutils on PATH, three Unix shim tests failed
+  because the temporary commands did not override the Windows host probe. All 20
+  cases passed again in the Linux Python 3.12 container.
 
 ### The hourly canary has no answer for a pack deployment (open: needs a decision)
 
@@ -564,6 +571,46 @@
 
 ## Task dispatch
 
+### A `claim` replica accepted a result that an `enforce` replica had superseded
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** During the roll to `enforce`, an `enforce` replica recovered attempt 1 and
+  granted attempt 2. A `claim` replica then accepted attempt 1's late result, and attempt 2's
+  result was superseded. In `enforce`, a result with the current attempt number was also
+  accepted from a worker that did not hold the claim. A stale attempt's checkpoint replaced
+  the current one and moved the embedding job to `evaluating`.
+- **Root cause:** `CompleteTask` compared attempts only when its own replica was in
+  `enforce`, never compared the owner, and `Checkpoint` checked neither. Replicas in
+  different modes share one database, so the check cannot depend on the mode.
+- **Fix:** `taskAttemptMatches` (`internal/store/pg.go`) runs under the task lock in every
+  mode, for results and checkpoints: the attempt must be current and a claimed task must be
+  written by `claimed_by`. `CheckpointRequest` carries `worker_id` (field 4). The rollout
+  text in `docs/api.md` now requires every replica on this release before any replica sweeps.
+- **Guard:** `TestTaskLeaseEveryModeFencesCompletionByAttemptAndOwner`,
+  `TestTaskLeaseUnclaimedTaskAcceptsOnlyItsCurrentDispatch` and
+  `TestTaskLeaseStaleCheckpointIsIgnored` use two stores in different modes on one schema.
+- **Watch for:** any store check gated on `enforceTaskLeases`. Only the sweeper may be.
+
+### Lease rows that outlived their claim: open attempts and unregistered owners
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** Cancelling a claimed task left its `task_attempts` row `running` with
+  `finished_at` NULL for good. A worker whose row was gone could still claim a task, then
+  never renew it, because its heartbeat failed.
+- **Root cause:** `CancelRun` cleared the claim but not the attempt row the claim had
+  opened. `tasks.claimed_by` was a bare UUID, and `ClaimTask` never looked at `workers`.
+- **Fix:** `CancelRun` closes the running attempt as `cancelled`. The lease migration
+  (`migrations/202612240002_task_leases.up.sql`) declares `claimed_by UUID REFERENCES workers(id)`
+  (immediate, no cascade) with `tasks_claimed_by_idx`, and `ClaimTask` locks the worker row
+  `FOR KEY SHARE` before the run and task. A missing worker is `ErrWorkerNotRegistered`,
+  `FAILED_PRECONDITION` on the wire, and the worker registers again. Worker pruning
+  (S5.4a, merged in PR #47) relies on this constraint, so worker pruning is enabled on the
+  migrated schema.
+- **Guard:** `TestCancelRunClosesTheClaimedAttempt`, `TestTaskLeaseOwnerMustBeARegisteredWorker`
+  (constraint shape, a claim racing a worker delete, and a refused delete of a claim's owner).
+- **Watch for:** a new path that takes a task out of `running` without clearing `claimed_by`:
+  the foreign key then blocks that worker's deletion.
+
 ### Lease recovery needs the live task's last outbox envelope
 
 - **Date / session:** 2026-12-26, Codex (S5.4a)
@@ -616,7 +663,59 @@
 
 ## Worker
 
-### A run cancelled while queued still executes (open)
+### A worker that always claimed could not start work while the orchestrator was down
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** With the orchestrator stopped and `HELIX_TASK_LEASES` at its default `off`, a
+  task used all five JetStream deliveries on `UNAVAILABLE` from `ClaimTask` and never ran.
+  The sweeper is off in that mode, so nothing republished it. Before S5.2c the handler ran
+  and only the report waited for the orchestrator.
+- **Root cause:** The worker called `ClaimTask` before every handler and fell back to legacy
+  delivery only on `UNIMPLEMENTED`, which a stopped server cannot answer.
+- **Fix:** Claims are opt-in on the worker (`RemoteEngine(task_leases=True)`,
+  `HELIX_WORKER_TASK_LEASES=1`, Helm `worker.taskLeases`). Without it the worker makes no
+  orchestrator call before a handler. With it, an outage still stops new work, which is the
+  price of the lease and the reason for step 2 of the rollout in `docs/api.md`.
+- **Guard:** `test_without_task_leases_an_orchestrator_outage_does_not_stop_the_handler` and
+  `test_worker_claims_task_leases_only_when_asked`.
+- **Watch for:** any new orchestrator call placed before the handler on the default path.
+
+### A claim whose response was lost cost an execution attempt
+
+- **Date / session:** 2026-12-26, Devin (Codex review thread on PR #48)
+- **Symptom:** `ClaimTask` committed but its response timed out. The worker nak'd for
+  `ack_wait` (30 s). The 30-second lease expired first, no heartbeat renewed it because the
+  attempt was never in the in-flight set, and the sweeper counted an execution that never
+  ran. A `finetune_job` has one execution, so it went `dead`.
+- **Fix:** The worker retries a claim that failed with an outage code at once (0.2, 0.5, 1,
+  2 and 4 s apart) under the same worker ID, which the orchestrator treats as a renewal. The
+  delivery stays `in_progress` meanwhile. Only then does it nak. `INVALID_ARGUMENT` and auth
+  codes are not retried.
+- **Guard:** `test_an_ambiguous_claim_is_retried_at_once_as_the_same_worker`,
+  `test_a_claim_that_keeps_failing_falls_back_to_redelivery`.
+- **Watch for:** `lease_expired` dead letters with a `task_attempts` row that has no span.
+  If the orchestrator stays unreachable for a whole lease after the claim committed, the
+  attempt is still lost: nothing on the worker can renew it.
+
+### A heartbeat stream can stop answering without a gRPC error
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** A stream whose responses stopped stayed open. The worker kept sending
+  requests into it, its leases expired, the sweeper granted the next attempt, and the
+  first handler ran on beside it.
+- **Root cause:** `async for _ in stub.Heartbeat(...)` waits for the next response without
+  a deadline, and the request generator does not depend on responses.
+- **Fix:** The server answers every request, so the worker ends a stream that has not
+  answered 10 s after a response was due (20 s after the last one) and opens a new one
+  1 s later, in time to renew a 30-second lease. `FAILED_PRECONDITION` on the stream or on
+  a claim makes the worker register again. The handler is not stopped: a superseded
+  attempt's result and checkpoints are refused by the store, and stopping handlers belongs
+  to S5.3 (`cancel_tasks`, heartbeat response field 2).
+- **Guard:** `test_a_heartbeat_stream_that_stops_answering_is_replaced`,
+  `test_an_unregistered_worker_registers_again_from_its_heartbeat`.
+- **Watch for:** `no heartbeat response for 20s; reconnecting` in worker logs.
+
+### A run cancelled while queued could still execute
 
 - **Date / session:** 2026-12-25, Claude Code (T3 sub-agent), from the independent review of PR #39
 - **Symptom:** `POST /api/v1/runs/{run_id}/cancel` marks a queued run `cancelled`, yet the worker
@@ -626,10 +725,25 @@
   response carries only `drain`. `CompleteTask` then discards the result as superseded. It
   predates PR #39, but renaming the pool exposes every run cancelled while nothing consumed it.
   S5.2b can also publish a queued task after cancellation when the inline publish failed.
-- **Fix:** none yet; it needs a proto or dispatch change, so a plan first. For the upgrade
-  backlog, "Upgrading from the `research` worker pool" in `infra/helm/README.md` skips the queue.
-- **Guard:** none.
+- **Fix:** In claim and enforce modes, `ClaimTask` supersedes a queued delivery once
+  cancellation commits. Legacy workers, and workers without `HELIX_WORKER_TASK_LEASES=1`,
+  can still execute queued work.
+- **Guard:** Postgres and worker tests verify that a superseded claim skips execution.
 - **Watch for:** `llm_calls` rows for a `cancelled` run.
+
+### Broker deduplication could allow two executions of one attempt
+
+- **Date / session:** 2026-12-26, Codex (S5.2c)
+- **Symptom:** The outbox relay can republish a stored message after the broker's duplicate
+  window if Postgres never received the publish acknowledgment.
+- **Root cause:** JetStream tracks duplicate IDs for a finite window. The Redis guard is
+  optional, and two deliveries in one process share the same worker ID.
+- **Fix:** Claims share a run-first lock order with completion, cancellation and sweeping.
+  Only the sweeper advances an expired attempt. The worker excludes concurrent claims for
+  the same attempt locally. Unclaimed republishes use new dispatch numbers but spend a
+  separate budget from actual executions.
+- **Guard:** The JetStream integration test repeats a publish after its duplicate window.
+  Postgres and Python tests cover expired and concurrent claims and same-process deliveries.
 
 ### The NATS users cannot purge the stream or delete the pull consumers (rollback open)
 
@@ -1167,6 +1281,21 @@
 
 ## Environment & tooling
 
+### `make proto` needs tools that are not on PATH on the Windows host
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** `make proto` fails with `protoc: command not found`, and `python3.12` has no
+  `grpc_tools`.
+- **Root cause:** The committed stubs come from `protoc` 3.21.12, `protoc-gen-go` v1.36.11,
+  `protoc-gen-go-grpc` 1.6.2 and `grpcio-tools` 1.81.1 (protobuf gencode 6.33.5). None is
+  installed globally on this machine.
+- **Fix:** Put those three binaries on PATH and run the two commands from the `proto` target
+  with a Python that has `grpcio-tools` 1.81.1. Run them first on a clean tree: no diff means
+  the toolchain matches, and only then change the `.proto`.
+- **Guard:** none. A stub from another version shows up as a noisy diff in the header comment.
+- **Watch for:** a hand-edited stub. Files that an editor wrote with CRLF also show up in
+  `gofmt -l`, although `.gitattributes` stores them with LF. Check `git ls-files --eol`.
+
 ### Windows worktree cannot reach the Docker Desktop Linux engine
 
 - **Date / session:** 2026-12-25, Codex (S5.2a)
@@ -1298,6 +1427,9 @@
   assignment in `make lint`; `make test` requires pytest installed under the specific
   `python3.12` executable. The integrity check passes with `PYTHONPATH` set in PowerShell.
   The Linux CI jobs are the reference for the full lint and test run.
+- **2026-12-26 follow-up (Codex, S5.2c):** A reused editable Python environment imported
+  `helix` from its previous worktree. Use the current worktree's `worker` directory
+  as `PYTHONPATH` and verify `helix.__file__` before running the worker tests.
 - **2026-12-26 follow-up (Codex):** The three newline and path failures also reproduced on
   `origin/master` under Windows Python 3.12. The local `httpx` 0.29.0 and Click 8.5.1 installs
   lacked `py.typed`. Strict mypy passed with typed `httpx` 0.28.1 and Click 8.1.8 on a temporary
@@ -1470,7 +1602,9 @@
 - **Fix:** Lock bounded sets of worker rows, skip locked rows and recheck references
   before deleting. On a lease schema, enable worker pruning only when an immediate,
   validated foreign key guards `tasks.claimed_by`. Otherwise the pass deletes no
-  worker and the orchestrator logs a warning.
+  worker and the orchestrator logs a warning. `migrations/202612240002_task_leases.up.sql`
+  adds that foreign key, so worker pruning is enabled (`WorkersSkipped = false`) on the
+  migrated schema.
 - **Guard:** Postgres integration holds a claim transaction open through the janitor
   run, checks rejection of a pruned owner and covers a lease schema without the FK.
 

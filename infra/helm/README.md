@@ -444,6 +444,9 @@ kubectl delete pvc -n helix -l app.kubernetes.io/instance=helix
 | `worker.finetune.models.existingClaim` | `""` | PVC for the finetune pool's `/models` |
 | `orchestrator.enabled` / `collector.enabled` / `worker.enabled` | `true` | Render the app Deployments |
 | `orchestrator.replicaCount` | `1` | Orchestrator pod count |
+| `orchestrator.taskLeases` | `off` | Use `claim` then `enforce` in the [task lease rollout](../../docs/api.md#task-lease-rollout). |
+| `orchestrator.redispatchAfter` | `15m` | Age before the sweeper republishes a delivery that remains ready. |
+| `worker.taskLeases` | `false` | Both worker pools claim a task lease before running a task. Step 2 of the rollout. |
 | `worker.replicaCount` | `1` | Research worker pod count |
 | `worker.finetune.replicaCount` | `1` | Finetune worker pod count |
 | `postgresql.storage` | `10Gi` | Postgres PVC size |

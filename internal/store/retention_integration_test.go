@@ -15,7 +15,6 @@ import (
 
 func TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches(t *testing.T) {
 	e := newEnv(t)
-	e.exec(`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS claimed_by UUID REFERENCES workers(id)`)
 	e.exec(`INSERT INTO workflows (name, version, spec, registered_by)
 		VALUES ('retention', 1, '{}', 'test')`)
 	e.exec(`INSERT INTO runs (workflow_id, status, input, submitted_at, finished_at, submitted_by, trace_id)
@@ -36,12 +35,12 @@ func TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches(t *testing.T) {
 		SELECT t.id, ''::bytea, now() - CASE WHEN t.node_id = 'outbox' THEN interval '6 days' ELSE interval '8 days' END
 		FROM tasks t`)
 	e.exec(`INSERT INTO task_outbox (task_id, attempt_number, pool, envelope, created_at, published_at)
-		SELECT t.id, attempt, 'retention', ''::bytea, now() - interval '10 days',
-		    CASE WHEN trace_id = 'old' AND attempt = 3 THEN NULL
+		SELECT t.id, s.attempt_num, 'retention', ''::bytea, now() - interval '10 days',
+		    CASE WHEN trace_id = 'old' AND s.attempt_num = 3 THEN NULL
 		         WHEN trace_id = 'recent' THEN now() - interval '6 days'
 		         ELSE now() - interval '8 days' END
 		FROM tasks t JOIN runs r ON r.id = t.run_id
-		CROSS JOIN generate_series(1, 3) AS attempt WHERE t.node_id = 'outbox'`)
+		CROSS JOIN generate_series(1, 3) AS s(attempt_num) WHERE t.node_id = 'outbox'`)
 	e.exec(`INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
 		SELECT gen_random_uuid(), 'old', '{}', 'active', now() - interval '8 days'
 		FROM generate_series(1, 1001)`)
@@ -164,7 +163,6 @@ func TestPruneRetentionSkipsWorkersWithUnprotectedClaimSchema(t *testing.T) {
 
 func TestPruneRetentionDoesNotBlockOnClaimOrPermitDanglingOwner(t *testing.T) {
 	e := newEnv(t)
-	e.exec(`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS claimed_by UUID REFERENCES workers(id)`)
 	e.exec(`INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
 		VALUES (gen_random_uuid(), 'claiming', '{}', 'active', now() - interval '8 days'),
 		       (gen_random_uuid(), 'idle', '{}', 'active', now() - interval '8 days')`)
@@ -190,8 +188,8 @@ func TestPruneRetentionDoesNotBlockOnClaimOrPermitDanglingOwner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 	defer cancel()
 	result, err := e.s.PruneRetention(ctx)
-	if err != nil || result.Workers != 1 {
-		t.Fatalf("retention during claim = %+v, %v, want one idle worker deleted", result, err)
+	if err != nil || result.Workers != 1 || result.WorkersSkipped {
+		t.Fatalf("retention during claim = %+v, %v, want one idle worker deleted and WorkersSkipped=false", result, err)
 	}
 	if err := tx.Commit(e.ctx); err != nil {
 		t.Fatal(err)
@@ -203,5 +201,31 @@ func TestPruneRetentionDoesNotBlockOnClaimOrPermitDanglingOwner(t *testing.T) {
 	var pgErr *pgconn.PgError
 	if _, err := e.conn.Exec(e.ctx, claim, idle, sub.Task.ID); !errors.As(err, &pgErr) || pgErr.Code != "23503" {
 		t.Fatalf("claim referencing a pruned worker = %v, want a foreign key violation", err)
+	}
+}
+
+func TestPruneRetentionRespectsAndReleasesMigratedTaskLeaseClaims(t *testing.T) {
+	e := newEnv(t)
+	s := openLeaseStore(t, e, true)
+	owner := e.worker()
+	sub := createLeaseRun(e, "retention")
+	requireClaim(e, s, sub.Task.ID, 1, owner, "granted")
+	e.exec(`UPDATE workers SET last_heartbeat = now() - interval '8 days' WHERE id = $1`, owner)
+
+	result, err := s.PruneRetention(e.ctx)
+	if err != nil || result.WorkersSkipped || result.Workers != 0 {
+		t.Fatalf("retention while claim active = %+v, %v, want WorkersSkipped=false and Workers=0", result, err)
+	}
+	if got := e.count(`SELECT count(*) FROM workers WHERE id = $1`, owner); got != 1 {
+		t.Fatalf("claimed worker deleted while lease active")
+	}
+
+	requireCompletion(e, s, sub.Task.ID, 1, owner, "accepted")
+	result, err = s.PruneRetention(e.ctx)
+	if err != nil || result.WorkersSkipped || result.Workers != 1 {
+		t.Fatalf("retention after claim completed = %+v, %v, want WorkersSkipped=false and Workers=1", result, err)
+	}
+	if got := e.count(`SELECT count(*) FROM workers WHERE id = $1`, owner); got != 0 {
+		t.Fatalf("expired worker kept after claim completed")
 	}
 }

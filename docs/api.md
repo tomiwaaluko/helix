@@ -39,15 +39,72 @@ service Orchestrator {
   rpc Heartbeat(stream HeartbeatRequest) returns (stream HeartbeatResponse);
   rpc CompleteTask(CompleteTaskRequest) returns (CompleteTaskResponse);
   rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
-  rpc GetWorkflow(GetWorkflowRequest) returns (Workflow);
+  rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
 }
 ```
 
-- **RegisterWorker** returns a worker_id, the pools the worker is assigned to, and a lease duration.
-- **Heartbeat** is bidi-streaming. Workers push load metrics every 5s; the orchestrator returns dispatch hints and drain signals. Connection loss past `lease_duration` marks the worker dead and reassigns its in-flight tasks.
-- **CompleteTask** is how workers report task results. It is **idempotent on `(task_id, attempt_number)`**. Workers may retry it freely after partial network failure. The response indicates whether the result was accepted or superseded. A result is superseded, and writes nothing, when its task is already succeeded, failed, cancelled or dead, or its run is already succeeded, failed or cancelled (e.g., the run was canceled).
-- **Checkpoint** persists progress for a long-running task. Stored to Postgres; visibility timeout extends automatically.
-- **GetWorkflow** returns the materialized DAG for the run a task belongs to, used by workers that branch on prior task outputs.
+- **RegisterWorker** returns a worker UUID and the lease duration in seconds.
+- **ClaimTask** takes the task UUID, dispatch attempt number, and worker UUID. `granted`
+  starts a 30-second lease for a ready task or extends the same owner's live lease.
+  `held` asks the worker to delay redelivery while the attempt is held, including after
+  expiry while it awaits the sweeper. `superseded` asks the worker to ack and skip an
+  unknown task, mismatched attempt, or terminal task or run. `FAILED_PRECONDITION` means
+  the worker UUID has no `workers` row, for example after worker pruning: the worker
+  registers again and claims with its new UUID. The claim locks the worker row, and
+  `tasks.claimed_by` references `workers(id)`, so the owner of a claim cannot be deleted.
+- **Heartbeat** is bidirectional. Every 10 seconds the worker reports load and the
+  `(task_id, attempt_number)` pairs it is executing or still reporting. The server answers
+  each request with a drain flag and renews that worker's matching, unexpired leases for
+  30 seconds. It ends the stream with `FAILED_PRECONDITION` for an unregistered worker,
+  which then registers again. A worker replaces a stream that has not answered 10 seconds
+  after a response was due.
+- **CompleteTask** records a result and returns `accepted` or `superseded`. Terminal tasks
+  and runs always supersede late results. In every lease mode a result is also superseded
+  when its attempt number differs from the task's current attempt, or when the task is
+  claimed and the result's `worker_id` is not the owner. An unclaimed task accepts a result
+  for its current attempt from any worker. Superseded results leave state unchanged.
+- **Checkpoint** persists progress for a long-running task in Postgres. Field 4, `worker_id`,
+  names the sender. A checkpoint that `CompleteTask` would supersede is acknowledged and
+  ignored, so a stale attempt cannot replace the current checkpoint or advance the linked
+  jobs. Workers send JetStream `in_progress` separately to extend the broker's visibility
+  timeout.
+
+#### Task lease rollout
+
+Set `HELIX_TASK_LEASES` on the orchestrator and `HELIX_WORKER_TASK_LEASES=1` on the workers.
+Both default to off. A worker with the setting off never calls `ClaimTask`, so an orchestrator
+outage delays its reports and cannot keep a task from running. The startup migration adds
+the lease columns and applies to all three orchestrator modes. Every mode fences `CompleteTask`
+and `Checkpoint` by attempt and owner. The mode controls only `ClaimTask`, renewals and the sweep.
+
+1. Roll all orchestrators to this release in `claim`, and wait until no replica of an earlier
+   release is left. An earlier release accepts a result for any attempt, so it must never run
+   beside a replica that sweeps. Claims and renewals are live. Keep this phase brief: an
+   expired claim waits for enforcement, and a claimed task accepts only its owner's result.
+2. Roll workers with `HELIX_WORKER_TASK_LEASES=1`. A worker that receives `UNIMPLEMENTED` from
+   an old orchestrator or from `off` mode uses legacy delivery. It retries a claim that failed
+   with an outage code up to five times, with about 8 seconds of backoff in total, under the
+   same worker UUID. That renews a claim whose response was lost. Then it leaves the delivery
+   to the broker. A claiming worker therefore starts no task while the orchestrator is
+   unreachable. Old orchestrators ignore
+   heartbeat field 4 and checkpoint field 4.
+3. After all workers claim and any legacy work in progress has drained, roll orchestrators
+   to `enforce`, which adds the sweep. `claim` and `enforce` replicas of this release can run
+   side by side during the roll, because both fence.
+4. Before rollback, drain active claimed work, turn the worker setting off, set `off` and let
+   the relay drain unpublished outbox rows before downgrading. `off` is the default and leaves
+   the outbox relay enabled. It still fences: a task left claimed accepts only its owner's
+   result and stays `running` until an `enforce` replica sweeps it.
+
+In `enforce`, the sweeper checks every 10 seconds. After an expired lease, it queues the next
+attempt from the beginning. `deep_research` and other workflow pools have three executions,
+and `finetune_job` has one. A published delivery that remains ready for
+`HELIX_REDISPATCH_AFTER` (a positive duration, default `15m`) is republished with a new
+dispatch number. The sweep allows three such republishes after the initial dispatch or
+the most recent execution retry. Unclaimed deliveries consume only the redispatch budget.
+A task that exhausts either budget becomes `dead`, the run becomes `failed`, and the
+dead-letter row records `lease_expired` or `never_claimed`. The projection reconciler
+then fails any linked finetune and embedding jobs still in flight.
 
 ### EvalRunner service
 

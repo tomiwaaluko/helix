@@ -7,6 +7,13 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"time"
+)
+
+const (
+	TaskLeasesOff     = "off"
+	TaskLeasesClaim   = "claim"
+	TaskLeasesEnforce = "enforce"
 )
 
 // Config holds all runtime configuration for the orchestrator.
@@ -19,7 +26,9 @@ type Config struct {
 	APIToken         string
 	ClickHouseURL    string // optional; enables GET /api/v1/runs/{id}/trace when set
 	MetricsAddr      string // Prometheus listen address; "off" disables
-	RetentionEnabled bool   // The Postgres janitor is disabled on the read-only sandbox.
+	TaskLeases       string
+	RedispatchAfter  time.Duration
+	RetentionEnabled bool // The Postgres janitor is disabled on the read-only sandbox.
 
 	GRPCToken           string // shared worker token; empty disables gRPC auth (loopback only)
 	GRPCTLSCertFile     string // optional; set together with GRPCTLSKeyFile
@@ -49,6 +58,8 @@ func (c Config) BindsLoopback() bool {
 //   - HELIX_GRPC_TLS_CERT_FILE, HELIX_GRPC_TLS_KEY_FILE (optional; set both or neither)
 //   - HELIX_GRPC_MAX_RECV_MSG_BYTES (default: 4194304)
 //   - CLICKHOUSE_URL (optional)
+//   - HELIX_TASK_LEASES (default: off; claim or enforce to enable task leases)
+//   - HELIX_REDISPATCH_AFTER (default: 15m; positive Go duration)
 //   - HELIX_RETENTION_ENABLED (default: true)
 func Load() (Config, error) {
 	cfg := Config{
@@ -58,9 +69,22 @@ func Load() (Config, error) {
 		GRPCPort:         50051,
 		HTTPPort:         8080,
 		MetricsAddr:      envOrDefault("HELIX_METRICS_ADDR", "127.0.0.1:9464"),
+		TaskLeases:       envOrDefault("HELIX_TASK_LEASES", TaskLeasesOff),
 		RetentionEnabled: true,
 
 		GRPCMaxRecvMsgBytes: 4 << 20,
+	}
+
+	switch cfg.TaskLeases {
+	case TaskLeasesOff, TaskLeasesClaim, TaskLeasesEnforce:
+	default:
+		return Config{}, fmt.Errorf("config: invalid HELIX_TASK_LEASES %q: want off, claim or enforce", cfg.TaskLeases)
+	}
+	redispatch := envOrDefault("HELIX_REDISPATCH_AFTER", "15m")
+	var err error
+	cfg.RedispatchAfter, err = time.ParseDuration(redispatch)
+	if err != nil || cfg.RedispatchAfter <= 0 {
+		return Config{}, fmt.Errorf("config: invalid HELIX_REDISPATCH_AFTER %q: want a positive duration", redispatch)
 	}
 
 	if raw := os.Getenv("HELIX_RETENTION_ENABLED"); raw != "" {

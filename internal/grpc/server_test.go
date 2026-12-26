@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
 	grpcserver "github.com/tomiwaaluko/helix/internal/grpc"
@@ -27,13 +28,18 @@ const bufSize = 1 << 20 // 1 MB
 // startServer spins up an in-memory gRPC server and returns a connected client.
 func startServer(t *testing.T, ms *testutil.MockStore) helixv1.OrchestratorClient {
 	t.Helper()
+	return startServerWithLeases(t, ms, false)
+}
+
+func startServerWithLeases(t *testing.T, ms *testutil.MockStore, leases bool) helixv1.OrchestratorClient {
+	t.Helper()
 	lis := bufconn.Listen(bufSize)
 	t.Cleanup(func() { _ = lis.Close() })
 
 	srv := grpc.NewServer()
 	helixv1.RegisterOrchestratorServer(
 		srv,
-		grpcserver.NewServer(ms, nil, slog.New(slog.NewTextHandler(io.Discard, nil))),
+		grpcserver.NewServer(ms, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).WithTaskLeases(leases),
 	)
 
 	go func() {
@@ -185,10 +191,10 @@ func TestCompleteTask_StoreError_StatusSaysWhetherARetryCanSucceed(t *testing.T)
 func TestCheckpoint_HappyPath(t *testing.T) {
 	called := false
 	ms := &testutil.MockStore{
-		UpsertCheckpointFn: func(_ context.Context, taskID string, attempt int, state []byte) error {
+		UpsertCheckpointFn: func(_ context.Context, taskID string, attempt int, workerID string, state []byte) error {
 			called = true
-			if taskID != "task-999" || attempt != 2 || string(state) != "state-bytes" {
-				return fmt.Errorf("unexpected args: taskID=%q attempt=%d", taskID, attempt)
+			if taskID != "task-999" || attempt != 2 || workerID != "worker-7" || string(state) != "state-bytes" {
+				return fmt.Errorf("unexpected args: taskID=%q attempt=%d workerID=%q", taskID, attempt, workerID)
 			}
 			return nil
 		},
@@ -197,6 +203,7 @@ func TestCheckpoint_HappyPath(t *testing.T) {
 	_, err := client.Checkpoint(context.Background(), &helixv1.CheckpointRequest{
 		TaskId:        "task-999",
 		AttemptNumber: 2,
+		WorkerId:      proto.String("worker-7"),
 		State:         []byte("state-bytes"),
 	})
 	if err != nil {
@@ -209,7 +216,7 @@ func TestCheckpoint_HappyPath(t *testing.T) {
 
 func TestCheckpoint_StoreError_ReturnsInternal(t *testing.T) {
 	ms := &testutil.MockStore{
-		UpsertCheckpointFn: func(_ context.Context, _ string, _ int, _ []byte) error {
+		UpsertCheckpointFn: func(_ context.Context, _ string, _ int, _ string, _ []byte) error {
 			return fmt.Errorf("disk full")
 		},
 	}

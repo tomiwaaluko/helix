@@ -139,12 +139,12 @@ Proto (additive; regenerate `gen/go/helix/v1` and `worker/helix/v1`):
 
 ```proto
 // types.proto
-message TaskRef { string task_id = 1; int32 attempt_number = 2; }
+message TaskRef { optional string task_id = 1; optional int32 attempt_number = 2; }
 
 // orchestrator.proto
 rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
-message ClaimTaskRequest  { string task_id = 1; int32 attempt_number = 2; string worker_id = 3; }
-message ClaimTaskResponse { string disposition = 1; /* granted|held|superseded */ int32 lease_seconds = 2; }
+message ClaimTaskRequest  { optional string task_id = 1; optional int32 attempt_number = 2; optional string worker_id = 3; }
+message ClaimTaskResponse { optional string disposition = 1; /* granted|held|superseded */ optional int32 lease_seconds = 2; }
 message HeartbeatRequest  { /* 1-3 unchanged */ repeated TaskRef in_flight_tasks = 4; }
 ```
 
@@ -191,6 +191,19 @@ Worker killed mid-task → lease expires → attempt 2 dispatched and completed,
 late result superseded; `max_attempts` → `dead` + DLQ + run failed + jobs failed; claim on a
 cancelled task → `superseded`; two sweepers, one reclaim; mixed mode (`claim`) never reclaims;
 Python: claim `held`/`superseded`/`UNIMPLEMENTED` paths, heartbeat carries the in-flight set.
+
+**As implemented (PR #48 review).** `docs/api.md` is the reference; these differ from the text above:
+
+- `CompleteTask` and `Checkpoint` are fenced by attempt, and by owner on a claimed task, in every
+  mode, `off` included. Step 2's "`CompleteTask` does not check attempts" let a `claim` replica
+  accept a result that an `enforce` replica had already superseded. `CheckpointRequest` gained
+  `optional string worker_id = 4` for the owner check.
+- `claimed_by` is `UUID REFERENCES workers(id)` (immediate, no cascade) with a partial index, and
+  `ClaimTask` locks the worker row `FOR KEY SHARE`. An unknown worker gets `FAILED_PRECONDITION`
+  and registers again. S5.4a's worker pruning depends on this.
+- Workers claim only with `HELIX_WORKER_TASK_LEASES=1` (step 3). A worker that always claimed
+  could not start a task while the orchestrator was down, even in the default `off` mode.
+- `HeartbeatResponse` field 2 stays free for S5.3's `cancel_tasks`.
 
 ## 3. S5.3 — cancellation reaches running workers (proto, needs S5.2c)
 

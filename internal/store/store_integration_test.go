@@ -79,7 +79,7 @@ func databaseURL(t *testing.T) string {
 func openStore(t *testing.T) (store.Store, string) {
 	t.Helper()
 	dsn := databaseURL(t)
-	s, err := store.NewPostgresStore(context.Background(), dsn)
+	s, err := store.NewPostgresStore(context.Background(), dsn, false)
 	if err != nil {
 		t.Fatalf("NewPostgresStore: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 	}
 
 	for _, phase := range []string{"mining", "training", "evaluating"} {
-		if err := s.UpsertCheckpoint(ctx, task.ID, 1, []byte(fmt.Sprintf(`{"phase":%q}`, phase))); err != nil {
+		if err := s.UpsertCheckpoint(ctx, task.ID, 1, "", []byte(fmt.Sprintf(`{"phase":%q}`, phase))); err != nil {
 			t.Fatalf("UpsertCheckpoint(%q): %v", phase, err)
 		}
 		if got := status(); got != phase {
@@ -234,7 +234,7 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 	if err := s.CancelRun(ctx, run.ID); err != nil {
 		t.Fatalf("CancelRun: %v", err)
 	}
-	if err := s.UpsertCheckpoint(ctx, task.ID, 1, []byte(`{"phase":"mining"}`)); err != nil {
+	if err := s.UpsertCheckpoint(ctx, task.ID, 1, "", []byte(`{"phase":"mining"}`)); err != nil {
 		t.Fatalf("UpsertCheckpoint after cancel: %v", err)
 	}
 	if got := status(); got != "archived" {

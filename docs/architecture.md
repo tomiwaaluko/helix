@@ -93,15 +93,15 @@ Worker lifecycle:
 
 1. Connect to the orchestrator over gRPC. Register pool name, capabilities (`llm:claude-sonnet-4`, `tool:web-search`, `tool:code-exec`), max concurrency.
 2. Bind the pool's durable JetStream pull consumer (`worker-{pool}-pull` on stream `HELIX_TASKS`), creating it if missing, and delete the legacy push consumer `worker-{pool}` (stop old workers before starting new ones).
-3. Loop: while a concurrency slot is free, pull a task, deserialize input, look up the workflow handler in the local registry, call it, emit spans, report the result with `CompleteTask`, then ack the message.
+3. Loop: while a concurrency slot is free, pull a task, claim its attempt when the worker has task leases on (`HELIX_WORKER_TASK_LEASES=1`) and the orchestrator supports them, execute the registered handler, emit spans, report the result with `CompleteTask`, then ack the message.
 
-Workers are killable at any point. The message is acked only after `CompleteTask` returns, and `in_progress` keeps it alive while the handler runs. If a worker dies mid-task, NATS redelivers the unacked message after `ack_wait` (default 30s), at most `max_deliver` times (default 5). Handlers therefore run at least once; the orchestrator deduplicates by `(task_id, attempt_number)`.
+JetStream `in_progress` keeps a delivery alive while the handler runs or reports its result. NATS can redeliver an unacked message after `ack_wait` (30 seconds by default), up to `max_deliver` (5 by default). With leases, Postgres grants one owner per attempt, including across duplicate publishes outside the broker's deduplication window. The worker renews the lease through heartbeat until reporting finishes. It replaces a heartbeat stream that stops answering, registers again when the orchestrator no longer knows its ID, and retries a claim whose response was lost under the same ID before it gives the delivery back to the broker. The orchestrator accepts results and checkpoints only for a task's current attempt and, once claimed, only from the claim's owner, in every lease mode.
 
-`finetune_job` is the exception: it is acked before it runs (at-most-once), because a re-run would overwrite its artifact. A killed job is not retried until task leases exist. A result it cannot report is logged as `UNREPORTED at-most-once result` to reconcile by hand; durable recovery is S5.2.
+In enforce mode, the orchestrator sweeper uses the outbox to dispatch a new attempt after expiry, subject to the workflow's execution budget. `finetune_job` has a single execution and becomes dead on lease expiry. Without task leases on the worker, or with a legacy or off-mode orchestrator, the worker uses its Redis delivery guard and acks `finetune_job` before execution to protect the artifact. Such a worker never calls the orchestrator before a handler runs.
 
 A failed report never re-runs the handler. `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `UNKNOWN`, `ABORTED` and `CANCELLED` retry without limit, with backoff capped at 30s; `UNAUTHENTICATED` and `PERMISSION_DENIED` do the same and pause fetching. The delivery stays in progress meanwhile, so an outage of any length uses no redelivery; each held result occupies one of the worker's concurrency slots. On `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED` the result is resent once as a small `failed` one. If that is rejected, or on any other code, the message is dropped and the task stays unfinished.
 
-The result is held only in the worker's memory. A shutdown with an unreported result hands the task back to run again, which uses one of its `max_deliver` deliveries: on the last one the task stays unfinished. A killed worker loses the result, and NATS redelivers the task as above.
+Unreported results live in worker memory. When a worker exits before reporting, the lease stops renewing and enforce mode recovers the task or marks it dead. Legacy work depends on the broker's remaining deliveries.
 
 Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history on re-creation.
 
@@ -220,11 +220,11 @@ Implementation: the worker accepts a `replay_token` in the task envelope. When p
 
 | Failure | Detection | Recovery |
 |---|---|---|
-| Worker crash mid-task | NATS `ack_wait` expires | Message redelivered to another worker, which runs the task again from the start (`finetune_job` is not retried) |
+| Worker crash mid-task | Task lease expires in enforce mode | Sweep queues the next attempt from the beginning, or fails the run and parks the task if the budget is exhausted |
 | Orchestrator crash | K8s liveness probe | Restart; in-flight gRPC retried by clients; run state intact in Postgres |
 | Postgres unavailable | Connection error | Orchestrator readiness returns 503. Workers hold completed results in memory and retry `CompleteTask`. |
 | ClickHouse unavailable | OTel exporter error | Spans buffer at collector (disk-backed queue) up to 1 hour |
-| NATS unavailable | Connection error | Critical path: orchestrator falls back to direct gRPC dispatch (degraded mode) |
+| NATS unavailable | Connection or publish error | The outbox relay retries pending dispatches when JetStream returns |
 | LLM provider rate-limit | LiteLLM error | Retry with exponential backoff; after N retries, fail over to secondary provider |
 | Embedding model unavailable | Qdrant error or timeout | Retriever falls back to BM25-only |
 

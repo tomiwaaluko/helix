@@ -273,11 +273,12 @@ and prints the image ids as evidence. A missing image stops the run; nothing is 
   and project labels, and were created at or after the lock's acquisition time.
 - In `seed`, before any write: `schema_migrations` holds exactly one clean row at the
   reviewed restore version, which must match the latest bundled migration. The pinned
-  `demo-v1` bytes still declare schema `202612150001`. The restore targets `202612240001`
+  `demo-v1` bytes still declare schema `202612150001`. The restore targets `202612240002`
   because the outbox migration adds an empty table and a nullable key that the fixture
   inserts can omit. All thirteen application tables exist and are empty, including
   `task_outbox`. The live comparison also requires an empty outbox and a null
-  `idempotency_key` on every restored run. ClickHouse
+  `idempotency_key` on every restored run, plus the default attempt number and null
+  lease owner and expiry on every restored task. ClickHouse
   has no user table at all. The schema is then applied and compared with the coded column list
   (itself pinned to the migration file by a test) and the production TTLs. The pack path removes
   those TTLs on its empty tables and checks their absence before inserting any fixture rows.

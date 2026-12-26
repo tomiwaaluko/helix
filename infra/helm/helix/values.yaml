@@ -23,6 +23,8 @@ orchestrator:
   replicaCount: 1
   port: 8080
   grpcPort: 50051
+  taskLeases: "off" # off, claim, enforce. See docs/api.md for rollout order.
+  redispatchAfter: "15m"
   resources: {}
   # resources:
   #   requests:
@@ -97,6 +99,9 @@ worker:
   replicaCount: 1
   # REST runs are dispatched to the pool named after their workflow.
   pool: deep_research
+  # true makes both pools claim a task lease before running a task. Turn it on only after
+  # every orchestrator runs with taskLeases claim or enforce. See docs/api.md.
+  taskLeases: false
   resources: {}
   # Pod/container security context (S4.4). The app images are expected to run as an
   # unprivileged numeric user; 65532 is forced so a root-default image still runs non-root.
