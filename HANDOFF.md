@@ -5,6 +5,53 @@
 
 ---
 
+## 2026-12-26 06:19 -05:00 — Devin → next session (S5.4a review fixes, PR #47)
+
+**Task plan position:** S5.4a review findings fixed on PR #47 (`s5-4a-retention`), with
+`origin/master` at `a0826c4` merged in. S5.2c (PR #48) is still a separate slice.
+
+**Shipped:**
+- MinIO: one lifecycle rule that needs the key prefix `2` and the span tag. Setup replaces
+  the old tag-only rule and makes no lifecycle write when the rule is in place. Helm and
+  Compose share `infra/helm/helix/files/span-lifecycle.sh`.
+- ClickHouse: collector startup adds the 90-day TTL only where a table has none. The
+  upgrade guide (`infra/helm/README.md`, "S5.4a retention upgrade") says what is deleted
+  and when, and gives the operator catch-up, one daily partition per command.
+- Postgres: worker pruning uses `FOR UPDATE SKIP LOCKED` and rechecks before deleting.
+  With `tasks.claimed_by` present and no validated, immediate FK to `workers(id)`, it
+  deletes no worker, sets `RetentionResult.WorkersSkipped` and the orchestrator warns.
+
+**Verification:** On the pinned MinIO images, `infra/helm/ci/check-span-lifecycle.sh`
+passed: the tagged dated blob got an expiration header, the tagged artifact and the
+untagged blob got none, the operator rule survived and a second setup wrote nothing.
+The same check failed against the old tag-only script. ClickHouse 24.3 kept a 180-day
+TTL across two startups and deleted the 120-day-old row only when the catch-up ran. An
+ordinary merge of two pre-upgrade parts also deleted their expired rows, which the guide
+now states. Go unit tests, Go lint (also with the integration tag), the Postgres 15 store
+and orchestrator integration suites and the ClickHouse integration suite passed. The
+sandbox suite passed 1051 tests and 34 static checks. The ClickHouse migrations still
+apply through the sandbox statement splitter and pass its TTL check.
+
+**Next:** Hosted checks and the Codex review on PR #47. `helm lint` and the full
+`sandbox-rehearse` ran only in CI.
+
+**Open questions and gotchas:**
+- PR #48 adds `tasks.claimed_by` with no foreign key. Once both PRs are on master, worker
+  pruning is off until a migration adds a validated, immediate FK to `workers(id)`. That
+  migration should index `claimed_by`, because every worker delete checks the column. If
+  terminal tasks keep `claimed_by`, their workers are never pruned.
+- Two sandbox TLS tests in `test_verify.py` fail on local Python 3.14 (the known test CA
+  issue). The local Python 3.12 has no pytest. `make lint` was not run. Worker and
+  dashboard code did not change, so their suites were not run.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+d378df4 Document the retention upgrade and its limits
+On branch t3/fix-retention-review-findings-2
+nothing to commit, working tree clean
+```
+
 ## 2026-12-26 05:14 -05:00 — Codex → next session (S5.4a retention)
 
 **Task plan position:** S5.4a implemented from `origin/master` at `2056c97` (PR #45).
