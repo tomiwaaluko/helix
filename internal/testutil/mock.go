@@ -12,7 +12,8 @@ import (
 // the test can replace; nil fields return zero values / no error by default.
 type MockStore struct {
 	EnsureWorkflowFn   func(ctx context.Context, name string) (string, error)
-	CreateRunFn        func(ctx context.Context, in store.CreateRunInput) (store.Run, store.Task, error)
+	CreateRunFn        func(ctx context.Context, in store.CreateRunInput) (store.RunSubmission, error)
+	PublishOutboxFn    func(ctx context.Context, id int64, publish store.PublishTask) error
 	GetRunFn           func(ctx context.Context, runID string) (store.Run, error)
 	ListTasksForRunFn  func(ctx context.Context, runID string) ([]store.Task, error)
 	ListRunsFn         func(ctx context.Context, status string) ([]store.Run, error)
@@ -32,14 +33,29 @@ func (m *MockStore) EnsureWorkflow(ctx context.Context, name string) (string, er
 	return "workflow-id", nil
 }
 
-func (m *MockStore) CreateRun(ctx context.Context, in store.CreateRunInput) (store.Run, store.Task, error) {
+func (m *MockStore) CreateRun(ctx context.Context, in store.CreateRunInput) (store.RunSubmission, error) {
 	if m.CreateRunFn != nil {
 		return m.CreateRunFn(ctx, in)
 	}
 	run := store.Run{ID: "run-id", WorkflowID: "wf-id", Status: store.RunStatusRunning,
 		Input: in.Input, SubmittedBy: in.SubmittedBy, TraceID: "trace-id"}
 	task := store.Task{ID: "task-id", RunID: "run-id", NodeID: "root", Status: store.TaskStatusReady}
-	return run, task, nil
+	return store.RunSubmission{Run: run, Task: task, OutboxID: 1}, nil
+}
+
+func (m *MockStore) PublishOutbox(ctx context.Context, id int64, publish store.PublishTask) error {
+	if m.PublishOutboxFn != nil {
+		return m.PublishOutboxFn(ctx, id, publish)
+	}
+	return nil
+}
+
+func (m *MockStore) LastPendingOutboxID(context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (m *MockStore) PublishNextOutbox(context.Context, int64, int64, store.PublishTask) (int64, error) {
+	return 0, nil
 }
 
 func (m *MockStore) GetRun(ctx context.Context, runID string) (store.Run, error) {
@@ -116,7 +132,7 @@ func (m *MockStore) Close() {}
 
 // MockPublisher is a test double for dispatch.Publisher.
 type MockPublisher struct {
-	PublishTaskEnvelopeFn func(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error
+	PublishTaskEnvelopeFn func(ctx context.Context, pool, msgID string, env *helixv1.TaskEnvelope) error
 	Published             []*helixv1.TaskEnvelope
 	Disconnected          bool // zero value reports a connected NATS client
 	Closed                bool
@@ -126,9 +142,9 @@ func (p *MockPublisher) IsConnected() bool { return !p.Disconnected }
 
 func (p *MockPublisher) IsClosed() bool { return p.Closed }
 
-func (p *MockPublisher) PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error {
+func (p *MockPublisher) PublishTaskEnvelope(ctx context.Context, pool, msgID string, env *helixv1.TaskEnvelope) error {
 	if p.PublishTaskEnvelopeFn != nil {
-		return p.PublishTaskEnvelopeFn(ctx, pool, env)
+		return p.PublishTaskEnvelopeFn(ctx, pool, msgID, env)
 	}
 	p.Published = append(p.Published, env)
 	return nil

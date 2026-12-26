@@ -12,11 +12,11 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
-	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
 	"github.com/tomiwaaluko/helix/internal/clickhouse"
 	"github.com/tomiwaaluko/helix/internal/dispatch"
 	"github.com/tomiwaaluko/helix/internal/store"
@@ -266,6 +266,26 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 	return false
 }
 
+func readSubmissionKey(w http.ResponseWriter, r *http.Request) (string, bool) {
+	values := r.Header.Values("Idempotency-Key")
+	if len(values) == 0 {
+		return "", true
+	}
+	key := values[0]
+	if len(values) > 1 || len(key) > 255 || !utf8.ValidString(key) || strings.ContainsRune(key, 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Idempotency-Key must be a single UTF-8 value of at most 255 bytes"})
+		return "", false
+	}
+	return key, true
+}
+
+func (h *Handler) publishSubmission(ctx context.Context, outboxID int64, runID, taskID string) {
+	if err := h.store.PublishOutbox(ctx, outboxID, h.nats.PublishTaskEnvelope); err != nil {
+		h.logger.WarnContext(ctx, "inline task dispatch deferred to outbox relay",
+			"run_id", runID, "task_id", taskID, "outbox_id", outboxID, "error", err)
+	}
+}
+
 // createRun handles POST /api/v1/runs.
 func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 	var body createRunBody
@@ -277,19 +297,37 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workflow_name is required"})
 		return
 	}
+	if !store.ValidDispatchPool(body.WorkflowName) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "workflow_name must be a single NATS subject token without dots, whitespace, wildcards (* or >), or control characters",
+		})
+		return
+	}
 
 	inputBytes := []byte(body.Input)
 	if len(inputBytes) == 0 {
 		inputBytes = []byte("{}")
 	}
 
-	in := store.CreateRunInput{
-		WorkflowName: body.WorkflowName,
-		Input:        inputBytes,
-		SubmittedBy:  body.SubmittedBy,
+	key, ok := readSubmissionKey(w, r)
+	if !ok {
+		return
 	}
-
-	run, task, err := h.store.CreateRun(r.Context(), in)
+	// Only keyed runs put submitted_by in the partial unique index.
+	if key != "" && len(body.SubmittedBy) > 512 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "submitted_by must be at most 512 bytes when using Idempotency-Key"})
+		return
+	}
+	sub, err := h.store.CreateRun(r.Context(), store.CreateRunInput{
+		WorkflowName:   body.WorkflowName,
+		Input:          inputBytes,
+		SubmittedBy:    body.SubmittedBy,
+		IdempotencyKey: key,
+	})
+	if errors.Is(err, store.ErrIdempotencyConflict) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": store.ErrIdempotencyConflict.Error()})
+		return
+	}
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "createRun: store.CreateRun failed",
 			"workflow_name", body.WorkflowName,
@@ -299,37 +337,19 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	env := &helixv1.TaskEnvelope{
-		TaskId:          task.ID,
-		RunId:           run.ID,
-		WorkflowName:    body.WorkflowName,
-		WorkflowVersion: 1,
-		NodeId:          "root",
-		InputJson:       inputBytes,
-		AttemptNumber:   1,
-		TraceId:         run.TraceID,
-		Deadline:        time.Now().Add(5 * time.Minute).Format(time.RFC3339),
-	}
-
-	if err := h.nats.PublishTaskEnvelope(r.Context(), body.WorkflowName, env); err != nil {
-		h.logger.ErrorContext(r.Context(), "createRun: dispatch.PublishTaskEnvelope failed",
-			"run_id", run.ID,
-			"task_id", task.ID,
-			"error", err,
-		)
-		// Run is created but not dispatched; surface the error.
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "run created but dispatch failed"})
+	if sub.Replayed {
+		writeJSON(w, http.StatusOK, sub.Run)
 		return
 	}
 
-	h.logger.InfoContext(r.Context(), "run created and dispatched",
-		"run_id", run.ID,
-		"task_id", task.ID,
+	h.publishSubmission(r.Context(), sub.OutboxID, sub.Run.ID, sub.Task.ID)
+	h.logger.InfoContext(r.Context(), "run created",
+		"run_id", sub.Run.ID,
+		"task_id", sub.Task.ID,
 		"workflow_name", body.WorkflowName,
-		"trace_id", run.TraceID,
+		"trace_id", sub.Run.TraceID,
 	)
-
-	writeJSON(w, http.StatusCreated, run)
+	writeJSON(w, http.StatusCreated, sub.Run)
 }
 
 // listRuns handles GET /api/v1/runs.
@@ -855,17 +875,18 @@ func (h *Handler) createFinetuneJob(w http.ResponseWriter, r *http.Request) {
 		body.CorpusAlias = "corpus.active"
 	}
 
-	// The job, its run and root task, and (when embedding jobs are configured) its embedding row
-	// are created and linked in one transaction before anything is dispatched. If that fails
-	// nothing exists and nothing is published; once it commits, a cancel can always find the
-	// linkage, even if the dispatch below fails.
+	key, ok := readSubmissionKey(w, r)
+	if !ok {
+		return
+	}
 	in := store.FinetuneSubmitInput{
 		FinetuneJobInput: store.FinetuneJobInput{
 			TrainSplit:  body.TrainSplit,
 			EvalSplit:   body.EvalSplit,
 			CorpusAlias: body.CorpusAlias,
 		},
-		SubmittedBy: "api",
+		SubmittedBy:    "api",
+		IdempotencyKey: key,
 		TaskInput: func(job store.FinetuneJob) ([]byte, error) {
 			return json.Marshal(map[string]any{
 				"job_id":       job.ID,
@@ -881,37 +902,24 @@ func (h *Handler) createFinetuneJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sub, err := h.finetuneJobs.SubmitFinetuneJob(r.Context(), in)
+	if errors.Is(err, store.ErrIdempotencyConflict) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": store.ErrIdempotencyConflict.Error()})
+		return
+	}
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "createFinetuneJob: SubmitFinetuneJob failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create finetune job"})
 		return
 	}
-	job, run, task := sub.Job, sub.Run, sub.Task
-
-	env := &helixv1.TaskEnvelope{
-		TaskId:          task.ID,
-		RunId:           run.ID,
-		WorkflowName:    "finetune_job",
-		WorkflowVersion: 1,
-		NodeId:          "root",
-		InputJson:       task.Input,
-		AttemptNumber:   1,
-		TraceId:         run.TraceID,
-		Deadline:        time.Now().Add(2 * time.Hour).Format(time.RFC3339),
-	}
-
-	if err := h.nats.PublishTaskEnvelope(r.Context(), "finetune_job", env); err != nil {
-		h.logger.ErrorContext(r.Context(), "createFinetuneJob: dispatch failed",
-			"job_id", job.ID, "run_id", run.ID, "error", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "job created but dispatch failed"})
+	if sub.Replayed {
+		writeJSON(w, http.StatusOK, sub.Job)
 		return
 	}
 
-	h.logger.InfoContext(r.Context(), "finetune job created and dispatched",
-		"job_id", job.ID, "run_id", run.ID, "task_id", task.ID)
-
-	job.RunID = run.ID
-	writeJSON(w, http.StatusCreated, job)
+	h.publishSubmission(r.Context(), sub.OutboxID, sub.Run.ID, sub.Task.ID)
+	h.logger.InfoContext(r.Context(), "finetune job created",
+		"job_id", sub.Job.ID, "run_id", sub.Run.ID, "task_id", sub.Task.ID, "trace_id", sub.Run.TraceID)
+	writeJSON(w, http.StatusCreated, sub.Job)
 }
 
 // listFinetuneJobs handles GET /api/v1/finetune-jobs.

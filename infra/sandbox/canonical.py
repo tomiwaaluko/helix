@@ -13,7 +13,10 @@ PACK_FORMAT = 2
 RETRIEVAL_PROFILE = "sbx03-hash16-bm25-overlap-v1"
 ANCHOR_TOKEN = "__SBX_RESTORE_ANCHOR__"
 ANCHOR_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$")
+# The pinned pack describes its original insert schema. The reviewed additive outbox
+# migration leaves those inserts valid and creates no data of its own.
 PG_VERSION = 202612150001
+PG_RESTORE_VERSION = 202612240001
 EVAL_ID = "sbx03-baseline-v1"
 MODEL_NAME = "helix-sandbox/synthetic-v1"
 WORKFLOW_NAME = "deep_research"
@@ -36,7 +39,7 @@ MAX_FILE_BYTES = 900_000
 MAX_PACK_BYTES = 3_000_000
 PACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 
-# The 12 application tables the migrations create (schema_migrations is not one of them).
+# The application tables on the restore target (excluding schema_migrations).
 PG_APP_TABLES = (
     "workflows",
     "runs",
@@ -50,6 +53,7 @@ PG_APP_TABLES = (
     "embedding_jobs",
     "failure_cases",
     "finetune_jobs",
+    "task_outbox",
 )
 # Tables the pack writes, in foreign-key order, with the ORDER BY used to read them back.
 PG_PACK_TABLES = (

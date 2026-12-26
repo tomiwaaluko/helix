@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Run submissions return 400 for unroutable workflow names or keyed submitter names longer than 512 bytes. The outbox records invalid legacy pools without attempting a JetStream publish.
+
+- The pinned `demo-v1` sandbox pack restores on the outbox migration. The verifier requires the exact reviewed Postgres version, an empty outbox, and null idempotency keys on restored runs.
+
+- Run and finetune submissions commit task dispatch to a Postgres outbox with JetStream retries. Optional idempotency keys let clients recover the original submission without using another canary slot (S5.2b).
+
 - The orchestrator retries overdue finetune and embedding job updates from committed task results after a failed inline finalization (S5.2a).
 
 - Removed the unused NATS completion subscriber. Workers report results through gRPC `CompleteTask`.

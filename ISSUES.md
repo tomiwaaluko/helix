@@ -25,6 +25,35 @@
 
 ## Local sandbox
 
+### An additive Postgres migration blocked the pinned pack restore
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** The daemon-free schema checks and the first-write gate rejected
+  `demo-v1` after the outbox migration. Once the gate passed, the live comparison
+  flagged the new `runs.idempotency_key` column on every restored run.
+- **Root cause:** The verifier used the pack's original insert schema version as
+  the exact target migration version. The live verifier reads every column, and
+  the pinned comparison data predates the new nullable column.
+- **Fix:** Keep the original schema version in the pinned pack and explicitly
+  review `202612240001` as a compatible restore target. Require one clean migration
+  row at that exact version, an empty outbox before and after restore, and an
+  explicit SQL NULL idempotency key on each restored run. The pack bytes and
+  commit pin stay fixed.
+- **Guard:** Tests refuse stale, newer, dirty and unreviewed migration versions
+  before any write, check the target table set against migrations and reject
+  populated untouched tables or missing and non-null idempotency keys after restore.
+
+### The sandbox netless shell tests require Unix host tools
+
+- **Date / session:** 2026-12-26, Codex (PR #45)
+- **Symptom:** Four `test_packenv.py` cases failed on Windows with
+  `dirname is needed by the script`.
+- **Root cause:** Windows reports a `bash` executable, but the tests also need
+  Unix `dirname`, executable bits and a POSIX `PATH`.
+- **Fix:** Run these tests in the Linux Python 3.12 container using a read-only
+  sandbox mount. All 20 `test_packenv.py` cases passed there.
+- **Guard:** The hosted sandbox rehearsal runs the suite on Linux.
+
 ### The hourly canary has no answer for a pack deployment (open: needs a decision)
 
 - **Date / session:** 2026-12-25, Claude Code (follow-ups to PR #36)
@@ -509,6 +538,45 @@
 - **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
 - **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
 
+## Task dispatch
+
+### Dotted workflow names can leave committed tasks unroutable
+
+- **Date / session:** 2026-12-26, Codex (S5.2b)
+- **Symptom:** Submitting `batch.daily` returned 201, but the root task stayed ready while the relay retried dispatch.
+- **Root cause:** Run submissions use the workflow name as the pool. The JetStream filter
+  `helix.tasks.dispatch.*` matches exactly one token after the prefix, so a dotted pool has no matching stream.
+- **Fix:** The runs handler returns 400 for names that cannot be one subject token, and the shared
+  outbox enqueue validates both submission paths. Legacy invalid rows stay pending with a specific
+  `last_error` and a relay warning carrying the outbox ID. The relay skips the broker call and can
+  continue to later rows.
+- **Guard:** HTTP tests cover invalid tokens. A Postgres integration test verifies the failure
+  record and delivery of the next valid row.
+- **Watch for:** Check `task_outbox.last_error` for `dispatch pool must be a single NATS subject token`.
+
+### A long submitter can exceed the keyed submission index limit
+
+- **Date / session:** 2026-12-26, Codex (S5.2b)
+- **Symptom:** A keyed run submission with a long, incompressible `submitted_by` returned 500.
+- **Root cause:** The partial B-tree index stores the submitter and key together. A large submitter
+  can exceed the index tuple limit.
+- **Fix:** The runs handler limits `submitted_by` to 512 bytes when the request includes a nonempty
+  key. The shared key limit is 255 bytes.
+- **Guard:** A Postgres integration test covers the 512-byte boundary, a 5,000-byte submitter with
+  and without a key, and the key limit on both submission routes.
+
+### Retrying the oldest outbox rows can starve later tasks
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** a task that repeatedly fails to publish can keep other committed tasks out of the relay's batch.
+- **Root cause:** an unpublished row keeps its ID and sorts ahead of newer work on every scan.
+  Without an upper bound, continuous inserts can also prevent a scan from wrapping back to earlier failures.
+- **Fix:** the relay advances past each attempted ID, including failures, and wraps at the last
+  pending ID captured at the start of its sweep. It takes one row lock per transaction and bounds
+  each broker publish to 500 ms.
+- **Guard:** Postgres integration tests exercise competing publishers, timeout and retry state.
+  The JetStream integration test verifies relay recovery after a broker failure and a lost acknowledgment.
+
 ## Worker
 
 ### A run cancelled while queued still executes (open)
@@ -520,6 +588,7 @@
   worker never asks for the run's status: the gRPC service has no call for it and the heartbeat
   response carries only `drain`. `CompleteTask` then discards the result as superseded. It
   predates PR #39, but renaming the pool exposes every run cancelled while nothing consumed it.
+  S5.2b can also publish a queued task after cancellation when the inline publish failed.
 - **Fix:** none yet; it needs a proto or dispatch change, so a plan first. For the upgrade
   backlog, "Upgrading from the `research` worker pool" in `infra/helm/README.md` skips the queue.
 - **Guard:** none.
@@ -1059,6 +1128,18 @@
 - **Root cause:** The Docker Desktop Linux engine is unavailable in this session.
 - **Fix:** Compile the integration tests locally and run them in the Postgres CI job.
 - **Guard:** The CI `store` job starts Postgres 15 and runs `make test-store`.
+- **S5.2b follow-up:** `docker desktop start` brought the local engine up. Using `127.0.0.1`
+  for the test database avoided the slow `localhost` connections that used up the store
+  suite's timeout. The outbox tests ran against local Postgres 15 and NATS 2.10.
+
+### Go lint descends into the dashboard's installed dependencies
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** `golangci-lint run ./...` reports `govet` findings in
+  `web/node_modules/flatted/golang/pkg/flatted` after `make lint` installs web dependencies.
+- **Root cause:** The npm package includes a Go package, and the root Go wildcard discovers it.
+- **Fix:** Lint repository packages with `golangci-lint run ./cmd/... ./internal/... ./gen/...`.
+  The Go CI job starts from a checkout without installed dashboard dependencies.
 
 ### MinIO images are gone from Docker Hub
 

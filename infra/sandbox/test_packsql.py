@@ -188,7 +188,7 @@ def test_postgres_application_tables_match_the_migrations():
     created = set()
     for path in sorted((ROOT / "migrations").glob("*.up.sql")):
         created |= set(re.findall(r"CREATE TABLE (\w+) \(", path.read_text()))
-    assert created == set(canonical.PG_APP_TABLES) and len(created) == 12
+    assert created == set(canonical.PG_APP_TABLES)
 
 
 def test_postgres_insert_columns_exist_in_the_migrations():
@@ -208,6 +208,6 @@ def test_finetune_jobs_has_no_config_column_in_the_canonical_columns():
     assert "config" in canonical.PG_INSERT_COLUMNS["embedding_jobs"]
 
 
-def test_pg_version_is_the_latest_migration():
+def test_pg_restore_version_is_the_latest_migration():
     latest = max(int(p.name.split("_", 1)[0]) for p in (ROOT / "migrations").glob("*.up.sql"))
-    assert canonical.PG_VERSION == latest
+    assert canonical.PG_RESTORE_VERSION == latest

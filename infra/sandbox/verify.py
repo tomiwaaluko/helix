@@ -1167,13 +1167,13 @@ class Store(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def gate_facts(store: Store, want_version: int, latest: int) -> list[str]:
+def gate_facts(store: Store, latest: int) -> list[str]:
     """Everything that must be true of a target before the one and only write."""
     errors: list[str] = []
     rows = store.pg_rows(
         "SELECT version::text, CASE WHEN dirty THEN 't' ELSE 'f' END FROM schema_migrations"
     )
-    errors += packverify.migration_problems(rows, want_version, latest)
+    errors += packverify.migration_problems(rows, latest)
     tables = [
         r[0]
         for r in store.pg_rows(
@@ -1224,8 +1224,8 @@ def seed_pack(
     """Restore a reviewed pack exactly once into a target proven fresh.
 
     1. the mount must equal the staged digest and pass the pack validators;
-    2. the target must be fresh: one clean schema_migrations row at the pack's version, the 12
-       application tables present and empty, no ClickHouse user table at all;
+    2. the target must be fresh: one clean schema_migrations row at the reviewed restore
+       version, all application tables present and empty, no ClickHouse user table at all;
     3. the ClickHouse schema is applied and must then equal the coded expectation;
     4. one anchor is chosen; ClickHouse is written, then Postgres in a single transaction.
     A failure after the first ClickHouse insert exits 6: the target is spent, never repaired.
@@ -1239,20 +1239,19 @@ def seed_pack(
         "; ".join(errors[:4]),
     ):
         return rec.finish("seed")
-    manifest = json.loads(files["manifest.json"])
-    want, latest = int(manifest["schema"]["pg_version"]), latest_migration(migrations)
+    latest = latest_migration(migrations)
     wait(lambda: cfg.ch("SELECT 1"))
 
     def migrated() -> None:
         rows = cfg.pg_rows("SELECT version::text FROM schema_migrations")
-        if not rows or not rows[0][0].isdigit() or int(rows[0][0]) < want:
+        if not rows or not rows[0][0].isdigit() or int(rows[0][0]) < canonical.PG_RESTORE_VERSION:
             raise RuntimeError("postgres migrations not applied yet")
 
     try:
         wait(migrated)
     except Exception:  # noqa: BLE001 - the strict gate below names exactly what is wrong
         pass
-    gate = gate_facts(cfg, want, latest)
+    gate = gate_facts(cfg, latest)
     if not rec.check(
         phase,
         "target is provably fresh (migrations, empty tables, no clickhouse tables)",
