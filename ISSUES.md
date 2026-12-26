@@ -25,6 +25,17 @@
 
 ## Local sandbox
 
+### Postgres appeared ready before its TCP listener started
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** On a fresh rehearsal, the orchestrator started migrations as the
+  Postgres container stopped its temporary server, then exited with connection refused.
+- **Root cause:** The Unix-socket probe reported the temporary initdb server healthy.
+  The orchestrator connects over TCP, which that server does not serve.
+- **Fix:** The shared Compose healthcheck polls loopback TCP, which only the final
+  server opens. Both the smoke and pack stacks inherit the probe.
+- **Guard:** The sandbox static checks require the TCP probe.
+
 ### The demo pack outlives telemetry retention
 
 - **Date / session:** 2026-12-26, Codex (S5.4a)

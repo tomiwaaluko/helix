@@ -746,6 +746,11 @@ def cmd_static(env_file: Path | None) -> int:
         svc = default_cfg["services"]
         rec.check(
             phase,
+            "postgres readiness uses TCP after bootstrap",
+            "pg_isready -h 127.0.0.1 " in svc["postgres"]["healthcheck"]["test"][-1],
+        )
+        rec.check(
+            phase,
             "edge and orchestrator bind loopback",
             (
                 svc["edge"]["environment"].get("SANDBOX_EDGE_LISTEN") == "127.0.0.1"
