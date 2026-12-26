@@ -70,6 +70,48 @@ func main() {
 	}
 	defer pg.Close()
 
+	// Everything that can stop startup runs before NATS is configured. In enforce mode
+	// that applies stream limits, which can evict deliveries, so a replica must not get
+	// that far and then exit without ever starting its lease sweeper.
+	// Finetune job store (reuses the same DATABASE_URL; shares the connection pool).
+	fjs, fjsErr := store.NewPostgresFinetuneJobStore(ctx, cfg.DatabaseURL)
+	if fjsErr != nil {
+		// Without this store an accepted completion would leave its jobs in flight for good.
+		log.Error("finetune job store init failed", "err", redact.URLError(fjsErr, cfg.DatabaseURL))
+		os.Exit(1)
+	}
+	defer fjs.Close()
+
+	grpcAddr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.GRPCPort))
+	lis, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		log.Error("grpc listen failed", "addr", grpcAddr, "err", err)
+		os.Exit(1)
+	}
+
+	grpcOpts, err := grpcserver.ServerOptions(grpcserver.ServerConfig{
+		Token:           cfg.GRPCToken,
+		TLSCertFile:     cfg.GRPCTLSCertFile,
+		TLSKeyFile:      cfg.GRPCTLSKeyFile,
+		MaxRecvMsgBytes: cfg.GRPCMaxRecvMsgBytes,
+	})
+	if err != nil {
+		log.Error("grpc server options", "err", err)
+		os.Exit(1)
+	}
+	tlsEnabled := cfg.GRPCTLSCertFile != ""
+	log.Info("grpc security", "auth_enabled", cfg.GRPCToken != "", "tls_enabled", tlsEnabled)
+	if cfg.GRPCToken != "" && !tlsEnabled && !cfg.BindsLoopback() {
+		log.Warn("grpc token sent in plaintext; set HELIX_GRPC_TLS_CERT_FILE/KEY_FILE")
+	}
+
+	httpAddr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.HTTPPort))
+	httpLis, err := net.Listen("tcp", httpAddr)
+	if err != nil {
+		log.Error("http listen failed", "addr", httpAddr, "err", err)
+		os.Exit(1)
+	}
+
 	nc, err := dispatch.NewClient(cfg.NATSURL, cfg.TasksMaxBytes, enforceLeases)
 	if err != nil {
 		log.Error("nats initialization failed", "err", err)
@@ -112,14 +154,6 @@ func main() {
 		}
 	}
 
-	// Finetune job store (reuses the same DATABASE_URL; shares the connection pool).
-	fjs, fjsErr := store.NewPostgresFinetuneJobStore(ctx, cfg.DatabaseURL)
-	if fjsErr != nil {
-		// Without this store an accepted completion would leave its jobs in flight for good.
-		log.Error("finetune job store init failed", "err", redact.URLError(fjsErr, cfg.DatabaseURL))
-		os.Exit(1)
-	}
-	defer fjs.Close()
 	h = h.WithFinetuneJobs(fjs)
 	log.Info("finetune-jobs endpoints enabled")
 
@@ -133,30 +167,6 @@ func main() {
 		log.Info("embedding-jobs endpoints enabled")
 	}
 
-	// Start gRPC server
-	grpcAddr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.GRPCPort))
-	lis, err := net.Listen("tcp", grpcAddr)
-	if err != nil {
-		log.Error("grpc listen failed", "addr", grpcAddr, "err", err)
-		os.Exit(1)
-	}
-
-	grpcOpts, err := grpcserver.ServerOptions(grpcserver.ServerConfig{
-		Token:           cfg.GRPCToken,
-		TLSCertFile:     cfg.GRPCTLSCertFile,
-		TLSKeyFile:      cfg.GRPCTLSKeyFile,
-		MaxRecvMsgBytes: cfg.GRPCMaxRecvMsgBytes,
-	})
-	if err != nil {
-		log.Error("grpc server options", "err", err)
-		os.Exit(1)
-	}
-	tlsEnabled := cfg.GRPCTLSCertFile != ""
-	log.Info("grpc security", "auth_enabled", cfg.GRPCToken != "", "tls_enabled", tlsEnabled)
-	if cfg.GRPCToken != "" && !tlsEnabled && !cfg.BindsLoopback() {
-		log.Warn("grpc token sent in plaintext; set HELIX_GRPC_TLS_CERT_FILE/KEY_FILE")
-	}
-
 	grpcSrv := grpc.NewServer(grpcOpts...)
 	grpcHandler := grpcserver.NewServer(metrics.InstrumentStore(pg, reg), publisher, log)
 	grpcHandler = grpcHandler.WithTaskLeases(cfg.TaskLeases != config.TaskLeasesOff)
@@ -164,7 +174,6 @@ func main() {
 	helixv1.RegisterOrchestratorServer(grpcSrv, grpcHandler)
 
 	// Start HTTP server
-	httpAddr := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.HTTPPort))
 	httpSrv := &http.Server{
 		Addr:              httpAddr,
 		Handler:           h.Router(),
@@ -180,7 +189,7 @@ func main() {
 
 	go func() {
 		log.Info("http server starting", "addr", httpAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpSrv.Serve(httpLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("http server error", "err", err)
 		}
 	}()

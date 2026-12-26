@@ -334,7 +334,10 @@ Read this before you run `helm upgrade` on a release installed before this chang
 1. On the release before S5.4b, complete the [task lease rollout](../../docs/api.md#task-lease-rollout).
    Set `orchestrator.taskLeases: enforce` and `worker.taskLeases: true`. Drain any queued tasks
    submitted before the outbox migration while their messages are still available. A ready task
-   without an outbox row cannot be redispatched automatically.
+   without an outbox row cannot be redispatched automatically. Before setting `enforce`, also
+   wait for finetune jobs started by workers without task claims to finish. They leave the task
+   `ready` while they run, so after `HELIX_REDISPATCH_AFTER` the sweeper publishes the task again
+   and a claiming worker runs the job a second time.
 2. Check `nats stream info HELIX_TASKS` using the orchestrator credentials. The seven-day age
    limit applies to existing messages, and the byte cap can evict messages as soon as the first
    new replica starts. Choose `orchestrator.tasksMaxBytes` to fit the largest stored dispatch
