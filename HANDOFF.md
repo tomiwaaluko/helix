@@ -5,6 +5,34 @@
 
 ---
 
+## 2026-12-26 04:34 -05:00 — Codex → next session (PR #45 dispatch validation)
+
+**Task plan position:** Implemented and verified the two S5.2b review fixes.
+
+**Shipped:** Run submissions reject workflow names that cannot be one NATS subject
+token and keyed submitters longer than 512 bytes. The shared outbox enqueue checks
+the dispatch pool. Legacy invalid pools stay pending with a specific error and the
+relay skips the broker call. The API docs, changelog and issues log cover the fixes.
+
+**Verification:** `make fmt`, `golangci-lint run ./...`, all Go unit tests and the
+full Go integration suite against local Postgres 15, NATS 2.10 and ClickHouse 24.3
+passed. The three test containers were removed.
+
+**Next:** Review the updated PR head. Its body records the duplicate delivery
+window that S5.2c task claims will close.
+
+**Open questions and gotchas:** Finetune submissions use a fixed pool and
+submitter. gRPC has no submission method. The relay keeps legacy failed rows
+visible in `task_outbox.last_error` and logs the corresponding outbox IDs.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+121ff6c Validate task dispatch pools and keyed submitters
+On branch t3/validate-dispatch-inputs
+nothing to commit, working tree clean
+```
+
 ## 2026-12-26 04:18 -05:00 — Codex → next session (S5.2b sandbox rehearsal)
 
 **Task plan position:** Fixed the sandbox restore failure on PR #45.
