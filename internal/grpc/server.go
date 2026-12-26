@@ -3,7 +3,7 @@ package grpcserver
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"time"
@@ -21,23 +21,17 @@ import (
 // FinalizeFinetuneJob finds the finetune job and its embedding job from the task's run and writes
 // both in one transaction.
 type finetuneJobCompleter interface {
-	FinalizeFinetuneJob(ctx context.Context, taskID string, outputJSON []byte, taskStatus string) error
-}
-
-// embeddingJobFinalizer is a narrow interface for the embedding_jobs phase a checkpoint reports.
-// The embedding job's outcome is written by finetuneJobCompleter, together with the finetune job.
-type embeddingJobFinalizer interface {
-	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error
+	FinalizeFinetuneJob(ctx context.Context, taskID string) error
 }
 
 // Server implements helixv1.OrchestratorServer.
 type Server struct {
 	helixv1.UnimplementedOrchestratorServer
+	taskLeases bool
 
-	store         store.Store
-	logger        *slog.Logger
-	finetuneJobs  finetuneJobCompleter  // optional; nil → no-op
-	embeddingJobs embeddingJobFinalizer // optional; nil → no-op
+	store        store.Store
+	logger       *slog.Logger
+	finetuneJobs finetuneJobCompleter // optional; nil → no-op
 }
 
 // NewServer returns a new Server backed by the given store and dispatch client.
@@ -54,13 +48,6 @@ func NewServer(s store.Store, _ dispatch.Publisher, log *slog.Logger) *Server {
 // jobs linked to a task when it completes via CompleteTask.
 func (s *Server) WithFinetuneJobs(fj finetuneJobCompleter) *Server {
 	s.finetuneJobs = fj
-	return s
-}
-
-// WithEmbeddingJobs wires an optional EmbeddingJobStore for updating the embedding job phase
-// from Checkpoint.
-func (s *Server) WithEmbeddingJobs(ej embeddingJobFinalizer) *Server {
-	s.embeddingJobs = ej
 	return s
 }
 
@@ -108,7 +95,7 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 				"worker_id", workerID,
 				"error", hbErr,
 			)
-			return status.Errorf(codes.Internal, "update heartbeat: %v", hbErr)
+			return workerError(hbErr, "update heartbeat")
 		}
 
 		draining, drainErr := s.store.IsWorkerDraining(ctx, workerID)
@@ -117,10 +104,25 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 				"worker_id", workerID,
 				"error", drainErr,
 			)
-			return status.Errorf(codes.Internal, "check draining: %v", drainErr)
+			return workerError(drainErr, "check draining")
 		}
 
-		if sendErr := stream.Send(&helixv1.HeartbeatResponse{Drain: draining}); sendErr != nil {
+		refs, err := parseTaskRefs(req.GetInFlightTasks())
+		if err != nil {
+			return err
+		}
+		if err := s.renewTaskLeases(ctx, workerID, refs); err != nil {
+			return err
+		}
+		cancelTasks, err := s.nonLiveTaskRefs(ctx, refs)
+		if err != nil {
+			return err
+		}
+
+		if sendErr := stream.Send(&helixv1.HeartbeatResponse{
+			Drain:       draining,
+			CancelTasks: cancelTasks,
+		}); sendErr != nil {
 			return status.Errorf(codes.Unavailable, "heartbeat send: %v", sendErr)
 		}
 
@@ -133,12 +135,17 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 	}
 }
 
+// workerError maps a store error from a worker-scoped call. FailedPrecondition tells the
+// worker that its ID is unknown and that it must register again before it retries.
+func workerError(err error, op string) error {
+	if errors.Is(err, store.ErrWorkerNotRegistered) {
+		return status.Error(codes.FailedPrecondition, "worker is not registered")
+	}
+	return status.Errorf(codes.Internal, "%s: %v", op, err)
+}
+
 // finalizeTimeout bounds the job finalization that follows an accepted completion.
 const finalizeTimeout = 10 * time.Second
-
-// checkpointPhases are the embedding_jobs statuses a checkpoint may set. Terminal statuses are
-// written only by completion and cancellation.
-var checkpointPhases = map[string]bool{"mining": true, "training": true, "evaluating": true}
 
 // CompleteTask records the outcome of a task attempt.
 func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequest) (*helixv1.CompleteTaskResponse, error) {
@@ -172,14 +179,13 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 
 	// Linked finetune and embedding jobs are finalized in one short transaction after the accepted
 	// completion committed (no-op for non-finetune tasks). A superseded completion never reaches
-	// it. If it fails the task stays complete and the jobs stay in flight: logged, not retried
-	// here; durable reconciliation is S5.2.
+	// it. If it fails, the reconciler can retry from the same committed result.
 	if s.finetuneJobs != nil && disposition == "accepted" {
 		// The completion is committed and a retry would be superseded, so a worker that
 		// disconnects or times out now must not cancel the finalization.
 		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
 		defer cancel()
-		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(finalizeCtx, storeResult.TaskID, storeResult.OutputJSON, storeResult.Status); fjErr != nil {
+		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(finalizeCtx, storeResult.TaskID); fjErr != nil {
 			s.logger.WarnContext(ctx, "FinalizeFinetuneJob failed (non-fatal)",
 				"task_id", storeResult.TaskID,
 				"error", fjErr,
@@ -196,12 +202,11 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 	return &helixv1.CompleteTaskResponse{Disposition: disposition}, nil
 }
 
-// Checkpoint stores an in-progress task's state for crash recovery and, for
-// finetune_job tasks, updates the linked embedding_jobs phase (best-effort). A checkpoint for a
-// task or run that is already terminal (a late one after a cancel) is acknowledged with the same
-// empty response and ignored by the store, so the worker contract is unchanged.
+// Checkpoint stores an in-progress task's state and linked finetune job progress together.
+// The store acknowledges and ignores a checkpoint for a terminal task or run, for an attempt
+// other than the current one, and for a claimed task from a worker that does not own it.
 func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest) (*helixv1.CheckpointResponse, error) {
-	err := s.store.UpsertCheckpoint(ctx, req.GetTaskId(), int(req.GetAttemptNumber()), req.GetState())
+	err := s.store.UpsertCheckpoint(ctx, req.GetTaskId(), int(req.GetAttemptNumber()), req.GetWorkerId(), req.GetState())
 	if err != nil {
 		s.logger.ErrorContext(ctx, "Checkpoint failed",
 			"task_id", req.GetTaskId(),
@@ -209,22 +214,6 @@ func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest)
 			"error", err,
 		)
 		return nil, status.Errorf(codes.Internal, "upsert checkpoint: %v", err)
-	}
-
-	// Best-effort: detect a {"phase": "..."} state payload and update embedding_jobs.status.
-	if s.embeddingJobs != nil && len(req.GetState()) > 0 {
-		var phasePayload struct {
-			Phase string `json:"phase"`
-		}
-		if jsonErr := json.Unmarshal(req.GetState(), &phasePayload); jsonErr == nil && checkpointPhases[phasePayload.Phase] {
-			if phErr := s.embeddingJobs.UpdateEmbeddingJobPhase(ctx, req.GetTaskId(), phasePayload.Phase); phErr != nil {
-				s.logger.WarnContext(ctx, "UpdateEmbeddingJobPhase failed (non-fatal)",
-					"task_id", req.GetTaskId(),
-					"phase", phasePayload.Phase,
-					"error", phErr,
-				)
-			}
-		}
 	}
 
 	s.logger.DebugContext(ctx, "checkpoint stored",

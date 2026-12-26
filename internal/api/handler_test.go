@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
 	"github.com/tomiwaaluko/helix/internal/api"
 	"github.com/tomiwaaluko/helix/internal/clickhouse"
 	"github.com/tomiwaaluko/helix/internal/store"
@@ -257,8 +256,13 @@ func TestBearerAuth_CorrectToken_Passes(t *testing.T) {
 // ── POST /api/v1/runs ─────────────────────────────────────────────────────────
 
 func TestCreateRun_HappyPath_Returns201WithRunID(t *testing.T) {
-	pub := &testutil.MockPublisher{}
-	h := newHandler(&testutil.MockStore{}, pub)
+	var publishedID int64
+	h := newHandler(&testutil.MockStore{
+		PublishOutboxFn: func(_ context.Context, id int64, _ store.PublishTask) error {
+			publishedID = id
+			return errors.New("nats unavailable")
+		},
+	}, &testutil.MockPublisher{})
 
 	body := `{"workflow_name":"deep_research","input":{"question":"hello"},"submitted_by":"test"}`
 	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/runs", strings.NewReader(body)))
@@ -278,18 +282,8 @@ func TestCreateRun_HappyPath_Returns201WithRunID(t *testing.T) {
 		t.Errorf("want id=run-id, got %v", resp["id"])
 	}
 
-	if len(pub.Published) != 1 {
-		t.Fatalf("expected 1 published envelope, got %d", len(pub.Published))
-	}
-	env := pub.Published[0]
-	if env.GetTaskId() != "task-id" {
-		t.Errorf("want task_id=task-id, got %q", env.GetTaskId())
-	}
-	if env.GetRunId() != "run-id" {
-		t.Errorf("want run_id=run-id, got %q", env.GetRunId())
-	}
-	if env.GetWorkflowName() != "deep_research" {
-		t.Errorf("want workflow_name=deep_research, got %q", env.GetWorkflowName())
+	if publishedID != 1 {
+		t.Errorf("attempted outbox row %d, want 1", publishedID)
 	}
 }
 
@@ -302,6 +296,37 @@ func TestCreateRun_MissingWorkflowName_Returns400(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("want 400, got %d", w.Code)
+	}
+}
+
+func TestCreateRun_InvalidDispatchPool_Returns400(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"dot", `{"workflow_name":"batch.daily"}`},
+		{"space", `{"workflow_name":"batch daily"}`},
+		{"unicode space", `{"workflow_name":"batch\u00a0daily"}`},
+		{"tab", `{"workflow_name":"batch\tdaily"}`},
+		{"single-token wildcard", `{"workflow_name":"batch*"}`},
+		{"multi-token wildcard", `{"workflow_name":">"}`},
+		{"control character", `{"workflow_name":"batch\u007fdaily"}`},
+		{"NUL", `{"workflow_name":"batch\u0000daily"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHandler(&testutil.MockStore{
+				CreateRunFn: func(context.Context, store.CreateRunInput) (store.RunSubmission, error) {
+					t.Error("invalid workflow reached the store")
+					return store.RunSubmission{}, nil
+				},
+			}, &testutil.MockPublisher{})
+			r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/runs", strings.NewReader(tc.body)))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "workflow_name") {
+				t.Fatalf("POST = %d %s, want 400 naming workflow_name", w.Code, w.Body)
+			}
+		})
 	}
 }
 
@@ -318,8 +343,8 @@ func TestCreateRun_InvalidJSON_Returns400(t *testing.T) {
 
 func TestCreateRun_StoreError_Returns500(t *testing.T) {
 	ms := &testutil.MockStore{
-		CreateRunFn: func(_ context.Context, _ store.CreateRunInput) (store.Run, store.Task, error) {
-			return store.Run{}, store.Task{}, fmt.Errorf("db error")
+		CreateRunFn: func(_ context.Context, _ store.CreateRunInput) (store.RunSubmission, error) {
+			return store.RunSubmission{}, fmt.Errorf("db error")
 		},
 	}
 	h := newHandler(ms, &testutil.MockPublisher{})
@@ -1142,9 +1167,10 @@ func (m *mockFinetuneJobStorer) SubmitFinetuneJob(ctx context.Context, in store.
 		return store.FinetuneSubmission{}, err
 	}
 	return store.FinetuneSubmission{
-		Job:  job,
-		Run:  store.Run{ID: "run-id", TraceID: "trace-id", Status: store.RunStatusRunning},
-		Task: store.Task{ID: "task-id", RunID: "run-id", NodeID: "root", Input: input},
+		Job:      job,
+		Run:      store.Run{ID: "run-id", TraceID: "trace-id", Status: store.RunStatusRunning},
+		Task:     store.Task{ID: "task-id", RunID: "run-id", NodeID: "root", Input: input},
+		OutboxID: 1,
 	}, nil
 }
 
@@ -1241,12 +1267,13 @@ func TestCreateFinetuneJob_HappyPath_Returns201(t *testing.T) {
 }
 
 func TestCreateFinetuneJob_SendsTheCanaryUseCountToTheWorker(t *testing.T) {
-	pub := &testutil.MockPublisher{}
-	h := api.NewHandler(&testutil.MockStore{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
+	var taskInput []byte
+	h := api.NewHandler(&testutil.MockStore{}, &testutil.MockPublisher{}, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
 		WithFinetuneJobs(&mockFinetuneJobStorer{
 			submitFn: func(_ context.Context, in store.FinetuneSubmitInput) (store.FinetuneSubmission, error) {
-				job := store.FinetuneJob{ID: "job-006", Status: "pending", EvalSplit: in.EvalSplit, CanaryUses: 6}
+				job := store.FinetuneJob{ID: "job-006", RunID: "run-6", Status: "pending", EvalSplit: in.EvalSplit, CanaryUses: 6}
 				input, err := in.TaskInput(job)
+				taskInput = input
 				return store.FinetuneSubmission{
 					Job:  job,
 					Run:  store.Run{ID: "run-6", TraceID: "trace-6"},
@@ -1262,15 +1289,8 @@ func TestCreateFinetuneJob_SendsTheCanaryUseCountToTheWorker(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("want 201, got %d: %s", w.Code, w.Body.String())
 	}
-	if len(pub.Published) != 1 {
-		t.Fatalf("want 1 published envelope, got %d", len(pub.Published))
-	}
-	env := pub.Published[0]
-	if env.GetTaskId() != "task-6" || env.GetRunId() != "run-6" || env.GetTraceId() != "trace-6" || env.GetWorkflowName() != "finetune_job" {
-		t.Errorf("envelope = %v, want it addressed to the submitted task, run and trace", env)
-	}
 	var input map[string]any
-	if err := json.Unmarshal(env.GetInputJson(), &input); err != nil {
+	if err := json.Unmarshal(taskInput, &input); err != nil {
 		t.Fatalf("task input is not JSON: %v", err)
 	}
 	if input["canary_uses"] != float64(6) || input["job_id"] != "job-006" {
@@ -1326,38 +1346,44 @@ func TestCreateFinetuneJob_AsksForTheEmbeddingRowOnlyWhenConfigured(t *testing.T
 }
 
 func TestCreateFinetuneJob_FailedSubmissionIsNotDispatched(t *testing.T) {
-	pub := &testutil.MockPublisher{}
+	ms := &testutil.MockStore{
+		PublishOutboxFn: func(context.Context, int64, store.PublishTask) error {
+			t.Error("attempted to publish after a failed submission")
+			return nil
+		},
+	}
 	fj := &mockFinetuneJobStorer{
 		submitFn: func(context.Context, store.FinetuneSubmitInput) (store.FinetuneSubmission, error) {
 			return store.FinetuneSubmission{}, errors.New("link failed at db.internal:5432")
 		},
 	}
-	h := api.NewHandler(&testutil.MockStore{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
+	h := api.NewHandler(ms, &testutil.MockPublisher{}, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).
 		WithFinetuneJobs(fj).WithEmbeddingJobs(&mockEmbeddingJobStorer{})
 	w := postFinetune(h.Router())
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("want 500, got %d: %s", w.Code, w.Body.String())
-	}
-	if len(pub.Published) != 0 {
-		t.Fatalf("published %d envelopes after a failed submission, want none", len(pub.Published))
 	}
 	if strings.Contains(w.Body.String(), "db.internal") {
 		t.Errorf("body leaks the underlying error: %s", w.Body.String())
 	}
 }
 
-func TestCreateFinetuneJob_DispatchFailureLeavesTheCommittedJobCancellable(t *testing.T) {
-	pub := &testutil.MockPublisher{
-		PublishTaskEnvelopeFn: func(context.Context, string, *helixv1.TaskEnvelope) error { return errors.New("nats down") },
+func TestCreateFinetuneJob_DispatchFailureReturns201(t *testing.T) {
+	var publishedID int64
+	ms := &testutil.MockStore{
+		PublishOutboxFn: func(_ context.Context, id int64, _ store.PublishTask) error {
+			publishedID = id
+			return errors.New("nats down")
+		},
 	}
 	fj := &mockFinetuneJobStorer{}
-	h := api.NewHandler(&testutil.MockStore{}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).WithFinetuneJobs(fj)
+	h := api.NewHandler(ms, &testutil.MockPublisher{}, slog.New(slog.NewTextHandler(io.Discard, nil)), testToken).WithFinetuneJobs(fj)
 	w := postFinetune(h.Router())
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("want 500, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusCreated {
+		t.Fatalf("want 201, got %d: %s", w.Code, w.Body.String())
 	}
-	if len(fj.submitted) != 1 {
-		t.Errorf("submissions = %d, want 1: the linkage commits before dispatch, so the job can still be cancelled", len(fj.submitted))
+	if len(fj.submitted) != 1 || publishedID != 1 {
+		t.Errorf("submissions = %d, published outbox id = %d, want one of each", len(fj.submitted), publishedID)
 	}
 }
 

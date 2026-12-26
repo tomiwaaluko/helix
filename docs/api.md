@@ -25,7 +25,7 @@ Defined in `proto/helix/v1/`. Generated Python stubs live under `worker/helix/v1
 
 Running without a token is a loopback-only dev mode. The orchestrator refuses to start when `HELIX_GRPC_TOKEN` is empty and `BIND_ADDR` is not a loopback address, and a worker refuses to connect to a non-loopback orchestrator without one. A worker also rejects `HELIX_GRPC_TLS_CA_FILE` with a URL that is not `grpcs://`.
 
-**Limits.** The orchestrator rejects messages over `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4194304, 4 MiB) with `ResourceExhausted`. `CompleteTask` accepts only the statuses `succeeded` and `failed`; anything else returns `InvalidArgument` and writes nothing.
+**Limits.** The orchestrator rejects messages over `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4194304, 4 MiB) with `ResourceExhausted`. `CompleteTask` accepts the statuses `succeeded`, `failed`, and `cancelled`: `cancelled` is superseded when the task, run, or attempt is no longer live and returns `InvalidArgument` without writing when the task's current attempt is still live; any other status returns `InvalidArgument` and writes nothing.
 
 **`CompleteTask` errors** say whether repeating the call can succeed. `NotFound`: unknown or malformed task id. `InvalidArgument`: Postgres cannot store these values (SQLSTATE class 22, e.g. `\u0000` in `output_json`). `Unavailable`: any other store error, including the database being down; retry with backoff.
 
@@ -39,15 +39,100 @@ service Orchestrator {
   rpc Heartbeat(stream HeartbeatRequest) returns (stream HeartbeatResponse);
   rpc CompleteTask(CompleteTaskRequest) returns (CompleteTaskResponse);
   rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
-  rpc GetWorkflow(GetWorkflowRequest) returns (Workflow);
+  rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
 }
 ```
 
-- **RegisterWorker** returns a worker_id, the pools the worker is assigned to, and a lease duration.
-- **Heartbeat** is bidi-streaming. Workers push load metrics every 5s; the orchestrator returns dispatch hints and drain signals. Connection loss past `lease_duration` marks the worker dead and reassigns its in-flight tasks.
-- **CompleteTask** is **idempotent on `(task_id, attempt_number)`**. Workers may retry it freely after partial network failure. The response indicates whether the result was accepted or superseded. A result is superseded, and writes nothing, when its task is already succeeded, failed, cancelled or dead, or its run is already succeeded, failed or cancelled (e.g., the run was canceled).
-- **Checkpoint** persists progress for a long-running task. Stored to Postgres; visibility timeout extends automatically.
-- **GetWorkflow** returns the materialized DAG for the run a task belongs to, used by workers that branch on prior task outputs.
+- **RegisterWorker** returns a worker UUID and the lease duration in seconds.
+- **ClaimTask** takes the task UUID, dispatch attempt number, and worker UUID. `granted`
+  starts a 30-second lease for a ready task or extends the same owner's live lease.
+  `held` asks the worker to delay redelivery while the attempt is held, including after
+  expiry while it awaits the sweeper. `superseded` asks the worker to ack and skip an
+  unknown task, mismatched attempt, or terminal task or run. `FAILED_PRECONDITION` means
+  the worker UUID has no `workers` row, for example after worker pruning: the worker
+  registers again and claims with its new UUID. The claim locks the worker row, and
+  `tasks.claimed_by` references `workers(id)`, so the owner of a claim cannot be deleted.
+- **Heartbeat** is bidirectional. Every 10 seconds the worker reports load and the
+  `(task_id, attempt_number)` pairs it is executing or still reporting. The server answers
+  each request with a drain flag and `cancel_tasks` (any refs from `in_flight_tasks` whose
+  task or run is no longer live, or whose attempt was superseded), and renews that worker's
+  matching, unexpired leases for 30 seconds. It ends the stream with `FAILED_PRECONDITION` for
+  an unregistered worker, which then registers again. A worker replaces a stream that has not
+  answered 10 seconds after a response was due. On `cancel_tasks`, the worker cancels matching
+  in-flight handlers, signals threaded training to stop cooperatively while holding its slot
+  until the thread exits, cleans its checkpoint directory, and reports `status = "cancelled"`.
+- **CompleteTask** records a result and returns `accepted` or `superseded`. Terminal tasks
+  and runs always supersede late results. In every lease mode a result is also superseded
+  when its attempt number differs from the task's current attempt, or when the task is
+  claimed and the result's `worker_id` is not the owner. An unclaimed task accepts a result
+  for its current attempt from any worker. Superseded results leave state unchanged. A
+  `cancelled` status returns `superseded` when the task, run, or attempt is non-live and
+  returns `InvalidArgument` on a live current attempt.
+- **Checkpoint** persists progress for a long-running task in Postgres. Field 4, `worker_id`,
+  names the sender. A checkpoint that `CompleteTask` would supersede is acknowledged and
+  ignored, so a stale attempt cannot replace the current checkpoint or advance the linked
+  jobs. Workers send JetStream `in_progress` separately to extend the broker's visibility
+  timeout.
+
+#### Task lease rollout
+
+Set `HELIX_TASK_LEASES` on the orchestrator and `HELIX_WORKER_TASK_LEASES=1` on the workers.
+Both default to off. A worker with the setting off never calls `ClaimTask`, so an orchestrator
+outage delays its reports and cannot keep a task from running. The startup migration adds
+the lease columns and applies to all three orchestrator modes. Every mode fences `CompleteTask`
+and `Checkpoint` by attempt and owner. The mode controls only `ClaimTask`, renewals and the sweep.
+
+1. Roll all orchestrators to this release in `claim`, and wait until no replica of an earlier
+   release is left. An earlier release accepts a result for any attempt, so it must never run
+   beside a replica that sweeps. Claims and renewals are live. Keep this phase brief: an
+   expired claim waits for enforcement, and a claimed task accepts only its owner's result.
+2. Roll workers with `HELIX_WORKER_TASK_LEASES=1`. A worker that receives `UNIMPLEMENTED` from
+   an old orchestrator or from `off` mode uses legacy delivery. It retries a claim that failed
+   with an outage code up to five times, with about 8 seconds of backoff in total, under the
+   same worker UUID. That renews a claim whose response was lost. Then it leaves the delivery
+   to the broker. A claiming worker therefore starts no task while the orchestrator is
+   unreachable. Old orchestrators ignore
+   heartbeat field 4 and checkpoint field 4.
+3. After all workers claim and any legacy work in progress has drained, roll orchestrators
+   to `enforce`, which adds the sweep. `claim` and `enforce` replicas of this release can run
+   side by side during the roll, because both fence.
+4. Before leaving `enforce`, for a rollback or a return to `claim` or `off`, stop new
+   submissions and wait until no task is `ready` or `running`. Leaving `enforce` stops the
+   sweeper, and a `ready` task whose message the stream already evicted has no other way back:
+   it has no unpublished outbox row and nobody has claimed it. Restoring `enforce` recovers it.
+   Then drain active claimed work, turn the worker setting off, set `off` and let
+   the relay drain unpublished outbox rows before downgrading. `off` is the default and leaves
+   the outbox relay enabled. It still fences: a task left claimed accepts only its owner's
+   result and stays `running` until an `enforce` replica sweeps it.
+
+In `enforce`, the sweeper checks every 10 seconds. After an expired lease, it queues the next
+attempt from the beginning. `deep_research` and other workflow pools have three executions,
+and `finetune_job` has one. A published delivery that remains ready for
+`HELIX_REDISPATCH_AFTER` (a positive duration, default `15m`) is republished with a new
+dispatch number. The sweep allows three such republishes after the initial dispatch or
+the most recent execution retry. Unclaimed deliveries consume only the redispatch budget.
+A task that exhausts either budget becomes `dead`, the run becomes `failed`, and the
+dead-letter row records `lease_expired` or `never_claimed`. The projection reconciler
+then fails any linked finetune and embedding jobs still in flight.
+
+#### Task stream limits
+
+`HELIX_TASKS` uses Limits retention, oldest-first eviction, file storage, one replica, and a
+two-minute publish deduplication window. With `HELIX_TASK_LEASES=enforce`, orchestrator startup
+sets a seven-day maximum age and a 1 GiB default byte cap. Set `HELIX_TASKS_MAX_BYTES` to a
+positive integer in bytes to change the cap. In `off` (the default) and `claim`, startup removes
+both limits because recovery of evicted dispatches requires enforcement. Keep the mode and cap
+consistent across replicas. The last successful startup determines the shared stream settings.
+
+Either limit can remove an undelivered or unacknowledged message. JetStream can acknowledge a
+publish and immediately evict the message if it alone exceeds the cap. Size the cap
+above the largest stored dispatch, including NATS headers and storage overhead. In enforce
+mode, the recovery rules above apply even after the broker has removed the original message.
+The stream does not distinguish retries from new work, so while the backlog exceeds the
+cap, a republished dispatch can evict another one, including an earlier retry. The sweeper
+handles at most 100 tasks of each kind every 10 seconds, and a task that keeps losing this race
+ends as `never_claimed`. A running task can still renew its lease and complete through gRPC. A ready task needs an
+outbox row for automatic redispatch. [Upgrade procedure](../infra/helm/README.md#s54b-task-stream-upgrade)
 
 ### EvalRunner service
 
@@ -92,14 +177,42 @@ Request bodies are capped at 1 MiB; a larger body gets `413 {"error":"request bo
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/v1/runs` | Submit a run. Body: `{workflow_id, input, idempotency_key?}` |
+| POST | `/api/v1/runs` | Submit a run. Body: `{workflow_name, input?, submitted_by?}` |
 | GET | `/api/v1/runs/{run_id}` | Fetch run state including task tree |
 | GET | `/api/v1/runs` | List runs, filterable by `workflow_id`, `status`, `created_after` |
 | POST | `/api/v1/runs/{run_id}/cancel` | Cancel a run that has not finished. Repeating it on a cancelled run is a no-op. See "Cancelling a run". |
 | GET | `/api/v1/runs/{run_id}/events` | SSE stream of lifecycle events (`task.started`, `task.completed`, `task.failed`, `run.completed`, `run.failed`, `checkpoint.created`) |
 | POST | `/api/v1/runs/{run_id}/replay` | Create a new run that replays this one. Body: `{mode: "deterministic"|"live", overrides?}` |
 
-`idempotency_key` is honored for 24h; resubmitting the same key returns the original run_id.
+#### Submitting runs and finetune jobs
+
+`POST /api/v1/runs` and `POST /api/v1/finetune-jobs` return `201 Created` once the resource and
+its task dispatch are committed to Postgres. The orchestrator tries to publish inline and retries
+pending dispatches in the background. A failed inline publish still returns `201`.
+JetStream deduplicates attempts to publish the same task within its duplicate window, which
+defaults to two minutes.
+
+`POST /api/v1/runs` uses `workflow_name` as the dispatch pool. It returns `400 Bad Request`
+when the name is empty or contains a dot, whitespace, a wildcard (`*` or `>`), or a control
+character. Finetune jobs use the fixed dispatch pool `finetune_job`.
+
+Send an optional `Idempotency-Key` header to safely retry a submission after a lost response.
+A repeat on the same endpoint returns `200 OK` with the current representation of the original
+run or job. The first successful submission wins even if a later valid body differs. A repeat
+creates no rows and uses no additional finetune canary slot. Keys are case-sensitive, scoped to
+`submitted_by`, and retained with the run. The run endpoint uses the optional body field
+(`""` when omitted). The finetune endpoint uses the fixed submitter `api`.
+
+Both endpoints share the key namespace. If that submitter already used the key on the other
+endpoint, the response is `409 Conflict`. Both endpoints return `400 Bad Request` for multiple
+key values or a key that exceeds 255 bytes, is invalid UTF-8, or contains a NUL character.
+`POST /api/v1/runs` also returns `400 Bad Request` when a nonempty key accompanies a
+`submitted_by` longer than 512 bytes. An empty or omitted key makes each valid request a new
+submission without that submitter limit.
+
+During a rolling upgrade, enable keyed clients once all orchestrators support the header.
+Older replicas ignore it. The migration queues new submissions only. Before rolling back the
+orchestrators, drain unpublished outbox rows so pending tasks can reach JetStream.
 
 > **Implemented (M1–M5):** `POST`/`GET`/list/cancel/trace on `/api/v1/runs`. As of M4,
 > `GET /api/v1/runs/{run_id}` returns run fields plus a `tasks` array. As of M5,
@@ -126,11 +239,15 @@ already succeeded, failed or died keep their status and attempt history.
 A cancelled finetune job gets `finetune_jobs.status = 'cancelled'`. Its embedding job, if it was
 still in flight (`queued`, `mining`, `training`, `evaluating`), becomes `failed` with
 `metrics.reason = "cancelled"`; metrics already recorded stay. Jobs already in a terminal status
-are left alone. A cancel does not interrupt a worker that is already running the task (worker-side
-propagation is a later slice). A result the worker sends afterwards is rejected (`CompleteTask`
-returns `superseded`). A checkpoint it sends afterwards is acknowledged and ignored: the `Checkpoint`
-RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
-nor the embedding job phase changes. Neither can change any of the state above.
+are left alone. Queued tasks are dropped at `ClaimTask` (`superseded`). Running workers hear about
+the cancellation on their next heartbeat (~10 s) via `cancel_tasks`, cancel in-flight I/O or
+cooperatively stop threaded training while holding its slot until the thread exits, clean up the
+checkpoint directory, and report `status = "cancelled"` (`CompleteTask` returns `superseded`).
+Before `set_alias` swaps `corpus.active`, a claiming worker also re-checks `ClaimTask` and aborts
+the swap if `superseded` or `held` (leaving only the millisecond window between that check and the
+swap). A result or checkpoint the worker sends after cancellation is superseded or ignored: the
+`Checkpoint` RPC still returns an empty response, and the stored checkpoint and both job
+projections stay as they were at cancellation.
 
 When a worker reports a finetune task result and `CompleteTask` accepts it, the orchestrator then
 writes the finetune job and its embedding job in one short transaction. Both are found through the
@@ -163,15 +280,16 @@ is `incomplete result: <code>`):
 The outcome is read once, from the exact lower-case `outcome` key, and that one value sets the
 status, the raw `outcome`, `metrics.outcome` and the promotion flag. Keys that differ only by case
 (`Outcome`, `Triplets`) are ignored, so `{"outcome":"archived","Outcome":"promoted"}` is
-`archived`. `config`, `gate`, `paired` and `deltas` are opaque on purpose: any value representable as Postgres `jsonb`
-(`"gate": false`, `"deltas": {}`) is stored as the worker sent it and its shape is not checked;
-only a `null` or absent `config` becomes `{}`.
+`archived`. The worker's `gate`, `paired` and `deltas` values are stored as opaque Postgres
+`jsonb`. A result with no allowed training config fields preserves `embedding_jobs.config`,
+which starts as `{}`.
 
 What can reach the finalizer: `tasks.output` is JSONB, so invalid JSON (and whitespace-only
 bytes) makes `CompleteTask` fail before it accepts anything. The worker gets an error, nothing is
 written, and the jobs stay in flight; it can retry with valid output. Only a missing output (no
-bytes, which stores a null output) and values representable as Postgres `jsonb` are accepted and then
-finalized as above. The finalizer also handles invalid bytes if called directly with them.
+bytes, which stores a null output) and values representable as Postgres `jsonb` are accepted.
+Inline finalization and periodic recovery both validate the stored JSONB representation, including
+any normalization PostgreSQL applied to number spellings and duplicate keys.
 
 For an incomplete result whose object is still well-typed (`missing_outcome`,
 `unsupported_outcome`), its metrics, counts, config and artifact are still recorded, and a `reason`
@@ -179,22 +297,40 @@ the worker sent moves to `metrics.worker_reason`. A valid result keeps the worke
 `metrics.reason`. A task reported `failed` fails both jobs
 without reading the output. Every `failed` embedding job from these paths records
 `metrics.reached_evaluating`, true when its stored status before the write was `evaluating`.
-A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`.
-A status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
-completion, a cancelled job and a job already finalized are left unchanged. That write follows the
-completion's commit, so if it fails the task is complete and the jobs stay in flight (logged);
-recovery is S5.2.
+A phase checkpoint stores the raw task state and updates both linked jobs in the same
+transaction. The accepted phases `mining`, `training`, and `evaluating` appear under those names
+on the embedding job and as `mining`, `training`, and `promoting` on the finetune job returned by
+`GET /api/v1/finetune-jobs` and `GET /api/v1/finetune-jobs/{job_id}`. Statuses advance only.
+A delayed training checkpoint can fill an empty config while both jobs are active. If the
+checkpoint commits before cancellation, the cancelled job retains the config.
+
+The embedding job list and detail return the stock worker's training hyperparameters in
+`config`. Checkpoints, final results, and reads of legacy rows apply the same allowlist.
+
+| Fields | Accepted values |
+|---|---|
+| `lr`, `warmup_ratio` | JSON numbers |
+| `batch_size`, `epochs`, `negatives_per_query`, `seed` | JSON integers |
+| `loss` | `"info_nce"` |
+
+A checkpoint or completion config can contain a subset of these fields. Unknown fields and
+values of the wrong type are omitted.
+
+Reads also return two labels on seeded rows: `synthetic` (boolean) and `provenance`
+(`authored`, `authored-state` or `offline-replay`). Checkpoints and results cannot write them.
+
+A superseded completion, a cancelled job and a job already finalized are left unchanged. If the
+write after the completion's commit fails, the task is complete and the jobs stay in flight.
+The orchestrator retries from committed task state every 30 seconds once the run has been
+finished for a minute. Recovery treats a `dead` task as failed.
 
 Failure and rollout notes:
 
-- **Creating a finetune job is not atomic with its dispatch**, as at the base. `POST
-  /api/v1/finetune-jobs` commits the job, run, task and embedding row together, then publishes the
-  task to NATS. If the publish fails, or the response is lost after the commit, the client sees a
-  `500` although the job exists. It counts toward its eval split's canary use count even after cancellation. Check for the original job (`GET /api/v1/finetune-jobs`) before retrying the `POST`,
-  or a retry creates a second job. The job can be cancelled from the dashboard either way. Durable
-  recovery of an undispatched task is the later S5.2 slice (no outbox here).
-- **Cancel does not interrupt a worker.** A running task keeps computing until it reports, and the
-  report is then superseded (worker-side propagation is S5.3).
+- **Mixed-version worker cancellation.** Workers on releases before S5.3 ignore
+  `HeartbeatResponse.cancel_tasks` and keep running until `CompleteTask` returns `superseded`;
+  orchestrators before S5.3 never send `cancel_tasks`. Workers without `HELIX_WORKER_TASK_LEASES=1`
+  or against an `off`-mode orchestrator do not call `ClaimTask` before running or before
+  `set_alias`.
 - **Runs cancelled before this change are not reconciled.** The old cancel marked only the run and
   its tasks, so a legacy cancelled run can still have a live finetune job or an in-flight embedding
   job. Repeating the cancel on it returns `200` and, by design, changes nothing; this slice makes no
@@ -234,6 +370,8 @@ Workflows are registered at worker startup by importing the module containing `@
 | GET | `/api/v1/spans/{span_id}` | Single span detail, with blobs inlined when under 64KB. |
 
 The dashboard hydrates blobs lazily on click.
+Run records remain available after their spans, LLM calls and retrievals expire at 90 days.
+Tagged offloaded payloads also expire 90 days after upload. [Data retention](data-model.md#data-retention)
 
 ### Datasets
 

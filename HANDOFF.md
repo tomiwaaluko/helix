@@ -5,6 +5,1095 @@
 
 ---
 
+## 2026-12-26 11:45 -05:00 — Claude Code (T3 captain) → next session (S5 plan merged)
+
+**Task plan position:** Every step of `docs/s5-plan.md` is merged, ending with PR #51 (`7ffb89b`).
+This entry also carries the 2026-12-25 handoff from PR #41, filed below in date order.
+
+**Upgrade notes before running this on an existing install:**
+
+- ClickHouse (after PR #47): merges can delete rows older than 90 days. Export them or lengthen
+  the TTL first.
+- S5.3 (PR #50): upgrade orchestrators before workers. Repoint `corpus.active` before rolling
+  workers back.
+- S5.4b (PR #51): stream limits apply only with `HELIX_TASK_LEASES=enforce`. The default, `off`,
+  leaves `HELIX_TASKS` unbounded. Changing the default is the maintainer's decision.
+
+**Next (TODO Tomiwa):** The Oracle Always Free VM (SBX-05) is not created yet: every attempt so
+far hit no A1 capacity. The public edge (SBX-06) needs separate approval.
+
+`git log -1 --oneline origin/master` before this entry:
+
+```
+7ffb89b Bound the HELIX_TASKS JetStream stream in place (S5.4b) (#51)
+```
+
+---
+
+## 2026-12-26 11:22 -05:00 — Claude Code → next session (PR #51 second review)
+
+**Task plan position:** S5.4b, PR #51, last step of the S5 plan.
+
+**Shipped:** The orchestrator binds its listeners and opens the finetune store before it
+configures `HELIX_TASKS`, so a replica that fails to start applies no limits. Docs cover the
+wait needed before leaving `enforce`, retry eviction under a backlog larger than the cap, and
+the legacy finetune rerun.
+
+**Verification:** `gofmt`, `go build ./...`, `go vet ./cmd/...` and the collector, orchestrator
+and dispatch unit tests passed. Integration suites are left to hosted CI.
+
+**Next:** Green CI and Codex review on the new head, then merge.
+
+**Open questions and gotchas:** Stream limits apply only with `HELIX_TASK_LEASES=enforce`. The
+default is `off`, which leaves the stream unbounded. Changing the default is the maintainer's call.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+bc44443 Configure task stream limits only after startup can succeed
+HEAD detached from fa00b0f
+nothing to commit, working tree clean
+```
+
+---
+
+## 2026-12-26 11:05 -05:00 — Codex CLI → next session (PR #51 review fixes)
+
+**Task plan position:** S5.4b review fixes are complete on the PR branch, based on `28158df`.
+
+**Shipped:** Startup gates both `HELIX_TASKS` limits on lease enforcement and clears existing
+limits in `off` or `claim`. The forced-expiry test requires a dedicated disposable broker.
+Startup errors identify the cap setting, the upgrade docs cover quota checks and mixed-replica
+behavior, the sandbox honors its run env file, and the redelivery fixture reuses existing streams.
+
+**Verification:** `gofmt`, `go vet`, Go unit and integration suites, Ruff, and all seven worker
+redelivery tests passed. A live enforce-to-off restart retained dispatches above the former cap.
+Helm lint, rendering, NATS permissions with Compose and rendered Helm credentials, and sandbox
+static and Compose precedence checks passed. Sandbox pytest had 1,026 passes and 28 skips on
+Windows. The four Unix shell tests that failed there passed in Linux Python 3.12.
+
+**Next:** Review the updated PR and its hosted checks. Follow the Helm upgrade steps when
+rolling out stream limits.
+
+**Open questions and gotchas:** A Kubernetes rollout and the live demo-pack rehearsal were
+outside local verification. The last successful startup sets the shared stream limits, so use
+the same mode and cap on all orchestrator replicas.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+c3f62f7 Gate task stream limits on lease enforcement
+HEAD detached from 28158df
+nothing to commit, working tree clean
+```
+
+---
+
+## 2026-12-26 10:42 -05:00 — Codex CLI → next session (S5.4b task stream limits)
+
+**Task plan position:** S5.4b is implemented on `t3/s5-4b-stream-limits`, based on the S5.3
+merge `b5a620f`. S5.4c was already in master.
+
+**Shipped:** Orchestrator startup creates or updates `HELIX_TASKS` in place with a seven-day
+age limit and a configurable byte cap. The local Make target, sandbox Compose and Helm expose
+the 1 GiB default and support overrides.
+
+**Verification:** Go formatting, vet, unit tests and the Go integration suite passed with
+disposable NATS 2.10.29, Postgres 15 and ClickHouse 24.3. The Linux test container also passed
+vet, unit tests and repeat runs of the stream upgrade, lease and outbox tests. NATS accepted the
+update with both the Compose and rendered Helm orchestrator credentials and denied it for
+workers. Helm lint and the Make, Compose and Helm default and override checks passed.
+
+**Next:** Review the PR against master. For an existing deployment, complete the documented
+lease-enforcement rollout and drain queued tasks from before the outbox migration before
+applying the limits.
+
+**Open questions and gotchas:** A resize can evict live deliveries. Even an oversized publish
+can receive an ACK before immediate eviction. With enforcement, ready tasks with outbox rows
+and abandoned leases recover subject to their budgets. A Kubernetes rollout was not exercised.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+7309e2b Bound the HELIX_TASKS JetStream stream in place (S5.4b)
+On branch t3/s5-4b-stream-limits
+Your branch is ahead of 'origin/master' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+---
+
+## 2026-12-26 10:17 -05:00 — Claude Code → next session (PR #50 pre-swap heartbeat retry)
+
+**Task plan position:** S5.3 is PR #50, open. S5.4b is not started.
+
+**Shipped:** The pre-swap heartbeat now retries with the claim delays before failing a fine-tune.
+Documented the S5.3 upgrade and rollback order in `infra/helm/README.md`.
+
+**Verification:** `ruff check` and `ruff format` clean; 160 targeted tests pass, 2 known Windows failures.
+
+**Next:** Codex review and CI, merge, then S5.4b.
+
+**Open questions and gotchas:** A cancellation first seen by the pre-swap heartbeat reports
+`succeeded` with an archived outcome, which the store supersedes. Left as is.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+97d9514 Record PR 50 cancellation follow-up handoff
+HEAD detached at 97d9514
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   docs/s5-plan.md
+	modified:   infra/helm/README.md
+	modified:   worker/helix/runtime/remote_engine.py
+	modified:   worker/tests/test_finetune_worker.py
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+---
+
+## 2026-12-26 10:08 -05:00 — Codex CLI → next session (PR #50 review fixes)
+
+**Task plan position:** S5.3 review fixes are ready for PR #50. S5.4b remains next.
+
+**Shipped:** The pre-swap heartbeat checks the exact task attempt regardless of lease
+mode. Each execution owns its checkpoint directory, S3 key and Qdrant collection.
+Cancellation waits for training and upload, takes precedence over a training error and
+cleans the checkpoint before releasing the slot. Heartbeats track duplicate handlers
+individually. Serving loads both legacy and execution-specific artifacts.
+
+**Verification:** Regression tests failed on the original head for all five findings
+and pass after the fixes. Ruff lint and format checks and `go test ./internal/minio` passed.
+The targeted worker suite passed 280 tests after excluding three failures reproduced on
+`abe8a14` (two Windows path assertions and one safetensors mmap error), plus five cases
+whose test sets the holdout unlock variable. Strict mypy reported the same two errors at
+both heads, in `rate_limit.py:84` and `train.py:117`, with the installed libraries.
+
+**Next:** Check PR CI and review before merging. Upgrade serving readers before
+enabling a writer that publishes execution-specific checkpoints.
+
+**Open questions and gotchas:** Cancellation can still race with the Qdrant swap after
+the final heartbeat. See D6 in `docs/s5-plan.md`.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+ea9dc33 Fence fine-tune promotion and isolate cancelled executions
+HEAD detached from abe8a14
+nothing to commit, working tree clean
+```
+
+---
+
+## 2026-12-26 09:20 -05:00 — Claude Code → next session (PR #50 slot fix and master merge)
+
+**Task plan position:** S5.3 is PR #50, open. S5.4b (`HELIX_TASKS` limits) is not started.
+
+**Shipped:** Fixed the Codex finding that a cancelled fine-tune freed its training slot while a model
+thread was still running (`worker/helix/runtime/threads.py`), and merged `origin/master` (#49).
+
+**Verification:** `ruff check` and `ruff format --check` on `worker/helix` and `worker/tests` clean;
+targeted pytest 2 failures, both the known Windows `test_main_*` tests. Linux CI covers the rest.
+
+**Next:** independent review of #50, Codex review and green CI, merge, then S5.4b.
+
+**Open questions and gotchas:** See the new `ISSUES.md` entry about cancelled `to_thread` calls.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b98f9a0 Propagate run and task cancellations to running workers (S5.3)
+HEAD detached at b98f9a0
+You have unmerged paths.
+  (fix conflicts and run "git commit")
+  (use "git merge --abort" to abort the merge)
+
+Changes to be committed:
+	modified:   ISSUES.md
+	modified:   docs/data-model.md
+	modified:   infra/sandbox/README.md
+	modified:   infra/sandbox/canonical.py
+	modified:   internal/store/export_test.go
+	modified:   internal/store/retention_integration_test.go
+	new file:   migrations/202612260001_retention_indexes.up.sql
+
+Unmerged paths:
+  (use "git add <file>..." to mark resolution)
+	both modified:   CHANGELOG.md
+	both modified:   HANDOFF.md
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   ISSUES.md
+	modified:   worker/helix/rag/embedder_resolver.py
+	modified:   worker/helix/rag/promotion/promote.py
+	modified:   worker/helix/worker/__main__.py
+	modified:   worker/tests/test_finetune_worker.py
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	worker/helix/runtime/threads.py
+```
+
+---
+
+## 2026-12-26 08:38 -05:00 — Antigravity → next session (S5.3 cancellation propagation)
+
+**Task plan position:** Implemented S5.3 (cancellation reaches running workers, section 3 of
+`docs/s5-plan.md`) on branch `t3/s5-3-cancellation-running-workers` from `origin/master`
+(`b04e6b5`).
+
+**Shipped:**
+- Proto & stubs: added `repeated TaskRef cancel_tasks = 2;` to `HeartbeatResponse` in
+  `proto/helix/v1/orchestrator.proto` and regenerated `gen/go/helix/v1/orchestrator.pb.go` and
+  `worker/helix/v1/orchestrator_pb2.py` with the committed toolchain versions (`protoc` 3.21.12,
+  `protoc-gen-go` v1.36.11, `protoc-gen-go-grpc` 1.6.2, `grpcio-tools` 1.81.1 / protobuf 6.33.5)
+  with zero version-only churn.
+- Orchestrator store & gRPC: added `Store.NonLiveTasks` (`internal/store/leases.go`) to return
+  non-live, missing, or attempt-superseded `in_flight_tasks` refs on `Heartbeat`
+  (`internal/grpc/server.go`, `internal/grpc/leases.go`); updated `validateReportedStatus`,
+  `completeTaskCode`, and `CompleteTask` (`internal/grpc/validate.go`, `internal/store/errors.go`,
+  `internal/store/pg.go`) so worker `status="cancelled"` returns `"superseded"` on non-live or
+  superseded attempts and `InvalidArgument` (`ErrInvalidStatus`) if the current attempt is still live.
+- Python worker & trainer: updated `RemoteEngine` (`worker/helix/runtime/remote_engine.py`) to
+  include active in-flight tasks in `HeartbeatRequest.in_flight_tasks`, cancel matching in-flight
+  handler tasks on `HeartbeatResponse.cancel_tasks`, and report `status="cancelled"` (while
+  preserving shutdown nak semantics). Updated `train_embedding` (`worker/helix/rag/trainer/train.py`)
+  to use `SentenceTransformerTrainer` with `_StopTrainingCallback` (`TrainerCallback`) and
+  `stop_event`, and `_run_finetune_job` (`worker/helix/worker/__main__.py`) to cooperatively set
+  `stop_training`, shield training and cleanup from repeated cancellations while holding
+  `_TRAINING_SLOTS` until the training thread exits, and remove `output_dir`. Wired pre-`set_alias`
+  re-claim (`_reclaim_task` → `_TaskCtx.reclaim` → `promote_candidate(..., before_promote=...)` in
+  `worker/helix/rag/promotion/promote.py`).
+- Docs & tests: updated `docs/api.md`, `docs/architecture.md`, and `CHANGELOG.md`; added Go unit,
+  Postgres+NATS integration, and Python unit tests.
+
+**Verification:**
+- `gofmt -l cmd internal gen` (empty), `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run --build-tags integration ./cmd/... ./internal/... ./gen/...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed across all packages.
+- Integration suites against throwaway `postgres:15` and `nats:2.10` (`-js`) containers
+  (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 240s -v`):
+  all `cmd/orchestrator` and `internal/store` tests passed including `TestNonLiveTasksAndCancelledCompletion`
+  and `TestTaskLeaseJetStreamDuplicateAndRecovery`; containers removed afterwards.
+- Worker checks: `ruff format --check .`, `ruff check .`, `mypy --strict helix/` passed (52 files);
+  `pytest` on `test_remote_engine_ack.py`, `test_remote_engine_leases.py`, `test_trainer.py`,
+  `test_promotion.py` passed (139 passed), `test_finetune_worker.py` passed (57 passed, 2 pre-existing
+  Windows path assertions deselected), and full `tests/ --ignore=tests/integration` (with the 2
+  Windows path tests deselected) had 540 passed, 104 skipped, 1 pre-existing Windows CRLF failure in
+  `tests/test_cli.py::test_cli_finetune_full_loop`.
+
+**Next:** S5.4b (`HELIX_TASKS` stream limits) after S5.3 merges.
+
+**Open questions and gotchas:** `SentenceTransformer.fit` only attaches its `callback` argument when
+`evaluator` is provided and does not set `control.should_training_stop`, so `_default_train_fn`
+uses `SentenceTransformerTrainer` with a `TrainerCallback`. `validateReportedStatus` now permits
+`"cancelled"` to reach `store.CompleteTask` so cancelled/superseded tasks return `"superseded"` as
+planned while `ErrInvalidStatus` prevents a live task from being self-cancelled via `CompleteTask`.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b04e6b5 Add task leases and recover abandoned dispatches (S5.2c) (#48)
+On branch t3/s5-3-cancellation-running-workers
+Your branch is up to date with 'origin/master'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   docs/api.md
+	modified:   docs/architecture.md
+	modified:   gen/go/helix/v1/orchestrator.pb.go
+	modified:   internal/grpc/leases.go
+	modified:   internal/grpc/leases_test.go
+	modified:   internal/grpc/server.go
+	modified:   internal/grpc/server_test.go
+	modified:   internal/grpc/validate.go
+	modified:   internal/grpc/validate_test.go
+	modified:   internal/store/errors.go
+	modified:   internal/store/leases.go
+	modified:   internal/store/leases_integration_test.go
+	modified:   internal/store/pg.go
+	modified:   internal/store/store.go
+	modified:   internal/testutil/mock.go
+	modified:   proto/helix/v1/orchestrator.proto
+	modified:   worker/helix/rag/promotion/promote.py
+	modified:   worker/helix/rag/trainer/train.py
+	modified:   worker/helix/runtime/remote_engine.py
+	modified:   worker/helix/v1/orchestrator_pb2.py
+	modified:   worker/helix/worker/__main__.py
+	modified:   worker/tests/test_finetune_worker.py
+	modified:   worker/tests/test_promotion.py
+	modified:   worker/tests/test_remote_engine_leases.py
+	modified:   worker/tests/test_trainer.py
+
+no changes added to commit (use "git add <file>..." to update what will be committed)
+```
+
+---
+
+## 2026-12-26 08:14 -05:00 — Antigravity → next session (Postgres retention janitor indexes)
+
+**Task plan position:** Added supporting indexes for the Postgres retention janitor
+(`internal/store/retention.go`) after PR #47 and PR #48 (`202612240002`).
+
+**Shipped:**
+- `migrations/202612260001_retention_indexes.up.sql` — up-only migration adding:
+  - `checkpoints_updated_at_idx ON checkpoints (updated_at, task_id)` (supports `pruneCheckpoints` `updated_at < $1` filter and `ORDER BY c.updated_at, c.task_id LIMIT $2`).
+  - `task_outbox_published_idx ON task_outbox (published_at, id) WHERE published_at IS NOT NULL` (partial index excluding unpublished queue rows; supports `pruneOutbox` `published_at < $1` filter and `ORDER BY o.published_at, o.id LIMIT $2`).
+- `internal/store/export_test.go` and `internal/store/retention_integration_test.go` — added `TestPruneRetentionPlannerUsesSupportingIndexes` (`EXPLAIN` with `enable_seqscan = off` on the real `pruneCheckpoints` and `pruneOutbox` queries) and `TestRetentionIndexesMigrationAppliesOnPopulatedDatabase` (migrates to `202612240002`, populates rows, runs `m.Up()` to `202612260001`, verifies indexes and `PruneRetention`).
+- `infra/sandbox/canonical.py` and `infra/sandbox/README.md` — bumped `PG_RESTORE_VERSION` to `202612260001` (pack row expectations unchanged).
+- `docs/data-model.md`, `ISSUES.md`, `CHANGELOG.md` — documented `checkpoints_updated_at_idx`, updated the retention backlog issue with what remains (daily cadence, 30 s per-table budget, 2-minute pass deadline, intentional omission of `workers.last_heartbeat` index to preserve HOT updates), and added the Unreleased changelog line.
+
+**Verification:**
+- `gofmt -l cmd internal gen` (empty), `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run ./cmd/... ./internal/... ./gen/...` (0 issues),
+  `golangci-lint run --build-tags integration ./cmd/... ./internal/... ./gen/...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed.
+- Postgres 15 (`postgres:15`) integration suites (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 180s -v`): `cmd/orchestrator` and `internal/store` passed (with `TestTaskLeaseJetStreamDuplicateAndRecovery` and `TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck` skipped because `HELIX_TEST_NATS_URL` was unset); throwaway container removed.
+- Sandbox suite (`python -m pytest infra/sandbox -q`): `1026 passed, 28 skipped, 4 failed` (the 4 known Windows `dirname is needed by the script` failures in `test_packenv.py` per `ISSUES.md`).
+
+**Next:** Codex review (`@codex review`) and CI checks on the PR against `master`.
+
+**Open questions and gotchas:** None.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b04e6b5 Add task leases and recover abandoned dispatches (S5.2c) (#48)
+On branch fix/retention-janitor-indexes
+Your branch is up to date with 'origin/master'.
+
+Changes to be committed:
+  (use "git restore --staged <file>..." to unstage)
+	new file:   migrations/202612260001_retention_indexes.up.sql
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   docs/data-model.md
+	modified:   infra/sandbox/README.md
+	modified:   infra/sandbox/canonical.py
+	modified:   internal/store/export_test.go
+	modified:   internal/store/retention_integration_test.go
+```
+
+---
+
+## 2026-12-26 07:51 -05:00 — Antigravity → next session (PR #48 optional proto scalars)
+
+**Task plan position:** Fixed the open Codex review finding on PR #48 (`t3/task-leases-sweeper`
+from `ca7b042`, S5.2c task leases).
+
+**Shipped:**
+- Marked the seven new proto3 scalar fields `optional` while keeping field numbers and names:
+  `TaskRef.task_id`, `TaskRef.attempt_number` (`proto/helix/v1/types.proto`), and
+  `ClaimTaskRequest.{task_id,attempt_number,worker_id}`,
+  `ClaimTaskResponse.{disposition,lease_seconds}` (`proto/helix/v1/orchestrator.proto`).
+- Regenerated Go (`gen/go/helix/v1/{types,orchestrator}.pb.go`) and Python
+  (`worker/helix/v1/{types,orchestrator}_pb2.py`) stubs via `make proto` using the committed
+  toolchain versions (`protoc` 3.21.12, `protoc-gen-go` v1.36.11, `protoc-gen-go-grpc` 1.6.2,
+  `grpcio-tools` 1.81.1 / protobuf gencode 6.33.5) with zero version-only churn.
+- Updated `internal/grpc/leases.go` to construct `ClaimTaskResponse` with `proto.String` and
+  `proto.Int32` while preserving getter-based validation that rejects empty IDs and unset or
+  non-positive `attempt_number`.
+- Updated `internal/grpc/leases_test.go` to use `proto.String`/`proto.Int32` and added unit
+  coverage for unset fields on `ClaimTaskRequest` and `TaskRef` in `Heartbeat`.
+- Updated the `TaskRef`, `ClaimTaskRequest`, and `ClaimTaskResponse` snippets in `docs/s5-plan.md`.
+
+**Verification:**
+- `gofmt -l cmd internal gen` (empty), `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run --build-tags integration ./cmd/... ./internal/... ./gen/...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed across all packages.
+- Postgres 15 (`postgres:15`) integration suites (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 180s -v`): `cmd/orchestrator` and `internal/store` passed (with `TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck` skipped because `HELIX_TEST_NATS_URL` was unset); throwaway container removed.
+- Worker remote-engine tests (`tests/test_remote_engine_ack.py`, `test_remote_engine_auth.py`, `test_remote_engine_leases.py`, `test_remote_engine_otel.py`): 101 passed; `mypy helix/runtime/remote_engine.py` and `ruff check` on `helix/runtime/remote_engine.py`, `tests/test_remote_engine_ack.py`, `tests/test_remote_engine_leases.py` passed.
+
+**Next:** Re-run `@codex review` on PR #48 and await review/CI checks.
+
+**Open questions and gotchas:** None.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+ca7b042 Merge origin/master (PR #47 retention) into t3/task-leases-sweeper
+On branch t3/proto-optional-scalar-fields
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   docs/s5-plan.md
+	modified:   gen/go/helix/v1/orchestrator.pb.go
+	modified:   gen/go/helix/v1/types.pb.go
+	modified:   internal/grpc/leases.go
+	modified:   internal/grpc/leases_test.go
+	modified:   proto/helix/v1/orchestrator.proto
+	modified:   proto/helix/v1/types.proto
+	modified:   worker/helix/v1/orchestrator_pb2.py
+	modified:   worker/helix/v1/types_pb2.py
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+---
+
+## 2026-12-26 07:41 -05:00 — Antigravity → next session (merge master into PR #48)
+
+**Task plan position:** Merged `origin/master` (`8fd79b2`, PR #47 S5.4a retention) into
+PR #48 (`t3/task-leases-sweeper` at `c4165ad`, S5.2c task leases).
+
+**Shipped:**
+- Resolved merge conflicts keeping both task leases (S5.2c) and Postgres/telemetry
+  retention (S5.4a) in `cmd/orchestrator/main.go`, `internal/config/config.go`,
+  `internal/store/pg.go`, `CHANGELOG.md`, `HANDOFF.md`, and `ISSUES.md`.
+- Verified `migrations/202612240002_task_leases.up.sql` satisfies `retention.go`'s
+  `workerClaimReference` check (`tasks.claimed_by` immediate validated FK to `workers(id)`),
+  enabling worker pruning (`WorkersSkipped = false`) on the migrated schema.
+- Fixed an `attempt` column ambiguity (`tasks.attempt` vs `generate_series(...) AS attempt`)
+  in `TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches`, removed redundant
+  `ALTER TABLE ... ADD COLUMN IF NOT EXISTS claimed_by` patches from retention tests that
+  now target the unmodified migrated schema, asserted `!result.WorkersSkipped` during live
+  claims, and added `TestPruneRetentionRespectsAndReleasesMigratedTaskLeaseClaims`.
+- Updated `CHANGELOG.md` and `ISSUES.md` to reflect that PR #47 and `202612240002` enable
+  worker pruning on the migrated schema.
+
+**Verification:**
+- `gofmt -l cmd internal gen`, `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`, `golangci-lint run ./...`,
+  `golangci-lint run --build-tags integration ./...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed across all packages.
+- Postgres 15 (`postgres:15`) integration suites (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 180s -v`): `cmd/orchestrator` (4 tests) and `internal/store` (all tests except `TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck` skipped without `HELIX_TEST_NATS_URL`) passed; throwaway container removed.
+- Worker remote-engine tests (`tests/test_remote_engine_ack.py`, `test_remote_engine_auth.py`, `test_remote_engine_leases.py`, `test_remote_engine_otel.py`): 101 passed.
+- Sandbox suite (`python -m pytest infra/sandbox`): 1026 passed, 28 skipped, 4 failed in `test_packenv.py` (`dirname is needed by the script` on Windows, matching `ISSUES.md`).
+
+**Next:** Codex review on PR #48 (`@codex review`). After #48 merges, add the follow-up
+migration numbered above `202612240002` indexing `checkpoints.updated_at` and
+`task_outbox.published_at` (`ISSUES.md`).
+
+**Open questions and gotchas:** `tasks.attempt` added by `202612240002` makes unqualified
+`attempt` aliases in queries joining `tasks` ambiguous (`SQLSTATE 42702`).
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+c4165ad Document the task lease review fixes and correct the rollout order
+On branch t3/merge-master-task-leases
+You have unmerged paths.
+  (fix conflicts and run "git commit")
+  (use "git merge --abort" to abort the merge)
+
+Changes to be committed:
+	modified:   .github/workflows/helm-lint.yml
+	modified:   docs/api.md
+	modified:   docs/architecture.md
+	modified:   docs/data-model.md
+	modified:   docs/s5-plan.md
+	modified:   infra/compose/docker-compose.yml
+	modified:   infra/compose/minio-app-policy.json
+	modified:   infra/helm/README.md
+	new file:   infra/helm/ci/check-span-lifecycle.sh
+	new file:   infra/helm/helix/files/span-lifecycle.sh
+	modified:   infra/helm/helix/templates/_helpers.tpl
+	modified:   infra/helm/helix/templates/minio-setup-job.yaml
+	modified:   infra/helm/helix/templates/orchestrator-deployment.yaml
+	modified:   infra/helm/helix/templates/secrets.yaml
+	modified:   infra/helm/helix/templates/worker-deployment.yaml
+	modified:   infra/helm/helix/values.yaml
+	modified:   infra/sandbox/README.md
+	modified:   infra/sandbox/canonical.py
+	modified:   infra/sandbox/compose.sandbox.yml
+	modified:   infra/sandbox/test_pack_phase.py
+	modified:   infra/sandbox/test_restore_gate.py
+	modified:   infra/sandbox/verify.py
+	modified:   internal/clickhouse/integration_test.go
+	modified:   internal/clickhouse/schema.go
+	new file:   internal/clickhouse/schema_test.go
+	modified:   internal/config/config_test.go
+	new file:   internal/store/export_test.go
+	new file:   internal/store/retention.go
+	new file:   internal/store/retention_integration_test.go
+	modified:   internal/store/store.go
+	modified:   internal/testutil/mock.go
+	new file:   migrations/clickhouse/202612240001_retention.sql
+	modified:   worker/helix/tools/blob.py
+	modified:   worker/tests/test_blob.py
+
+Unmerged paths:
+  (use "git add <file>..." to mark resolution)
+	both modified:   CHANGELOG.md
+	both modified:   HANDOFF.md
+	both modified:   ISSUES.md
+	both modified:   cmd/orchestrator/main.go
+	both modified:   internal/config/config.go
+	both modified:   internal/store/pg.go
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   internal/store/retention_integration_test.go
+```
+
+## 2026-12-26 07:14 -05:00 — Devin → next session (PR #47 retention budgets)
+
+**Task plan position:** The budget half of the Codex P1 on `internal/store/retention.go`
+is fixed on `s5-4a-retention` (PR #47). The index half waits for PR #48.
+
+**Shipped:** Checkpoints, `task_outbox` and workers each get their own 30 s budget per
+retention pass, checked between batches under a 2-minute pass deadline. A table that
+stops at its budget after a full batch sets `CheckpointsBacklog`, `OutboxBacklog` or
+`WorkersBacklog` on `RetentionResult`, and the orchestrator logs a warning.
+`TestPruneRetentionGivesEachTableItsOwnBudget` covers it. No migration.
+
+**Verification:** Go unit tests, `golangci-lint` (also with the integration tag) and the
+Postgres 15 store and orchestrator integration suites passed. The new test failed with
+one shared deadline: the pass ended in `context deadline exceeded` with no outbox row
+and no worker deleted. Not run: `make lint`, the Python and web suites (no change there).
+
+**Next:** Codex review on the new head, merge #47, then #48. After both are on master,
+add a migration numbered above `202612240002` with indexes for the
+`checkpoints.updated_at` and `task_outbox.published_at` scans.
+
+**Open questions and gotchas:**
+- Do not add that migration to #47. #48 carries `202612240002`, and a higher-numbered
+  migration merged first makes golang-migrate skip it on existing databases.
+- Checkpoint throughput per pass is unchanged until the indexes land (`ISSUES.md`,
+  janitor backlog). One statement that outlasts the pass deadline still ends the pass.
+- `internal/store/export_test.go` holds `SetRetentionLimits`, the test hook for the budgets.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+21b8811 Leave operator-changed span lifecycle rules alone (S5.4a)
+On branch t3/retention-independent-budgets
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   cmd/orchestrator/main.go
+	modified:   docs/architecture.md
+	modified:   internal/store/pg.go
+	modified:   internal/store/retention.go
+	modified:   internal/store/retention_integration_test.go
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	internal/store/export_test.go
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+## 2026-12-26 07:00 -05:00 — Claude Code → next session (PR #47 re-review fix)
+
+**Task plan position:** One blocker from the re-review of `823df7f` fixed on `s5-4a-retention`.
+
+**Shipped:** Lifecycle setup no longer adds a 90-day rule beside a Helix rule an operator
+lengthened or disabled. `check-span-lifecycle.sh` covers both and failed before the fix.
+Doc corrections for the tagging rationale, worker locking and `REMOVE TTL`.
+
+**Next:** CI and Codex review on the new head, then merge. Then PR #48.
+
+**Open:** Janitor backlog (see `ISSUES.md`). Worker pruning stays off once #48 adds
+`claimed_by` without a foreign key.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+823df7f (PR head)
+M ISSUES.md, infra/helm/README.md, infra/helm/ci/check-span-lifecycle.sh, infra/helm/helix/files/span-lifecycle.sh
+```
+
+## 2026-12-26 06:55 -05:00 — Devin → next session (PR #48 review fixes)
+
+**Task plan position:** S5.2c review fixes on PR #48, on top of `4157459` (master merged
+into the PR head `bd8620b`). Code is in `2ce9c43` (orchestrator) and `3709f63` (worker, Helm, CI).
+
+**Shipped:** `CompleteTask` and `Checkpoint` are fenced by attempt, and by owner on a claimed
+task, in every lease mode. `CheckpointRequest.worker_id` is field 4. `CancelRun` closes the
+claimed attempt. `tasks.claimed_by` references `workers(id)` in the unmerged lease migration,
+`ClaimTask` locks the worker row, and an unknown worker gets `FAILED_PRECONDITION` and
+registers again. Worker claims are opt-in (`HELIX_WORKER_TASK_LEASES=1`, Helm
+`worker.taskLeases`). The worker retries a claim that failed with an outage code under the
+same ID and replaces a heartbeat stream that stops answering. The rollout text in
+`docs/api.md` is corrected. CI's `worker-nats-integration` job now starts Postgres and an
+`enforce` orchestrator and runs the worker-kill lease case (about 37 s).
+
+**Verification:** Stubs regenerated with the pinned toolchain; a clean tree regenerates with
+no diff. `gofmt`, `golangci-lint` (0 issues), `go vet -tags integration`, Go unit tests, and
+the Go integration suites for `cmd/orchestrator`, `internal/store`, `internal/grpc`,
+`internal/api` and `internal/dispatch` passed against Postgres 15 and JetStream 2.10. Each new
+Go and Python test was run against the code with its fix removed and failed. Ruff and strict
+mypy passed on the changed worker files; mypy on the whole package reports two existing
+errors in `rate_limit.py` and `train.py` under this machine's Python 3.14 packages. The worker
+unit suite on Windows: 521 passed, 104 skipped, and four failures that also fail on `4157459`
+(three path and newline cases and one safetensors file-mapping case). The two tests that set
+`HELIX_HOLDOUT_UNLOCK` were deselected, and `make lint` was not run, because this session was
+barred from the holdout checks. Live: all seven `test_redelivery.py` cases on Windows against
+a real `enforce` orchestrator (six passed, the SIGTERM case skipped), and the remote engine
+unit files plus `test_redelivery.py` without the lease case on Linux Python 3.12 (114 passed).
+Helm 3.14 lint and render passed for default and production values. 164 sandbox restore and
+pack tests passed. The temporary containers and network were removed.
+
+**Next:** Review PR #48 again. PR #47 (S5.4a) can now require the `claimed_by` foreign key
+before it deletes workers. It will conflict with this branch in `cmd/orchestrator/main.go`
+and `internal/config/config.go`; nothing here pre-empts that.
+
+**Open questions and gotchas:** A previous agent's draft added `HeartbeatResponse.renewed_tasks`
+(field 3) so that a worker could see a lost lease. It is not in this branch: the worker has
+no safe way to stop a handler yet, and S5.3's `cancel_tasks` (field 2) is the planned signal.
+Until S5.3, a handler whose lease was re-granted runs on; its result and checkpoints are
+refused, but side effects outside the store are not. `off` fences too, so a task left
+claimed at rollback accepts only its owner's result until an `enforce` replica sweeps it.
+A worker with leases on starts no task while the orchestrator is unreachable. The CI change
+could not be run on GitHub from this session; the same steps passed locally.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+3709f63 Make worker task leases opt-in and keep a claimed lease alive
+On branch t3/fix-task-lease-review-findings-1
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   AGENTS.md
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   docs/api.md
+	modified:   docs/architecture.md
+	modified:   docs/data-model.md
+	modified:   docs/s5-plan.md
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+## 2026-12-26 06:19 -05:00 — Devin → next session (S5.4a review fixes, PR #47)
+
+**Task plan position:** S5.4a review findings fixed on PR #47 (`s5-4a-retention`), with
+`origin/master` at `a0826c4` merged in. S5.2c (PR #48) is still a separate slice.
+
+**Shipped:**
+- MinIO: one lifecycle rule that needs the key prefix `2` and the span tag. Setup replaces
+  the old tag-only rule and makes no lifecycle write when the rule is in place. Helm and
+  Compose share `infra/helm/helix/files/span-lifecycle.sh`.
+- ClickHouse: collector startup adds the 90-day TTL only where a table has none. The
+  upgrade guide (`infra/helm/README.md`, "S5.4a retention upgrade") says what is deleted
+  and when, and gives the operator catch-up, one daily partition per command.
+- Postgres: worker pruning uses `FOR UPDATE SKIP LOCKED` and rechecks before deleting.
+  With `tasks.claimed_by` present and no validated, immediate FK to `workers(id)`, it
+  deletes no worker, sets `RetentionResult.WorkersSkipped` and the orchestrator warns.
+
+**Verification:** On the pinned MinIO images, `infra/helm/ci/check-span-lifecycle.sh`
+passed: the tagged dated blob got an expiration header, the tagged artifact and the
+untagged blob got none, the operator rule survived and a second setup wrote nothing.
+The same check failed against the old tag-only script. ClickHouse 24.3 kept a 180-day
+TTL across two startups and deleted the 120-day-old row only when the catch-up ran. An
+ordinary merge of two pre-upgrade parts also deleted their expired rows, which the guide
+now states. Go unit tests, Go lint (also with the integration tag), the Postgres 15 store
+and orchestrator integration suites and the ClickHouse integration suite passed. The
+sandbox suite passed 1051 tests and 34 static checks. The ClickHouse migrations still
+apply through the sandbox statement splitter and pass its TTL check.
+
+**Next:** Hosted checks and the Codex review on PR #47. `helm lint` and the full
+`sandbox-rehearse` ran only in CI.
+
+**Open questions and gotchas:**
+- PR #48 adds `tasks.claimed_by` with no foreign key. Once both PRs are on master, worker
+  pruning is off until a migration adds a validated, immediate FK to `workers(id)`. That
+  migration should index `claimed_by`, because every worker delete checks the column. If
+  terminal tasks keep `claimed_by`, their workers are never pruned.
+- Two sandbox TLS tests in `test_verify.py` fail on local Python 3.14 (the known test CA
+  issue). The local Python 3.12 has no pytest. `make lint` was not run. Worker and
+  dashboard code did not change, so their suites were not run.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+d378df4 Document the retention upgrade and its limits
+On branch t3/fix-retention-review-findings-2
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 05:20 -05:00 — Codex CLI → next session (S5.2c)
+
+**Task plan position:** S5.2c is complete on `2056c97` (PR #45). The implementation
+commit is `b2e460dd5141d9c803b001b8fb8a959da85f72b8`.
+
+**Shipped:** Per-task claims, heartbeat renewals, and the `off`, `claim`, and
+`enforce` rollout modes. The sweeper uses the outbox to recover expired and
+unclaimed deliveries, fences stale completions in enforce mode, and records terminal
+failures in the dead-letter queue for the existing job projection reconciler. The
+migration and sandbox verifier preserve the pinned pack's original insert schema.
+
+**Verification:** `make proto`, `make fmt`, Go unit and integration suites, Go lint,
+Ruff, strict mypy with a typed dependency overlay, Helm render and lint, Compose
+validation, and 128 web tests passed. The worker had 78 targeted passes, four live
+legacy delivery passes, and a live worker-kill test that completed attempt 2 and
+superseded attempt 1. Sandbox static and 164 restore tests passed. The live pinned
+restore verified 73 Postgres and 353 ClickHouse rows plus seven untouched tables.
+The full sandbox suite had 1,058 passes, 25 skips, and three Windows shell failures.
+All 20 tests in the affected file passed on Linux. The Windows worker unit suite
+had 499 passes, 104 skips, and three existing path and newline failures. `make test`
+stopped at the newline failure. The temporary containers were removed.
+
+**Next:** Review the S5.2c PR. The rollout starts in `claim` after deploying the
+orchestrators and moves to `enforce` after rolling the workers and draining legacy work.
+
+**Open questions and gotchas:** PR #46 at `089b473` passed combined Go lease and
+checkpoint tests and eight Python checkpoint and lease tests. Its project log edits
+overlap with this branch. Finetuning gets one execution. Other workflow pools get
+three, and up to three unclaimed republishes use a separate budget.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b2e460d Add task leases and recover abandoned dispatches (S5.2c)
+On branch t3/task-leases-sweeper
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 05:14 -05:00 — Codex → next session (S5.4a retention)
+
+**Task plan position:** S5.4a implemented from `origin/master` at `2056c97` (PR #45).
+S5.2c remains a separate slice. S5.4a uses the existing Postgres schema.
+
+**Shipped:** ClickHouse applies 90-day TTLs to LLM calls and retrievals without a
+rollout mutation. Postgres prunes old checkpoints, published outbox history and
+unclaimed stale workers in batches of 1,000. The latest envelope of a live task
+stays available for lease recovery. Compose and Helm set up the tagged span-blob
+lifecycle. The sandbox verifies and removes TTLs on the fresh pack tables and
+disables Postgres cleanup. Its TCP readiness probe waits for Postgres to finish
+bootstrap.
+
+**Verification:** Go unit and integration suites, project Go lint, Ruff, dashboard
+lint/typecheck/128 tests, Helm lint and Compose render passed. Local ClickHouse
+expired 91-day-old telemetry and kept 89-day-old telemetry and 120-day-old eval
+evidence. Local MinIO verified the rule on repeated setup, the Redis/MinIO worker
+integration passed, and the current orchestrator exercised both settings of the
+janitor switch. The pinned restore matched all 426 rows with 112 main and five
+error-path checks passing. Sandbox static checks, the Windows-compatible sandbox
+suite and the Linux shell tests passed.
+
+**Next:** Review the PR and the hosted checks. Optional artifact pruning stays
+outside this slice.
+
+**Open questions and gotchas:** The worker suite passed 495 tests with four known
+Windows baseline cases deselected. Strict mypy reported the same four dependency
+typing errors on the branch and base. The live model-backed worker tests were
+outside the local check. The pinned pack's oldest telemetry was about 54 hours
+old at restore. Pack bytes and migration pins were preserved.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+6def2f5 Verify the retention batch limit and lock behavior
+On branch s5-4a-retention
+Your branch is ahead of 'origin/master' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 04:38 -05:00 — Codex CLI → next session (PR #46)
+
+**Task plan position:** S5 §5 review fixes complete in `5d1a5b4`, based on PR #46 head `f82a354`.
+
+**Shipped:** Checkpoints and linked job updates share one transaction. Out-of-order training
+checkpoints fill an empty config on active jobs. Embedding config writes and reads use the stock
+worker's seven-field allowlist, documented in the API reference.
+
+**Verification:** `make fmt`, Go lint, all Go unit tests, Postgres 15 store and orchestrator
+integration tests, and ten repeats of the two cancellation orderings passed. The 127 web tests
+passed. `make test` stopped because its Python 3.12 executable lacked pytest. The available
+Python 3.14 installation ran the worker file with 48 passes and two documented Windows path
+failures. The temporary Postgres container was removed.
+
+**Next:** Review the updated PR after PR #45 lands. Its expected textual overlap is in
+`CHANGELOG.md` and `HANDOFF.md`.
+
+**Open questions:** None.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+5d1a5b4 Make finetune checkpoint projections atomic
+HEAD detached from FETCH_HEAD
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 04:34 -05:00 — Codex → next session (PR #45 dispatch validation)
+
+**Task plan position:** Implemented and verified the two S5.2b review fixes.
+
+**Shipped:** Run submissions reject workflow names that cannot be one NATS subject
+token and keyed submitters longer than 512 bytes. The shared outbox enqueue checks
+the dispatch pool. Legacy invalid pools stay pending with a specific error and the
+relay skips the broker call. The API docs, changelog and issues log cover the fixes.
+
+**Verification:** `make fmt`, `golangci-lint run ./...`, all Go unit tests and the
+full Go integration suite against local Postgres 15, NATS 2.10 and ClickHouse 24.3
+passed. The three test containers were removed.
+
+**Next:** Review the updated PR head. Its body records the duplicate delivery
+window that S5.2c task claims will close.
+
+**Open questions and gotchas:** Finetune submissions use a fixed pool and
+submitter. gRPC has no submission method. The relay keeps legacy failed rows
+visible in `task_outbox.last_error` and logs the corresponding outbox IDs.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+121ff6c Validate task dispatch pools and keyed submitters
+On branch t3/validate-dispatch-inputs
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 04:21 -05:00 — Codex → next session (S5 §5)
+
+**Task plan position:** S5 §5 phase and training-config work implemented on `origin/master` at `4841142`.
+
+**Shipped:** The three checkpoint phases advance both job statuses in one transaction and persist
+`TrainConfig` at training. Terminal updates with no config preserve the stored value. The existing
+gRPC whitelist was already present on master. The store now enforces the same restriction.
+
+**Verification:** Formatting, Ruff, strict mypy with a typed dependency overlay, Go unit tests and
+integration-tagged vet, Postgres 15 orchestrator/store integration tests, and 127 web tests plus
+web lint and typecheck passed. The worker checkpoint test passed. The full Windows Python run had
+495 passed, 104 skipped, and three baseline failures reproduced on `origin/master`.
+
+**Next:** Review the PR and check its CI before merging. PR #45 can land independently.
+
+**Open questions:** None. The temporary Postgres container was removed.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+2ba8834 Persist finetune phases and training configuration
+On branch t3/finetune-phase-config
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 04:18 -05:00 — Codex → next session (S5.2b sandbox rehearsal)
+
+**Task plan position:** Fixed the sandbox restore failure on PR #45.
+
+**Shipped:** The pinned `demo-v1` pack still declares `202612150001`. The
+restore requires the exact reviewed Postgres migration `202612240001`, checks
+the outbox is empty before and after restore, and requires every restored run's
+idempotency key to be NULL in the exact row comparison.
+
+**Verification:** `make fmt`, Ruff on the changed Python files, 198 targeted
+sandbox and OCI tests, and 32 static checks passed. The full Windows sandbox
+run had 1,022 passes, 28 skips, and four Unix shell failures. All 20 tests in
+the affected file passed under Linux Python 3.12. A Docker rehearsal using local
+amd64 images restored 73 Postgres rows and 353 ClickHouse rows, including 24
+runs. All 111 main and five error-path checks passed. Both runs created in this
+checkout were cleaned up with zero containers, volumes, or networks remaining.
+
+**Next:** Check the hosted amd64 and arm64 rehearsals and Codex review on the
+updated PR head before landing S5.2b.
+
+**Open questions and gotchas:** Future Postgres migrations require an explicit
+review of restore compatibility. The earlier worktree's rehearsal run
+`ade88ed0956f` was already present when this session started.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+1f6c79c Restore the pinned sandbox pack on the outbox schema
+On branch t3/fix-restore-schema-gate
+nothing to commit, working tree clean
+```
+
+## 2026-12-25 19:55 -0500 — Codex → next session (S5.2b)
+
+**Task plan position:** S5.2b is implemented on top of `4841142` (PR #44).
+
+**Shipped:** Both submission routes commit the task outbox with the resource.
+The inline and periodic publishers use the same row lock and JetStream message
+ID. Idempotency replays return the original resource, and a cross-route key
+conflict returns 409 before creating rows or counting a canary use.
+
+**Verification:** Go unit and integration tests, the eight Postgres/NATS outbox
+cases under the race detector, repository Go lint, Go vet, holdout integrity,
+Ruff, mypy, and all 128 web tests passed. Root Go lint picked up Go files in
+`web/node_modules`, so Go lint was rerun over `cmd`, `internal` and `gen`.
+The worker unit run reached the known Windows canary newline hash mismatch.
+The full worker integration target stopped at the missing staged training
+dataset. The live-stack subset passed 14 tests with the two worker-dependent
+tests deselected.
+
+**Next:** Review the focused PR and confirm CI before landing S5.2b. Task claims
+and leases follow in S5.2c.
+
+**Open questions and gotchas:** Enable keyed clients after all orchestrators
+support the header. The relay may still dispatch a task after cancellation until
+workers claim tasks. JetStream deduplication uses the configured duplicate
+window.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+86f6a13 Persist task dispatch and idempotent submissions
+On branch t3/transactional-task-outbox
+nothing to commit, working tree clean
+```
+
+## 2026-12-25 19:34 -0500 — Codex → next session (S5.2a)
+
+**Task plan position:** S5.2a is implemented on top of the S5.4c merge (#43).
+
+**Shipped:** Inline completion and replay use the committed task status and JSONB.
+The orchestrator retries overdue finetune and embedding projections in bounded
+batches, follows the existing transaction lock order, and joins the loop at shutdown.
+
+**Verification:** `make fmt`, Go unit tests, integration-tagged Go vet, holdout
+integrity, web lint/typecheck, and 127 web tests passed. Windows Make rejected
+the POSIX environment assignment in `make lint`, and Python 3.12 lacks pytest
+for `make test`. The Postgres tests compiled and skipped locally because the
+Docker Desktop Linux engine was unavailable.
+
+**Next:** Review the focused PR and confirm the Postgres 15 CI results before
+landing S5.2a. S5.2b follows.
+
+**Open questions:** None. The two-second replay timeout per job lets a
+contended candidate wait for another pass while the cursor continues.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+bf2e84b Replay finetune job projections from committed task results
+On branch t3/s5-2a-replay-finalizer
+nothing to commit, working tree clean
+```
+
+## 2026-12-25 19:27 -0500 - Codex CLI to next session (S5 merge)
+
+The S5 plan merged in `40699dc` (#30). Brought it into #43 and kept both
+changelog and handoff entries. No runtime code changed in this merge.
+Next: CI and Codex on the updated #43, then land S5.4c ahead of S5.2a.
+
+```
+842e80c Record the S5.4c handoff
+On branch codex/s5-cleanup-merge
+You have unmerged paths.
+  (fix conflicts and run "git commit")
+  (use "git merge --abort" to abort the merge)
+
+Changes to be committed:
+	new file:   docs/s5-plan.md
+
+Unmerged paths:
+  (use "git add <file>..." to mark resolution)
+	both modified:   CHANGELOG.md
+	both modified:   HANDOFF.md
+
+```
+
+---
+
+## 2026-12-25 19:19 -0500 — Codex CLI → next session (S5.4c)
+
+**Task plan position:** Implemented S5.4c from PR #30 on `origin/master` at `bdda564`.
+
+**Shipped:** Removed the unused NATS completion subscriber and its two constants. No publisher
+or caller referenced the subject. The worker still sends the existing protobuf `TaskResult`
+through gRPC `CompleteTask`. Updated the completion path in the architecture, data model,
+project reference, and API docs.
+
+**Verification:** `make fmt`, all Go unit tests, `go vet`, 58 worker completion tests, web lint,
+formatting, type checking, 127 web tests, and holdout integrity passed. Native `make lint`
+stopped at its POSIX environment assignment. `make test` stopped at the Python 3.12 interpreter
+because it lacks `pytest` on this host. Running the worker suite directly under Python 3.14 gave
+494 passes, 104 skips, and the four known Windows failures documented in `ISSUES.md`.
+
+**Next:** Review and run Linux CI on the S5.4c PR. S5.2a is separate work.
+
+**Open:** None for the S5.4c implementation. Full verification is pending on Linux CI.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+ca502b1 Remove the unused NATS completion subscriber
+On branch t3/remove-obsolete-completion-subscribe
+nothing to commit, working tree clean
+```
+
+---
+
+## 2026-12-25 19:19 -0500 - Codex CLI to next session (S5 plan review)
+
+The maintainer approved #30 and requested implementation with Codex subagents.
+The plan specifies run-before-task sweeper locking, joins the trainer before
+releasing its slot, and uses committed task output for reconciliation. No runtime
+code changed. Next: recheck #30, land it, then land S5.4c and implement S5.2a.
+The OCI boot volume is remote. The sandbox still needs OCI configuration and launch approval.
+
+```
+ebac74b Merge remote-tracking branch 'origin/master' into codex/s5-plan-review
+On branch codex/s5-plan-review
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   docs/s5-plan.md
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+## 2026-12-25 18:51 -0500 ? Codex CLI ? next session (first tagged release)
+
+**Task plan position:** First release published. The Helm defaults switch is on
+`codex/helm-release-0.2.0` for PR checks.
+
+**Shipped:** Published `v0.2.0` at `d1c9030`; all four tag workflows passed.
+Verified anonymous GHCR manifests for orchestrator, collector and web on amd64
+and arm64, and worker on amd64. The maintainer approved the S5 plan in #30,
+which was moved out of draft. Use Codex models for subagents until the
+maintainer changes that preference.
+
+**Verification:** Helm lint and both renders, Go tests, 127 web tests, and
+holdout integrity passed. Local Windows Python 3.14 reproduced the four
+known worker test failures and two mypy errors in ISSUES.md. The tagged
+commit's full Linux CI passed on master.
+
+**Next:** Land the Helm defaults PR after its checks. The tagged checkout
+needs explicit chart overrides to use the semver images.
+
+**Open:** OCI home region, API signing credentials configured in the CLI,
+and launch approval. Existing clusters should read the Helm backlog note
+before switching worker pools.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+d1c9030 Mirror the MinIO images to GHCR, default the chart to images that exist, fix the REST run pool (#39)
+On branch codex/helm-release-0.2.0
+Your branch is up to date with 'origin/master'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   infra/helm/README.md
+	modified:   infra/helm/helix/values.yaml
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
 ## 2026-12-25 06:57 EST — Claude Code (T3 captain) → next session (merge round closed)
 
 **Last commit:** `d1c9030`. **Task position:** #26 to #29 and #31 to #40 are merged. All six

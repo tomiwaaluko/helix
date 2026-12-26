@@ -1,3 +1,4 @@
+import { NextRequest } from "next/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 afterEach(() => {
@@ -33,5 +34,26 @@ describe("proxyJSON", () => {
     expect(out.status).toBe(404);
     expect(out.headers.get("Content-Type")).toBe("application/json");
     expect(await out.text()).toBe('{"error":"nope"}');
+  });
+});
+
+describe("finetune submission proxy", () => {
+  it("forwards the idempotency key and preserves the replay status", async () => {
+    const body = '{"train_split":"train","eval_split":"eval"}';
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{"id":"job-1"}', { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { POST } = await import("@/app/api/finetune-jobs/route");
+    const response = await POST(
+      new NextRequest("http://dashboard/api/finetune-jobs", {
+        method: "POST",
+        body,
+        headers: { "Idempotency-Key": "submission-key" },
+      }),
+    );
+
+    const [, init] = fetchMock.mock.calls[0];
+    expect((init.headers as Headers).get("Idempotency-Key")).toBe("submission-key");
+    expect(init.body).toBe(body);
+    expect(response.status).toBe(200);
   });
 });

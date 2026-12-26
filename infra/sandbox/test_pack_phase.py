@@ -38,6 +38,10 @@ def simulate(anchor: datetime = ANCHOR) -> tuple[dict, dict]:
     try:
         pg = {t: copy.deepcopy(rows) for t, rows in EXPECT["pg"].items()}
         ch = {t: copy.deepcopy(rows) for t, rows in EXPECT["ch"].items()}
+        for run in pg["runs"]:
+            run["idempotency_key"] = None
+        for task in pg["tasks"]:
+            task.update(attempt=1, claimed_by=None, lease_expires_at=None)
         for rows, cols, fmt in (
             (pg, canonical.PG_TIME_COLUMNS, pg_ts),
             (ch, canonical.CH_TIME_COLUMNS, ch_ts),
@@ -60,6 +64,28 @@ def test_a_perfect_restore_passes_with_one_anchor():
     pg, ch = simulate()
     errors, anchor = compare(pg, ch)
     assert errors == [] and anchor == ANCHOR
+
+
+def test_restored_runs_require_a_present_null_idempotency_key():
+    pg, ch = simulate()
+    run = pg["runs"][0]
+    del run["idempotency_key"]
+    assert compare(pg, ch)[0] == [f"runs: row {(run['id'],)} differs in ['idempotency_key']"]
+    run["idempotency_key"] = "unexpected-submission"
+    assert compare(pg, ch)[0] == [f"runs: row {(run['id'],)} differs in ['idempotency_key']"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("attempt", 2), ("claimed_by", "worker"), ("lease_expires_at", "2026-12-19")]
+)
+def test_restored_tasks_require_lease_defaults(key, value):
+    pg, ch = simulate()
+    task = pg["tasks"][0]
+    del task[key]
+    expected = [f"tasks: row {(task['id'],)} differs in [{key!r}]"]
+    assert compare(pg, ch)[0] == expected
+    task[key] = value
+    assert compare(pg, ch)[0] == expected
 
 
 def test_every_table_the_pack_writes_is_compared():
@@ -328,6 +354,13 @@ class FakeLive:
 
     def ch(self, sql: str, **kw: Any) -> dict[str, Any]:
         self.queries.append(sql)
+        if "create_table_query" in sql:
+            return {
+                "data": [
+                    {"name": t, "create_table_query": f"CREATE TABLE {t} ENGINE = MergeTree"}
+                    for t in canonical.CH_PACK_TABLES
+                ]
+            }
         if "FROM llm_calls" in sql and "sum(" in sql:
             return {"data": [{"total": self.total}]}
         if sql.startswith("SELECT trace_id, span_id, toString(cost_usd)"):
@@ -378,10 +411,10 @@ def test_the_phase_passes_on_a_perfect_restore():
     ctx, rec = make_ctx(good_live(), FakeClient(run_output()))
     verify.phase_pack(ctx)
     assert rec.failures == 0, [r for r in rec.records if not r["ok"]]
-    assert len(rec.records) == 6
+    assert len(rec.records) == 7
 
 
-def test_the_six_tables_the_pack_never_writes_are_rechecked_empty():
+def test_the_tables_the_pack_never_writes_are_rechecked_empty():
     live = good_live()
     ctx, rec = make_ctx(live, FakeClient(run_output()))
     verify.phase_pack(ctx)
@@ -403,7 +436,9 @@ def test_the_six_tables_the_pack_never_writes_are_rechecked_empty():
 
 
 def test_an_untouched_table_that_cannot_be_read_back_fails():
-    assert packverify.untouched_problems({}) and len(packverify.untouched_problems({})) == 6
+    assert packverify.untouched_problems({}) == [
+        f"{table} could not be read back" for table in canonical.PG_UNTOUCHED_TABLES
+    ]
     zero = {t: 0 for t in canonical.PG_APP_TABLES if t not in canonical.PG_PACK_TABLES}
     assert packverify.untouched_problems(zero) == []
     assert packverify.untouched_problems({**zero, "datasets": 2}) == ["datasets holds 2 rows"]

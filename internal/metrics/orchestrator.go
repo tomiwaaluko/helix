@@ -37,9 +37,9 @@ func InstrumentPublisher(next dispatch.Publisher, reg prometheus.Registerer) dis
 	return p
 }
 
-func (p *publisher) PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error {
+func (p *publisher) PublishTaskEnvelope(ctx context.Context, pool, msgID string, env *helixv1.TaskEnvelope) error {
 	start := time.Now()
-	err := p.Publisher.PublishTaskEnvelope(ctx, pool, env)
+	err := p.Publisher.PublishTaskEnvelope(ctx, pool, msgID, env)
 	p.duration.Observe(time.Since(start).Seconds())
 	result := "ok"
 	if err != nil {

@@ -10,19 +10,22 @@ fixVolumeOwnership: true
 # ---------------------------------------------------------------------------
 # Orchestrator (Go control plane: REST + gRPC)
 # ---------------------------------------------------------------------------
-# The three application images default to the builds of one master commit, because no v* tag has
-# been pushed yet, so no release tag (0.2.0) exists on GHCR. After a release, set each tag to the
-# version. To move them, change all three tags together; helm-lint checks that they can be pulled.
+# Keep the three application image tags on the same release. Helm CI checks that they can be
+# pulled anonymously.
 orchestrator:
+  retentionEnabled: true
   image:
     repository: ghcr.io/tomiwaaluko/helix-orchestrator
-    tag: "sha-078b00395bb3"
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   # false skips the Deployment, HPA and PDB (the kind CI job does).
   enabled: true
   replicaCount: 1
   port: 8080
   grpcPort: 50051
+  taskLeases: "off" # off, claim, enforce. See docs/api.md for rollout order.
+  redispatchAfter: "15m"
+  tasksMaxBytes: "1073741824" # 1 GiB in enforce mode; oldest dispatches are evicted when full.
   resources: {}
   # resources:
   #   requests:
@@ -62,7 +65,7 @@ orchestrator:
 collector:
   image:
     repository: ghcr.io/tomiwaaluko/helix-collector
-    tag: "sha-078b00395bb3"
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   enabled: true
   replicaCount: 1
@@ -89,14 +92,17 @@ collector:
 worker:
   image:
     repository: ghcr.io/tomiwaaluko/helix-worker
-    # linux/amd64 only. The worker image tags the full commit SHA.
-    tag: "sha-078b00395bb3291a4df578d1f9beb97e46eb08a9"
+    # linux/amd64 only.
+    tag: "0.2.0"
     pullPolicy: IfNotPresent
   # false skips both worker pools.
   enabled: true
   replicaCount: 1
   # REST runs are dispatched to the pool named after their workflow.
   pool: deep_research
+  # true makes both pools claim a task lease before running a task. Turn it on only after
+  # every orchestrator runs with taskLeases claim or enforce. See docs/api.md.
+  taskLeases: false
   resources: {}
   # Pod/container security context (S4.4). The app images are expected to run as an
   # unprivileged numeric user; 65532 is forced so a root-default image still runs non-root.

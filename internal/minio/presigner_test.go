@@ -106,6 +106,7 @@ func TestPresignAttrs_Scope(t *testing.T) {
 		{"prompt payload", "prompt_uri", blob, true},
 		{"completion payload", "completion_uri", "s3://helix-blobs/2026/12/15/0123abcd.bin", true},
 		{"model artifact", "artifact_uri", "s3://helix-blobs/artifacts/0b1c-uuid.tar.gz", true},
+		{"attempt artifact", "artifact_uri", "s3://helix-blobs/artifacts/2b7b1bf8-8350-57ea-ab6b-518ddfaec130.1229de7e0bf44f4aac77397b96e429ed.tar.gz", true},
 		{"other bucket", "prompt_uri", "s3://other-bucket/2026/01/01/x.bin", false},
 		{"bucket name prefix", "prompt_uri", "s3://helix-blobs-evil/2026/01/01/x.bin", false},
 		{"key outside allowed prefixes", "prompt_uri", "s3://helix-blobs/secrets/x.bin", false},

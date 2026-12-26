@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
@@ -14,7 +15,7 @@ import (
 
 // Publisher is the minimal interface the API layer needs from the dispatcher.
 type Publisher interface {
-	PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error
+	PublishTaskEnvelope(ctx context.Context, pool, msgID string, env *helixv1.TaskEnvelope) error
 	// IsConnected reports whether the NATS connection is up (logged by GET /readyz).
 	IsConnected() bool
 	// IsClosed reports whether the connection is permanently closed (fails GET /healthz).
@@ -22,10 +23,8 @@ type Publisher interface {
 }
 
 const (
-	streamName      = "HELIX_TASKS"
-	streamSubjects  = "helix.tasks.dispatch.*"
-	completionSubj  = "helix.events.completion"
-	durableConsumer = "orchestrator-completions"
+	streamName     = "HELIX_TASKS"
+	streamSubjects = "helix.tasks.dispatch.*"
 )
 
 // connectOptions retry reconnects forever; the nats.go default gives up after ~2 minutes and
@@ -39,8 +38,8 @@ type Client struct {
 }
 
 // NewClient connects to NATS, obtains a JetStream context, and ensures the
-// HELIX_TASKS stream exists.
-func NewClient(natsURL string) (*Client, error) {
+// HELIX_TASKS stream applies limits only when lease enforcement can recover evicted deliveries.
+func NewClient(natsURL string, maxBytes int64, enforceLeases bool) (*Client, error) {
 	conn, err := nats.Connect(natsURL, connectOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("dispatch: connect to NATS: %w", redact.URLError(err, natsURL))
@@ -52,13 +51,32 @@ func NewClient(natsURL string) (*Client, error) {
 		return nil, fmt.Errorf("dispatch: get JetStream context: %w", err)
 	}
 
-	_, err = js.AddStream(&nats.StreamConfig{
-		Name:     streamName,
-		Subjects: []string{streamSubjects},
-	})
-	if err != nil && !errors.Is(err, nats.ErrStreamNameAlreadyInUse) {
+	cfg := &nats.StreamConfig{
+		Name:       streamName,
+		Subjects:   []string{streamSubjects},
+		Retention:  nats.LimitsPolicy,
+		MaxBytes:   -1,
+		Discard:    nats.DiscardOld,
+		Duplicates: 2 * time.Minute,
+		Storage:    nats.FileStorage,
+		Replicas:   1,
+	}
+	if enforceLeases {
+		cfg.MaxAge = 7 * 24 * time.Hour
+		cfg.MaxBytes = maxBytes
+	}
+	// Create is idempotent for a matching stream. Update different limits in place
+	// so the existing stream and durable consumers keep their positions.
+	_, err = js.AddStream(cfg)
+	if errors.Is(err, nats.ErrStreamNameAlreadyInUse) {
+		_, err = js.UpdateStream(cfg)
+	}
+	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("dispatch: ensure stream %q: %w", streamName, err)
+		if enforceLeases {
+			return nil, fmt.Errorf("dispatch: configure stream %q with HELIX_TASKS_MAX_BYTES=%d: %w", streamName, maxBytes, err)
+		}
+		return nil, fmt.Errorf("dispatch: configure stream %q: %w", streamName, err)
 	}
 
 	return &Client{conn: conn, js: js}, nil
@@ -66,52 +84,16 @@ func NewClient(natsURL string) (*Client, error) {
 
 // PublishTaskEnvelope marshals a TaskEnvelope proto and publishes it to
 // helix.tasks.dispatch.<pool>.
-func (c *Client) PublishTaskEnvelope(ctx context.Context, pool string, env *helixv1.TaskEnvelope) error {
+func (c *Client) PublishTaskEnvelope(ctx context.Context, pool, msgID string, env *helixv1.TaskEnvelope) error {
 	data, err := proto.Marshal(env)
 	if err != nil {
 		return fmt.Errorf("dispatch: marshal TaskEnvelope: %w", err)
 	}
 
 	subject := "helix.tasks.dispatch." + pool
-	if _, err := c.js.Publish(subject, data); err != nil {
+	if _, err := c.js.Publish(subject, data, nats.Context(ctx), nats.MsgId(msgID)); err != nil {
 		return fmt.Errorf("dispatch: publish to %q: %w", subject, err)
 	}
-	return nil
-}
-
-// SubscribeCompletions subscribes to helix.events.completion on a durable
-// consumer and calls handler for each received TaskResult. The subscription
-// runs in a background goroutine; errors from handler are logged via the
-// returned error channel. The goroutine exits when ctx is cancelled.
-func (c *Client) SubscribeCompletions(ctx context.Context, handler func(result *helixv1.TaskResult) error) error {
-	sub, err := c.js.QueueSubscribe(
-		completionSubj,
-		durableConsumer,
-		func(msg *nats.Msg) {
-			var result helixv1.TaskResult
-			if unmarshalErr := proto.Unmarshal(msg.Data, &result); unmarshalErr != nil {
-				// Nak so it can be retried; do not ack malformed messages.
-				_ = msg.Nak()
-				return
-			}
-			if handlerErr := handler(&result); handlerErr != nil {
-				_ = msg.Nak()
-				return
-			}
-			_ = msg.Ack()
-		},
-		nats.Durable(durableConsumer),
-		nats.ManualAck(),
-	)
-	if err != nil {
-		return fmt.Errorf("dispatch: subscribe to completions: %w", err)
-	}
-
-	go func() {
-		<-ctx.Done()
-		_ = sub.Unsubscribe()
-	}()
-
 	return nil
 }
 

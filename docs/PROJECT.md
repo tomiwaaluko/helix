@@ -193,8 +193,9 @@ Stateless Python worker processes (`worker/helix/worker/__main__.py`). Each work
 1. Connects to the orchestrator over gRPC. Registers pool name, capabilities, max
    concurrency.
 2. Subscribes to NATS subjects derived from its pool name.
-3. Loops: pull task → deserialize input → look up the workflow handler in the local
-   registry → call it → emit spans → ack the message → post a completion event.
+3. Pulls tasks, runs the registered workflow handler, emits spans, and reports each result
+   over gRPC `CompleteTask`. Workers ack after reporting, except for `finetune_job`, which
+   is acked before execution.
 
 Workers are killable at any point. If a worker dies mid-task, the NATS unacked
 message redelivers after the visibility timeout (default 30s). The orchestrator
@@ -220,8 +221,8 @@ lost).
 
 NATS JetStream with the streams:
 
-- `helix.tasks.dispatch.<pool>` — orchestrator → workers. Persistent, at-least-once.
-- `helix.events.completion` — workers → orchestrator. Persistent, at-least-once.
+- `HELIX_TASKS` stores `helix.tasks.dispatch.<pool>` for up to seven days, subject to its byte
+  cap. Workers pull dispatches and report results through gRPC `CompleteTask`.
 - `helix.events.heartbeat` — workers → orchestrator, every 5s.
 - `helix.events.checkpoint` — workers → orchestrator on checkpoint.
 
@@ -387,11 +388,11 @@ Two collection roles with an **alias indirection** for atomic swap:
 - **`corpus.base`** — vectors from the base model. 768d, cosine, HNSW `m=16,
   ef_construct=200`. Payload: `doc_id`, `chunk_id`, `source`, `section`, `text`
   (BM25-indexed), `published_at`.
-- **`corpus.candidate.<job_id>`** — vectors from a candidate (fine-tuned) model.
+- **`corpus.candidate.<checkpoint_id>`** holds vectors from one fine-tuned checkpoint.
 
 ```
 corpus.active → corpus.base                  (initial)
-corpus.active → corpus.candidate.<job_id>    (after a successful promotion)
+corpus.active → corpus.candidate.<checkpoint_id>    (after a successful promotion)
 ```
 
 The retriever always reads from `corpus.active`. **Promotion is a single Qdrant
@@ -399,10 +400,9 @@ alias-swap API call** — and the inverse is one call, so rollback is trivial.
 
 ### 6.4 NATS event schemas
 
-`helix.tasks.dispatch` (orchestrator → worker), `helix.events.completion` (worker →
-orchestrator), `helix.events.heartbeat` (every 5s), `helix.events.checkpoint`. Each
-carries `task_id`, `attempt_number`, and the relevant payload. The completion event
-carries `status`, `output`, `error`, `span_id`, `duration_ms`.
+The orchestrator sends each task envelope to `helix.tasks.dispatch.<pool>`. Workers
+report task results back through the gRPC `CompleteTask` call. See the
+[gRPC API](api.md#orchestrator-service) for the completion contract.
 
 ### 6.5 Dataset format
 
@@ -567,7 +567,9 @@ For each failure, build contrastive triplets `(query, gold_passage, hard_negativ
 `search_query:` / `search_document:` prefixes applied. Fine-tune Nomic Embed v1.5 with
 InfoNCE loss (`MultipleNegativesRankingLoss`) using sentence-transformers. The default
 backend seeds the torch/numpy/python RNGs for reproducible candidates. The checkpoint
-is tar+gzipped and uploaded to MinIO (`s3://helix-blobs/artifacts/<job_id>.tar.gz`).
+is tar+gzipped and uploaded to MinIO at `s3://helix-blobs/artifacts/<checkpoint_id>.tar.gz`.
+The worker uses `<job_id>.<execution_id>` as the checkpoint ID. Local CLI checkpoints and
+legacy worker artifacts use the job ID.
 
 > **Implementation gotcha (logged in `ISSUES.md`).** Nomic's remote modeling code
 > writes transformer weights under a doubled `encoder.encoder.layers.*` prefix while
@@ -578,7 +580,7 @@ is tar+gzipped and uploaded to MinIO (`s3://helix-blobs/artifacts/<job_id>.tar.g
 
 ### 8.6 Promotion + canary
 
-Re-index the corpus into `corpus.candidate.<job_id>` with the candidate model. Measure
+Re-index the corpus into `corpus.candidate.<checkpoint_id>` with the candidate model. Measure
 recall@10 before (current `corpus.active`, base embedder) and after (candidate
 embedder, new collection), each with 95% bootstrap CIs, **using the full hybrid
 pipeline** (dense + BM25 + rerank) so a candidate whose dense gain is washed out by

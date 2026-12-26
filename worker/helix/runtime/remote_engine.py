@@ -10,8 +10,12 @@ unacked, so NATS redelivers it after ``ack_wait``, up to ``max_deliver`` times. 
 failed report is retried on its own; it never re-runs the handler. Every Redis call
 for a delivery has a deadline, so a stalled Redis cannot stop the keepalive.
 
-A workflow registered with ``at_most_once`` is instead acked before its handler runs
-and is never redelivered.
+Task leases are opt-in (``task_leases=True``). The worker then claims each attempt
+before running it and renews its leases by heartbeat; an orchestrator without leases
+answers ``UNIMPLEMENTED`` and the delivery runs as below. Without leases the worker
+never calls the orchestrator before a handler, so an orchestrator outage delays the
+report and nothing else, and a workflow registered with ``at_most_once`` is acked
+before its handler runs.
 
 Usage (via ``make worker`` / ``python -m helix.worker``):
 
@@ -32,7 +36,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -69,6 +73,15 @@ _STREAM = "HELIX_TASKS"  # created by the orchestrator (internal/dispatch/nats.g
 _STREAM_NOT_FOUND = 10059
 _REPORT_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)  # the last one repeats
 _REPORT_TIMEOUT_S = 30.0
+_CLAIM_TIMEOUT_S = 5.0
+# A claim whose response was lost may hold a lease that no heartbeat renews yet. The same
+# worker ID renews it, so the retries finish well inside one lease (30 s) when they can.
+_CLAIM_RETRY_DELAYS = (0.2, 0.5, 1.0, 2.0, 4.0)
+_HEARTBEAT_INTERVAL_S = 10.0
+# The server answers every heartbeat. With no answer this long after one was due, the
+# stream is replaced: 10 s + 10 s + the reconnect pause still leaves time to renew a lease.
+_HEARTBEAT_RESPONSE_TIMEOUT_S = 10.0
+_HEARTBEAT_RECONNECT_S = 1.0
 _ACK_SYNC_TIMEOUT_S = 5.0
 # A Redis call for a delivery is abandoned after ack_wait divided by this, so the keepalive
 # period stays at most ack_wait/3 + ack_wait/6 however long Redis stalls.
@@ -102,29 +115,33 @@ class _Report(Enum):
 class _TaskCtx:
     task_id: str
     attempt: int
+    worker_id: str
     stub: orchestrator_pb2_grpc.OrchestratorStub
+    can_promote: Callable[[], Awaitable[bool]] | None = None
 
 
 _current_task: ContextVar[_TaskCtx | None] = ContextVar("_current_task", default=None)
 
 
-async def emit_task_checkpoint(phase: str) -> None:
+async def emit_task_checkpoint(phase: str, *, config: dict[str, object] | None = None) -> None:
     """Emit a phase-progress checkpoint from inside a running workflow handler.
 
-    Calls the gRPC Checkpoint RPC with ``{"phase": phase}`` as state.  The
-    orchestrator's Checkpoint handler may use this to update intermediate
-    embedding-job statuses.  No-op (and never raises) when called outside a
-    remote-engine task context.
+    Sends the phase and any training config as JSON state so the orchestrator
+    can update the linked jobs. Does nothing outside a remote-engine task context.
     """
     ctx = _current_task.get()
     if ctx is None:
         return
+    state: dict[str, object] = {"phase": phase}
+    if config is not None:
+        state["config"] = config
     try:
         await ctx.stub.Checkpoint(
             orchestrator_pb2.CheckpointRequest(
                 task_id=ctx.task_id,
                 attempt_number=ctx.attempt,
-                state=json.dumps({"phase": phase}).encode(),
+                worker_id=ctx.worker_id,
+                state=json.dumps(state).encode(),
             )
         )
     except Exception:  # noqa: BLE001
@@ -211,6 +228,10 @@ class RemoteEngine:
         max_concurrency: int = 4,
         report_retry_delays: tuple[float, ...] = _REPORT_RETRY_DELAYS,
         fetch_timeout_s: float = 5.0,
+        task_leases: bool = False,
+        claim_retry_delays: tuple[float, ...] = _CLAIM_RETRY_DELAYS,
+        heartbeat_interval_s: float = _HEARTBEAT_INTERVAL_S,
+        heartbeat_response_timeout_s: float = _HEARTBEAT_RESPONSE_TIMEOUT_S,
     ) -> None:
         if ack_wait_s <= 0 or max_deliver < 1 or max_concurrency < 1:
             raise ValueError("ack_wait_s, max_deliver and max_concurrency must be positive")
@@ -236,14 +257,24 @@ class RemoteEngine:
         self._max_concurrency = max_concurrency
         self._report_retry_delays = report_retry_delays
         self._fetch_timeout_s = fetch_timeout_s
+        self._task_leases = task_leases
+        self._claim_retry_delays = claim_retry_delays
+        self._heartbeat_interval_s = heartbeat_interval_s
+        self._heartbeat_response_timeout_s = heartbeat_response_timeout_s
+        self._register_lock = asyncio.Lock()
         # Exactly-once sentinel; a no-op when redis is None (M2 behavior).
         self._idempotency = Idempotency(redis, ttl_s=ack_wait_s)
         self._inflight: set[asyncio.Task[None]] = set()
+        self._claiming: set[tuple[str, int]] = set()
+        self._leased: set[tuple[str, int]] = set()
+        self._active_handlers: dict[tuple[str, int], set[asyncio.Task[Any]]] = {}
+        self._cancelled_handlers: set[asyncio.Task[Any]] = set()
         # Tasks whose report is rejected for auth; no new work is fetched meanwhile.
         self._auth_failing: set[str] = set()
         self._fetch_allowed = asyncio.Event()
         self._fetch_allowed.set()
         self._running = False
+        self._shutting_down = False
         self._sub: nats.js.JetStreamContext.PullSubscription | None = None
 
     def register_workflow(
@@ -271,7 +302,13 @@ class RemoteEngine:
     async def _connect(self) -> None:
         self._channel = _build_channel(self._orchestrator_url, self._grpc_token, self._tls_ca_file)
         self._stub = orchestrator_pb2_grpc.OrchestratorStub(self._channel)
+        await self._register()
 
+        self._nc = await nats.connect(self._nats_url)
+        self._js = self._nc.jetstream()
+
+    async def _register(self) -> None:
+        assert self._stub is not None
         resp = await self._stub.RegisterWorker(
             orchestrator_pb2.RegisterWorkerRequest(
                 pool=self._pool,
@@ -282,8 +319,17 @@ class RemoteEngine:
         self._worker_id = resp.worker_id
         logger.info("registered worker %s in pool %s", self._worker_id, self._pool)
 
-        self._nc = await nats.connect(self._nats_url)
-        self._js = self._nc.jetstream()
+    async def _reregister(self, stale_id: str) -> None:
+        """Replace a worker ID that the orchestrator no longer knows.
+
+        Concurrent callers that saw the same stale ID register once. A delivery that is
+        already running keeps the ID it started with.
+        """
+        async with self._register_lock:
+            if self._worker_id != stale_id:
+                return
+            logger.warning("orchestrator does not know worker %s; registering again", stale_id)
+            await self._register()
 
     async def _disconnect(self) -> None:
         self._running = False
@@ -300,6 +346,7 @@ class RemoteEngine:
             raise RuntimeError("RemoteEngine not connected; use async with")
 
         self._running = True
+        self._shutting_down = False
         hb_task = asyncio.create_task(self._heartbeat_loop())
 
         try:
@@ -332,6 +379,7 @@ class RemoteEngine:
                 self._inflight.add(task)
                 task.add_done_callback(_finished)
         finally:
+            self._shutting_down = True
             await self._stop_pulling()  # before the cancelled deliveries nak
             tasks = list(self._inflight)
             for task in tasks:
@@ -424,35 +472,234 @@ class RemoteEngine:
             logger.info("deleted legacy consumer %s", legacy)
 
     async def _heartbeat_loop(self) -> None:
-        """Send heartbeats every 10 seconds."""
+        """Keep a heartbeat stream open: one request every 10 seconds, each answered."""
         if self._stub is None:
             return
+        while self._running:
+            try:
+                stale_id = await self._heartbeat_stream()
+                if stale_id is not None:
+                    await self._reregister(stale_id)
+            except grpc.aio.AioRpcError as e:
+                logger.warning("could not register again: %s", e.code())
+            except Exception:  # noqa: BLE001
+                logger.exception("heartbeat failed; reconnecting")
+            # A connection or replica failure must not stop later lease renewals.
+            if self._running:
+                await asyncio.sleep(_HEARTBEAT_RECONNECT_S)
 
-        async def request_iter() -> Any:
+    async def _heartbeat_stream(self) -> str | None:
+        """Run one stream until it ends, fails or stops answering.
+
+        A stream can stay open with no gRPC error while its responses stop, and leases
+        then expire unrenewed. An overdue response therefore ends the stream so that the
+        caller opens a new one. Returns the worker ID that the orchestrator rejected as
+        unregistered, if that is why the stream ended.
+        """
+        assert self._stub is not None
+        sent_id = self._worker_id
+
+        async def requests() -> AsyncIterator[orchestrator_pb2.HeartbeatRequest]:
+            nonlocal sent_id
             while self._running:
-                yield self._heartbeat_request()
-                await asyncio.sleep(10)
+                request = self._heartbeat_request()
+                sent_id = request.worker_id
+                yield request
+                await asyncio.sleep(self._heartbeat_interval_s)
 
+        call = self._stub.Heartbeat(requests())
+        responses = aiter(call)
+        overdue_s = self._heartbeat_interval_s + self._heartbeat_response_timeout_s
         try:
-            async for _ in self._stub.Heartbeat(request_iter()):
-                pass
+            while True:
+                response = await asyncio.wait_for(anext(responses), timeout=overdue_s)
+                for ref in response.cancel_tasks:
+                    self._cancel_in_flight(ref.task_id, ref.attempt_number)
+        except StopAsyncIteration:
+            return None
+        except TimeoutError:
+            logger.warning("no heartbeat response for %gs; reconnecting", overdue_s)
+            return None
         except grpc.aio.AioRpcError as e:
             logger.warning("heartbeat stream ended: %s", e)
+            return sent_id if e.code() is grpc.StatusCode.FAILED_PRECONDITION else None
+        finally:
+            # An async generator stub in tests has no cancel().
+            if callable(cancel := getattr(call, "cancel", None)):
+                cancel()
+
+    def _cancel_in_flight(self, task_id: str, attempt_number: int) -> None:
+        targets = (
+            [(task_id, attempt_number)]
+            if attempt_number > 0
+            else [k for k in self._active_handlers if k[0] == task_id]
+        )
+        for key in targets:
+            for task in self._active_handlers.get(key, ()):
+                if task.done() or task in self._cancelled_handlers:
+                    continue
+                self._cancelled_handlers.add(task)
+                if not task.cancelling():
+                    task.cancel()
 
     def _heartbeat_request(self) -> orchestrator_pb2.HeartbeatRequest:
+        in_flight = sorted(self._leased | self._active_handlers.keys())
         return orchestrator_pb2.HeartbeatRequest(
             worker_id=self._worker_id,
             in_flight=len(self._inflight),
             capacity=self._max_concurrency,
+            in_flight_tasks=[
+                types_pb2.TaskRef(task_id=task_id, attempt_number=attempt)
+                for task_id, attempt in in_flight
+            ],
         )
+
+    async def _send_claim(
+        self, task_id: str, attempt: int, worker_id: str, *, reregister_on_unknown: bool
+    ) -> tuple[orchestrator_pb2.ClaimTaskResponse | None, str]:
+        assert self._stub is not None
+        failures = 0
+        reregistered = False
+        while True:
+            current_worker_id = self._worker_id if reregister_on_unknown else worker_id
+            try:
+                response = await self._stub.ClaimTask(
+                    orchestrator_pb2.ClaimTaskRequest(
+                        task_id=task_id, attempt_number=attempt, worker_id=current_worker_id
+                    ),
+                    timeout=_CLAIM_TIMEOUT_S,
+                )
+            except grpc.aio.AioRpcError as err:
+                code = err.code()
+                if code is grpc.StatusCode.UNIMPLEMENTED:
+                    return None, current_worker_id
+                if (
+                    reregister_on_unknown
+                    and code is grpc.StatusCode.FAILED_PRECONDITION
+                    and not reregistered
+                ):
+                    reregistered = True
+                    await self._reregister(current_worker_id)
+                    continue
+                if code not in _RETRY_CODES or failures >= len(self._claim_retry_delays):
+                    raise
+                delay = self._claim_retry_delays[failures]
+                failures += 1
+                logger.warning(
+                    "ClaimTask for %s attempt %d failed (%s); retrying in %ss",
+                    task_id,
+                    attempt,
+                    code.name,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            else:
+                return response, current_worker_id
+
+    async def _can_promote(self, key: tuple[str, int], owner_id: str) -> bool:
+        """Check the task immediately before the alias swap, even with leases disabled."""
+        if self._task_leases and not await self._reclaim_task(key, owner_id):
+            return False
+
+        task_id, attempt = key
+        ref = types_pb2.TaskRef(task_id=task_id, attempt_number=attempt)
+
+        async def request() -> AsyncIterator[orchestrator_pb2.HeartbeatRequest]:
+            yield orchestrator_pb2.HeartbeatRequest(
+                worker_id=owner_id,
+                in_flight=len(self._inflight),
+                capacity=self._max_concurrency,
+                in_flight_tasks=[ref],
+            )
+
+        assert self._stub is not None
+        # Retried, so that one dropped heartbeat does not discard a finished training run.
+        delays = iter(self._claim_retry_delays)
+        while True:
+            call = self._stub.Heartbeat(request())
+            try:
+                async with asyncio.timeout(self._heartbeat_response_timeout_s):
+                    response = await anext(aiter(call))
+                break
+            except (grpc.aio.AioRpcError, TimeoutError, StopAsyncIteration) as err:
+                delay = next(delays, None)
+                if delay is None:
+                    raise RuntimeError(
+                        "pre-swap heartbeat could not confirm task liveness"
+                    ) from err
+                logger.warning(
+                    "pre-swap heartbeat for %s attempt %d failed; retrying in %ss",
+                    task_id,
+                    attempt,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            finally:
+                if callable(cancel := getattr(call, "cancel", None)):
+                    cancel()
+        return not any(
+            cancelled.task_id == task_id and cancelled.attempt_number in (0, attempt)
+            for cancelled in response.cancel_tasks
+        )
+
+    async def _reclaim_task(self, key: tuple[str, int], owner_id: str) -> bool:
+        """Re-check a task's lease before a promotion swap; False aborts the swap."""
+        task_id, attempt = key
+        try:
+            response, _ = await self._send_claim(
+                task_id, attempt, owner_id, reregister_on_unknown=False
+            )
+        except grpc.aio.AioRpcError as err:
+            logger.warning(
+                "pre-swap ClaimTask for %s attempt %d failed (%s); aborting swap",
+                task_id,
+                attempt,
+                err.code().name,
+            )
+            return False
+        if response is None:
+            return True
+        if response.disposition != "granted":
+            logger.info(
+                "pre-swap ClaimTask for %s attempt %d returned %s; aborting swap",
+                task_id,
+                attempt,
+                response.disposition,
+            )
+            return False
+        return True
+
+    async def _claim_task(
+        self, key: tuple[str, int]
+    ) -> tuple[orchestrator_pb2.ClaimTaskResponse | None, str]:
+        """Claim *key*. Returns the response and the worker ID that made the claim.
+
+        A response of None means the orchestrator has no task leases. A claim that fails
+        with an outage code may have committed with its response lost, so it is retried
+        at once under the same worker ID, which the orchestrator treats as a renewal.
+        Waiting for redelivery instead would let that lease expire with no handler run.
+        A worker ID the orchestrator no longer knows is replaced once. Raises the last
+        error when the retries run out.
+        """
+        if key in self._claiming or key in self._leased:
+            # ClaimTask lets an owner retry a lost response. Two deliveries in this
+            # process share that owner ID, so keep their handlers mutually exclusive.
+            return orchestrator_pb2.ClaimTaskResponse(disposition="held"), self._worker_id
+        task_id, attempt = key
+        self._claiming.add(key)
+        try:
+            return await self._send_claim(
+                task_id, attempt, self._worker_id, reregister_on_unknown=True
+            )
+        finally:
+            self._claiming.remove(key)
 
     async def _process(self, msg: Msg) -> None:
         """Run one delivery and settle it.
 
-        The message is acked once its result is reported or, for an at-most-once
-        workflow, before the handler starts. A ``(task_id, attempt)`` already settled
-        is acked without running; one claimed by another delivery is nak'd until that
-        claim can have expired.
+        With task leases, a superseded attempt is acked without running and a held
+        attempt is nak'd with a delay. Without them, or when the orchestrator has none,
+        the Redis claim guards the run and an at-most-once delivery is acked before it.
         """
         envelope = types_pb2.TaskEnvelope()
         try:
@@ -464,17 +711,36 @@ class RemoteEngine:
 
         task_id = envelope.task_id
         attempt = envelope.attempt_number
+        key = (task_id, attempt)
         at_most_once = envelope.workflow_name in self._at_most_once
+        # Registering again replaces self._worker_id. This delivery keeps one ID for its
+        # Redis claim and its result; a granted lease uses the ID that claimed it.
+        worker_id = self._worker_id
         ticker = asyncio.create_task(
-            self._keepalive(msg, task_id, attempt, in_progress=not at_most_once)
+            self._keepalive(msg, task_id, attempt, worker_id, in_progress=not at_most_once)
         )
-        claimed = acked = False
+        claimed = leased = acked = False
         outcome: _Report | None = None
         nak_delay: float | None = self._ack_wait_s
         try:
+            if self._task_leases:
+                lease, owner_id = await self._claim_task(key)
+                if lease is not None:
+                    if lease.disposition == "superseded":
+                        outcome = _Report.REPORTED
+                    elif lease.disposition == "granted":
+                        self._leased.add(key)
+                        leased = True
+                        outcome = await self._handle_envelope(envelope, owner_id)
+                    elif lease.disposition == "held":
+                        nak_delay = lease.lease_seconds or self._ack_wait_s
+                    else:
+                        logger.error("unknown lease disposition for task %s: %s", task_id, lease)
+                    return
+
             try:
                 async with self._redis_deadline():
-                    claim = await self._idempotency.claim(task_id, attempt, self._worker_id)
+                    claim = await self._idempotency.claim(task_id, attempt, worker_id)
             except Exception:  # noqa: BLE001
                 # Redis down or stalled: run unguarded rather than nak until NATS drops the task;
                 # the orchestrator's CompleteTask still rejects a duplicate result.
@@ -491,7 +757,7 @@ class RemoteEngine:
                     # Confirmed by the server, so a crash from here on cannot redeliver.
                     await msg.ack_sync(timeout=_ACK_SYNC_TIMEOUT_S)
                     acked = True
-                outcome = await self._handle_envelope(envelope)
+                outcome = await self._handle_envelope(envelope, worker_id)
             else:
                 nak_delay = claim.ttl_ms / 1000 + 1
                 if self._final_delivery(msg):
@@ -504,9 +770,15 @@ class RemoteEngine:
         except asyncio.CancelledError:
             nak_delay = None  # shutting down: redeliver now
             raise
+        except grpc.aio.AioRpcError as err:
+            if err.code() is grpc.StatusCode.INVALID_ARGUMENT:
+                outcome = _Report.PERMANENT
+            logger.warning("could not claim task %s attempt %d: %s", task_id, attempt, err.code())
         except Exception:  # noqa: BLE001
             logger.exception("processing task %s attempt %d failed", task_id, attempt)
         finally:
+            if leased:
+                self._leased.remove(key)
             # Stopped first: a late refresh would shorten the "done" TTL.
             ticker.cancel()
             await asyncio.wait([ticker])
@@ -514,6 +786,7 @@ class RemoteEngine:
                 msg,
                 task_id,
                 attempt,
+                worker_id,
                 claimed=claimed,
                 acked=acked,
                 outcome=outcome,
@@ -525,6 +798,7 @@ class RemoteEngine:
         msg: Msg,
         task_id: str,
         attempt: int,
+        worker_id: str,
         *,
         claimed: bool,
         acked: bool,
@@ -540,7 +814,7 @@ class RemoteEngine:
             try:
                 async with self._redis_deadline():
                     if outcome is None:
-                        await self._idempotency.release(task_id, attempt, self._worker_id)
+                        await self._idempotency.release(task_id, attempt, worker_id)
                     else:
                         await self._idempotency.complete(task_id, attempt)
             except Exception:  # noqa: BLE001
@@ -583,24 +857,29 @@ class RemoteEngine:
     def _final_delivery(self, msg: Msg) -> bool:
         return self._max_deliver > 0 and msg.metadata.num_delivered >= self._max_deliver
 
-    async def _keepalive(self, msg: Msg, task_id: str, attempt: int, *, in_progress: bool) -> None:
+    async def _keepalive(
+        self, msg: Msg, task_id: str, attempt: int, worker_id: str, *, in_progress: bool
+    ) -> None:
         while True:
             await asyncio.sleep(self._ack_wait_s / 3)
-            # Claim first, so it has expired by the time NATS redelivers after a crash.
-            try:
-                async with self._redis_deadline():
-                    await self._idempotency.refresh(task_id, attempt, self._worker_id)
-            except Exception:  # noqa: BLE001
-                logger.warning("claim refresh failed for task %s", task_id, exc_info=True)
-            if not in_progress:
+            key = (task_id, attempt)
+            using_leases = key in self._leased or key in self._claiming
+            if not using_leases:
+                # Refresh Redis first so it expires by redelivery after a legacy crash.
+                try:
+                    async with self._redis_deadline():
+                        await self._idempotency.refresh(task_id, attempt, worker_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning("claim refresh failed for task %s", task_id, exc_info=True)
+            if not in_progress and not using_leases:
                 continue
             try:
                 await msg.in_progress()
             except Exception:  # noqa: BLE001
                 logger.warning("in_progress failed for task %s", task_id, exc_info=True)
 
-    async def _handle_envelope(self, envelope: types_pb2.TaskEnvelope) -> _Report:
-        """Execute a task envelope and report its result."""
+    async def _handle_envelope(self, envelope: types_pb2.TaskEnvelope, worker_id: str) -> _Report:
+        """Execute a task envelope and report its result as *worker_id*."""
         task_id = envelope.task_id
         attempt = envelope.attempt_number
         handler = self._workflows.get(envelope.workflow_name)
@@ -608,6 +887,7 @@ class RemoteEngine:
             self._complete,
             task_id=task_id,
             attempt=attempt,
+            worker_id=worker_id,
             workflow=envelope.workflow_name,
             at_most_once=envelope.workflow_name in self._at_most_once,
         )
@@ -636,10 +916,19 @@ class RemoteEngine:
         start_ms = int(time.monotonic() * 1000)
         span_id = uuid.uuid4().hex
 
+        key = (task_id, attempt)
         assert self._stub is not None
-        token = _current_task.set(_TaskCtx(task_id=task_id, attempt=attempt, stub=self._stub))
+        token = _current_task.set(
+            _TaskCtx(
+                task_id=task_id,
+                attempt=attempt,
+                worker_id=worker_id,
+                stub=self._stub,
+                can_promote=lambda: self._can_promote(key, worker_id),
+            )
+        )
         meta = TaskMeta(
-            run_id=envelope.run_id, task_id=task_id, worker_id=self._worker_id, attempt=attempt
+            run_id=envelope.run_id, task_id=task_id, worker_id=worker_id, attempt=attempt
         )
         meta_token = current_task_meta.set(meta)
         span_attrs = meta.span_attrs()
@@ -648,13 +937,37 @@ class RemoteEngine:
         workflow_span = OtelSpanExporter(
             envelope.workflow_name, span_attrs, trace_id=envelope.trace_id
         )
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_handlers.setdefault(key, set()).add(current_task)
         try:
-            with workflow_span:
-                result = await handler(**input_data)
-            duration_ms = int(time.monotonic() * 1000) - start_ms
-            output_json = json.dumps(
-                result if isinstance(result, dict) else {"result": str(result)}
-            ).encode()
+            try:
+                with workflow_span:
+                    result = await handler(**input_data)
+                duration_ms = int(time.monotonic() * 1000) - start_ms
+                output_json = json.dumps(
+                    result if isinstance(result, dict) else {"result": str(result)}
+                ).encode()
+            finally:
+                if current_task is not None:
+                    handlers = self._active_handlers[key]
+                    handlers.remove(current_task)
+                    if not handlers:
+                        del self._active_handlers[key]
+        except asyncio.CancelledError:
+            if current_task in self._cancelled_handlers and not self._shutting_down:
+                while current_task.cancelling():
+                    current_task.uncancel()
+                duration_ms = int(time.monotonic() * 1000) - start_ms
+                logger.info("task %s attempt %d cancelled by orchestrator", task_id, attempt)
+                return await report(
+                    status="cancelled",
+                    output=b"{}",
+                    error="cancelled",
+                    span_id=workflow_span.span_id or span_id,
+                    duration_ms=duration_ms,
+                )
+            raise
         except Exception as exc:  # noqa: BLE001
             duration_ms = int(time.monotonic() * 1000) - start_ms
             logger.exception("task %s failed: %s", task_id, exc)
@@ -674,6 +987,8 @@ class RemoteEngine:
                 duration_ms=duration_ms,
             )
         finally:
+            if current_task is not None:
+                self._cancelled_handlers.discard(current_task)
             current_task_meta.reset(meta_token)
             _current_task.reset(token)
 
@@ -682,6 +997,7 @@ class RemoteEngine:
         *,
         task_id: str,
         attempt: int,
+        worker_id: str,
         workflow: str,
         at_most_once: bool,
         status: str,
@@ -697,7 +1013,7 @@ class RemoteEngine:
         result = types_pb2.TaskResult(
             task_id=task_id,
             attempt_number=attempt,
-            worker_id=self._worker_id,
+            worker_id=worker_id,
             status=status,
             output_json=output,
             error=error,

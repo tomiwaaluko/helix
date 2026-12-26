@@ -26,11 +26,10 @@ components that are defined in `infra/compose/docker-compose.yml`.
 
 ## Images
 
-The orchestrator, collector and worker default to the images built from one `master` commit
-(`sha-*` tags in `values.yaml`). No `v*` git tag has been pushed, so there is no release image
-yet; pushing `vX.Y.Z` publishes `X.Y.Z` of all of them (`.github/workflows/images.yml` and
-`worker-image.yml`). The worker image is linux/amd64 only. The workers also need
-`worker.data.existingClaim`, or they fail at startup.
+The orchestrator, collector and worker default to the `0.2.0` release images. Pushing a Git tag
+of the form `vX.Y.Z` publishes image tag `X.Y.Z` through `.github/workflows/images.yml` and
+`.github/workflows/worker-image.yml`. The worker image is linux/amd64 only. The workers also
+need `worker.data.existingClaim` to start.
 
 ## Quick start (dev/local)
 
@@ -106,7 +105,11 @@ cluster (datastores only, without the application Deployments; see the job comme
   `minio.buckets`, a `helix-app` policy and the user. The policy allows object get/put and
   listing on those buckets, plus `ListAllMyBuckets` (the worker lists buckets at startup). It
   does not allow creating or deleting buckets, deleting objects, or admin calls. The root
-  credentials are used only by the MinIO server and the hook.
+  credentials are used only by the MinIO server and the hook. The hook also installs the
+  90-day lifecycle rule on `minio.bucket` (include that bucket in `minio.buckets`). The app
+  may tag dated span files in this bucket. The hook preserves existing lifecycle rules.
+- **Postgres retention (S5.4a).** Set `orchestrator.retentionEnabled: false` to disable the
+  daily cleanup of old checkpoints, published outbox history, and stale workers.
 - **Generated passwords.** `secrets.natsOrchestratorPassword`, `natsWorkerPassword`,
   `redisPassword` and `minioAppPassword` default to empty. An empty one is read back from the
   existing release Secret, or generated (32 characters) on first install. GitOps tools that render
@@ -202,6 +205,89 @@ kubectl exec -n helix helix-postgresql-0 -- \
 
 A new API token also has to reach whatever calls the API.
 
+### S5.4a retention upgrade
+
+**ClickHouse.** Collector startup adds a 90-day TTL to `llm_calls` and `retrievals`
+where a table TTL is absent. It leaves an existing TTL in place, so a longer period
+set by an operator survives restarts. Startup queues no mutation and deletes nothing.
+
+Under the default TTL, a row becomes eligible at midnight UTC, 90 days after the UTC
+calendar date of its `start_time`. What ClickHouse deletes after the upgrade, and when:
+
+- Rows written after the upgrade are deleted by background merges once eligible.
+- Rows in pre-upgrade parts have no expiration metadata. An eligible row there is
+  deleted only when a background merge rewrites its part or when an operator runs
+  the catch-up below. A closed daily partition that is already a single part stays
+  as it is, however old.
+- `spans` already had its TTL, and `eval_events` has none. Neither changes.
+
+Before upgrading the collector, export any `llm_calls` or `retrievals` rows older than
+90 days that you need. To keep a longer period, set it on both tables first. The
+collector will leave it in place. `REMOVE TTL` does not opt out: the next collector
+start adds the 90-day TTL back.
+
+```sql
+ALTER TABLE llm_calls MODIFY TTL toStartOfDay(start_time) + INTERVAL 180 DAY
+  SETTINGS materialize_ttl_after_modify = 0;
+```
+
+Run the catch-up in a maintenance window after upgrading the collector. First verify
+the intended TTL on both tables with `SHOW CREATE TABLE`. The catch-up **permanently
+deletes** eligible rows from each selected partition while it runs and initializes
+expiration metadata for any remaining rows. It affects only the table and partition
+named in the command. Skip this procedure on the isolated sandbox pack, which
+deliberately removes those TTLs.
+
+Connect to the application's ClickHouse database and list daily partitions that
+still contain parts with no delete TTL metadata. Review their sizes before running
+the catch-up.
+
+```sql
+SELECT table, partition_id, count() AS parts, sum(bytes_on_disk) AS bytes
+FROM system.parts
+WHERE database = currentDatabase() AND active
+  AND table IN ('llm_calls', 'retrievals')
+  AND rows > 0 AND delete_ttl_info_min = toDateTime(0)
+GROUP BY table, partition_id
+ORDER BY partition_id, table;
+```
+
+Process one table and one listed partition at a time. Replace the example partition
+ID with the value from the query. Include newer partitions in the catch-up so their
+pre-upgrade parts can also expire on schedule. Wait for one command to finish before
+starting the next, and rerun the inventory when done.
+
+```sql
+ALTER TABLE llm_calls MATERIALIZE TTL IN PARTITION ID '20260901'
+  SETTINGS mutations_sync = 1;
+```
+
+If the client disconnects or times out, check `system.mutations` in the same database
+for the pending command and its `latest_fail_reason` before retrying. Use the same
+procedure for Helm and Compose installations.
+
+**MinIO.** The Helm setup job and Compose `minio-init` replace the original
+tag-only rule if present. The replacement rule requires both the key prefix `2`
+and the `helix-retention=span-payload` tag. Span payload keys start with the year
+(`2026/12/26/<span_id>.bin`). A matching object is eligible 90 days after upload
+and is deleted asynchronously by MinIO. The rule cannot match `artifacts/` or
+untagged objects. If a previous setup installed the tag-only rule, run the updated
+job before relying on this protection. Use `mc ilm rule ls` to review any separate
+operator-managed rules.
+
+To keep payloads longer, change the days on that rule with
+`mc ilm rule edit --id <rule-id> --expire-days <days>`. Setup leaves any rule with
+the same prefix and tag as it finds it, including a disabled one. Match the
+ClickHouse TTL, or stored `prompt_uri` values will point at deleted blobs.
+
+`mc ilm rule add` and `rm` read and replace the bucket's entire lifecycle
+configuration, and S3 has no conditional write for it. The setup job makes no
+lifecycle write when the correct rule is in place. It writes once on a new bucket and
+twice when it replaces the tag-only rule. An edit by anyone else between the read
+and the write of one of those commands is lost, and a setup write can be lost the
+same way. Do not run Helm upgrades, Compose initialization or manual lifecycle edits
+on the same bucket at the same time. Check `mc ilm rule ls` afterwards if they overlapped.
+
 ### Upgrading to the hardened chart (S4.2-S4.5b, S1.6)
 
 Read this before you run `helm upgrade` on a release installed before this change.
@@ -243,15 +329,53 @@ Read this before you run `helm upgrade` on a release installed before this chang
 7. **Worker data.** Set `worker.data.existingClaim`. `HELIX_MODELS_DIR` stays `/models` for the
    finetune pool and is new for the deep_research pool.
 
+### S5.4b task stream upgrade
+
+1. On the release before S5.4b, complete the [task lease rollout](../../docs/api.md#task-lease-rollout).
+   Set `orchestrator.taskLeases: enforce` and `worker.taskLeases: true`. Drain any queued tasks
+   submitted before the outbox migration while their messages are still available. A ready task
+   without an outbox row cannot be redispatched automatically. Before setting `enforce`, also
+   wait for finetune jobs started by workers without task claims to finish. They leave the task
+   `ready` while they run, so after `HELIX_REDISPATCH_AFTER` the sweeper publishes the task again
+   and a claiming worker runs the job a second time.
+2. Check `nats stream info HELIX_TASKS` using the orchestrator credentials. The seven-day age
+   limit applies to existing messages, and the byte cap can evict messages as soon as the first
+   new replica starts. Choose `orchestrator.tasksMaxBytes` to fit the largest stored dispatch
+   and the expected backlog. The default is `1073741824` bytes (1 GiB).
+3. Before starting the upgrade, check the NATS server's `max_file_store` and the account's
+   JetStream file-store limit. Use the broker's `/jsz` endpoint and `nats account info` with
+   credentials for the account. Ensure the cap fits both quotas, with room for other streams,
+   and verify free space on the JetStream volume. The chart's default NATS PVC is 5 GiB, and
+   dev Compose uses a named volume on the Docker filesystem. Both use NATS's automatic
+   file-store sizing, and their bundled credentials have no separate account quota. A quota
+   rejection prevents orchestrator startup and the error identifies `HELIX_TASKS_MAX_BYTES`.
+   [NATS JetStream sizing](https://docs.nats.io/learn/deployment/sizing-and-resources)
+4. Upgrade the orchestrators with the same lease mode and cap on all replicas. Startup creates
+   the stream when absent and updates the existing Limits stream in place. The scoped
+   orchestrator user can update `HELIX_TASKS`, and durable consumers keep their positions.
+   With mixed modes or caps, the last successful startup determines the shared settings.
+   Starting this release in `off` (the default) or `claim` removes both limits. When downgrading
+   to a release that does not reconcile limits, clear them first if enforcement will be disabled.
+
+At capacity, JetStream accepts publishes and evicts the oldest messages. An oversized dispatch
+can be accepted and immediately evicted as well. In enforce mode, the sweeper uses Postgres to
+recover eligible tasks whose broker messages expire or are evicted. Sustained pressure can
+exhaust the redispatch budget and fail a run with `never_claimed`.
+[Task stream limits](../../docs/api.md#task-stream-limits)
+
+`make orchestrator` accepts the same override through `HELIX_TASKS_MAX_BYTES`. The sandbox
+reads that variable from its run env file. The dev Compose stack supplies the scoped NATS
+credentials used by the host-run orchestrator.
+
 ### Upgrading from the `research` worker pool
 
 `worker.pool` now defaults to `deep_research`, the pool the orchestrator publishes REST runs to.
 The old default, `research`, matched nothing, so those runs sat unexecuted. If your values set
 `worker.pool: research`, remove it.
 
-The `HELIX_TASKS` stream has no age limit, so **the new workers execute every REST run still
-queued there**, at LLM cost. That includes **runs you cancelled while they were queued**: the
-worker does not check a run's status before running it (ISSUES.md).
+Before S5.4b, `HELIX_TASKS` had no age limit. A new consumer begins with the retained backlog,
+which can include old REST runs. Legacy workers without task claims can also execute runs
+cancelled while queued. With task claims enabled, those deliveries are superseded.
 
 To skip that backlog, create the new workers' consumer yourself **before upgrading**, set to start
 at new messages. Skipped runs stay unfinished; runs submitted after this command still execute.
@@ -309,6 +433,12 @@ If the old revision's worker image predates S5.1, follow
 
 ## Rolling back the workers
 
+A worker from before S5.3 cannot load a checkpoint promoted by an S5.3 worker, because each
+execution now uploads under its own key. Before rolling back past S5.3, point `corpus.active` back
+at a collection that an older worker promoted, and do not run a finetune job while old and new
+workers are both serving. Upgrade the orchestrator before the workers: an older one never reports
+cancellations, so a cancelled finetune job can still promote.
+
 A worker image from before S5.1 (ack after report) recreates the push consumer `worker-<pool>`,
 which replays every task the pool ever received, `finetune_job` included. Do this first, with the
 [`nats` CLI](https://github.com/nats-io/natscli) pointed at the cluster's NATS. Pools are
@@ -358,6 +488,10 @@ kubectl delete pvc -n helix -l app.kubernetes.io/instance=helix
 | `worker.finetune.models.existingClaim` | `""` | PVC for the finetune pool's `/models` |
 | `orchestrator.enabled` / `collector.enabled` / `worker.enabled` | `true` | Render the app Deployments |
 | `orchestrator.replicaCount` | `1` | Orchestrator pod count |
+| `orchestrator.taskLeases` | `off` | Use `claim` then `enforce` in the [task lease rollout](../../docs/api.md#task-lease-rollout). |
+| `orchestrator.redispatchAfter` | `15m` | Age before the sweeper republishes a delivery that remains ready. |
+| `orchestrator.tasksMaxBytes` | `1073741824` | Positive byte cap across all pools in `HELIX_TASKS` in enforce mode. The oldest messages are evicted at capacity. |
+| `worker.taskLeases` | `false` | Both worker pools claim a task lease before running a task. Step 2 of the rollout. |
 | `worker.replicaCount` | `1` | Research worker pod count |
 | `worker.finetune.replicaCount` | `1` | Finetune worker pod count |
 | `postgresql.storage` | `10Gi` | Postgres PVC size |

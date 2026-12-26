@@ -1,5 +1,30 @@
 ## Unreleased
 
+- In lease enforcement mode, bounded the `HELIX_TASKS` JetStream stream to seven days and 1 GiB by default (S5.4b). Orchestrator startup reconciles the stream in place and preserves durable consumers. In `off` and `claim`, startup clears both limits so dispatches stay available without outbox recovery. The last successful startup sets the limits when replicas disagree on mode or cap. The orchestrator binds its listeners and opens its stores before it configures the stream, so a replica that cannot start does not apply limits.
+- Propagated run and task cancellations to every matching in-flight worker handler through `HeartbeatResponse.cancel_tasks` (S5.3). Before swapping `corpus.active`, workers recheck any enabled lease and send a final heartbeat in every lease mode. Each fine-tune execution has its own checkpoint directory, artifact and candidate collection. Cancellation wins over a training error after the stop signal, and the worker waits for training and upload threads and removes the checkpoint before releasing its slot. Serving can load both legacy and execution-specific checkpoints.
+- Added `migrations/202612260001_retention_indexes.up.sql` with supporting indexes for the Postgres retention janitor (`checkpoints_updated_at_idx` on `checkpoints (updated_at, task_id)` and partial index `task_outbox_published_idx` on `task_outbox (published_at, id) WHERE published_at IS NOT NULL`) and bumped `PG_RESTORE_VERSION` to `202612260001`.
+
+- Added opt-in per-task claims and heartbeat renewals: `HELIX_TASK_LEASES` on the orchestrator and `HELIX_WORKER_TASK_LEASES=1` on workers, both off by default. Lease enforcement recovers expired and unclaimed deliveries through the outbox and fails runs and linked jobs when the retry budget is exhausted (S5.2c).
+
+- Task results and checkpoints are accepted only for a task's current attempt and, on a claimed task, only from the worker that holds the claim, in every lease mode. Cancelling a run closes its claimed attempt. A claim must come from a registered worker (`tasks.claimed_by` references `workers`); a worker the orchestrator no longer knows registers again. Workers retry a claim whose response was lost and replace a heartbeat stream that stops answering.
+
+- Added 90-day retention for ClickHouse LLM calls, retrievals, and tagged dated span blobs, plus daily batched cleanup of old Postgres checkpoints, published outbox history, and idle worker records (S5.4a). Collector restarts preserve operator TTLs, and the upgrade guide documents what expires when and the partition-by-partition catch-up for older data. The MinIO lifecycle rule matches only tagged dated span keys, so model artifacts never expire. Worker cleanup takes row locks instead of a table lock and requires `tasks.claimed_by` to have a validated, immediate foreign key to `workers` (satisfied by the lease migration, so worker cleanup is active on the migrated schema). Each Postgres table has its own cleanup time budget, and the orchestrator warns when one runs out with rows left. The pinned sandbox pack retains its full restore evidence.
+
+- Finetune checkpoints commit with both job updates. A delayed training checkpoint can fill an empty config without rewinding job status, and embedding jobs expose only the stock worker's training hyperparameters (S5 §5).
+
+- Run submissions return 400 for unroutable workflow names or keyed submitter names longer than 512 bytes. The outbox records invalid legacy pools without attempting a JetStream publish.
+
+- The pinned `demo-v1` sandbox pack restores on the outbox migration. The verifier requires the exact reviewed Postgres version, an empty outbox, and null idempotency keys on restored runs.
+
+- Run and finetune submissions commit task dispatch to a Postgres outbox with JetStream retries. Optional idempotency keys let clients recover the original submission without using another canary slot (S5.2b).
+
+- The orchestrator retries overdue finetune and embedding job updates from committed task results after a failed inline finalization (S5.2a).
+
+- Removed the unused NATS completion subscriber. Workers report results through gRPC `CompleteTask`.
+- Documented the approved S5 plan for durable dispatch, task leases, cancellation and retention.
+
+- Helm now defaults to the published 0.2.0 orchestrator, collector and worker images.
+
 - **MinIO mirror, installable chart defaults, REST pool fix.** The two pinned Chainguard MinIO
   images are copied unchanged into `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client`
   (`mirror-images.yml`, AGPLv3 notice in `infra/mirror/`), and chart, compose and rehearsal pull

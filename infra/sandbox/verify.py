@@ -746,6 +746,11 @@ def cmd_static(env_file: Path | None) -> int:
         svc = default_cfg["services"]
         rec.check(
             phase,
+            "postgres readiness uses TCP after bootstrap",
+            "pg_isready -h 127.0.0.1 " in svc["postgres"]["healthcheck"]["test"][-1],
+        )
+        rec.check(
+            phase,
             "edge and orchestrator bind loopback",
             (
                 svc["edge"]["environment"].get("SANDBOX_EDGE_LISTEN") == "127.0.0.1"
@@ -756,6 +761,11 @@ def cmd_static(env_file: Path | None) -> int:
             phase,
             "orchestrator metrics listener is off",
             svc["orchestrator"]["environment"].get("HELIX_METRICS_ADDR") == "off",
+        )
+        rec.check(
+            phase,
+            "orchestrator Postgres retention is off",
+            svc["orchestrator"]["environment"].get("HELIX_RETENTION_ENABLED") == "false",
         )
         rec.check(
             phase,
@@ -1145,6 +1155,9 @@ def seed_smoke(cfg: LiveConfig, rec: Recorder, seed_dir: Path, migrations: Path)
             cfg.ch(stmt, fmt=None)
             count += 1
     rec.check(phase, "clickhouse schema applied (idempotent)", True, f"{count} statements")
+    problems = ch_retention_problems(cfg, enabled=True)
+    if not rec.check(phase, "clickhouse telemetry expires at 90 days", not problems, problems):
+        return rec.finish("seed")
 
     for stmt in wire.split_statements((seed_dir / "clickhouse.sql").read_text()):
         cfg.ch(stmt, fmt=None)
@@ -1167,13 +1180,13 @@ class Store(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def gate_facts(store: Store, want_version: int, latest: int) -> list[str]:
+def gate_facts(store: Store, latest: int) -> list[str]:
     """Everything that must be true of a target before the one and only write."""
     errors: list[str] = []
     rows = store.pg_rows(
         "SELECT version::text, CASE WHEN dirty THEN 't' ELSE 'f' END FROM schema_migrations"
     )
-    errors += packverify.migration_problems(rows, want_version, latest)
+    errors += packverify.migration_problems(rows, latest)
     tables = [
         r[0]
         for r in store.pg_rows(
@@ -1210,6 +1223,25 @@ def ch_actual_schema(store: Store) -> dict[str, list[tuple[str, str]]]:
     return {t: [cols[p] for p in sorted(cols)] for t, cols in placed.items()}
 
 
+def ch_retention_problems(store: Store, *, enabled: bool) -> list[str]:
+    tables = store.ch(
+        "SELECT name, create_table_query FROM system.tables WHERE database = currentDatabase()"
+    )["data"]
+    ddl = {row["name"]: row["create_table_query"] for row in tables}
+    errors = []
+    for table in canonical.CH_PACK_TABLES:
+        query = ddl.get(table)
+        if not query:
+            errors.append(f"clickhouse {table} has no DDL")
+        elif enabled and table in canonical.CH_TTL_TABLES:
+            expected = r"\bTTL toStartOfDay\(start_time\) \+ toIntervalDay\(90\)(?: SETTINGS |$)"
+            if not re.search(expected, query):
+                errors.append(f"clickhouse {table} needs its 90-day TTL")
+        elif re.search(r"\bTTL\b", query):
+            errors.append(f"clickhouse {table} must have no TTL")
+    return errors
+
+
 def seed_pack(
     cfg: Store,
     rec: Recorder,
@@ -1224,9 +1256,9 @@ def seed_pack(
     """Restore a reviewed pack exactly once into a target proven fresh.
 
     1. the mount must equal the staged digest and pass the pack validators;
-    2. the target must be fresh: one clean schema_migrations row at the pack's version, the 12
-       application tables present and empty, no ClickHouse user table at all;
-    3. the ClickHouse schema is applied and must then equal the coded expectation;
+    2. the target must be fresh: one clean schema_migrations row at the reviewed restore
+       version, all application tables present and empty, no ClickHouse user table at all;
+    3. the ClickHouse schema is applied and checked, then TTLs are removed before any insert;
     4. one anchor is chosen; ClickHouse is written, then Postgres in a single transaction.
     A failure after the first ClickHouse insert exits 6: the target is spent, never repaired.
     """
@@ -1239,20 +1271,19 @@ def seed_pack(
         "; ".join(errors[:4]),
     ):
         return rec.finish("seed")
-    manifest = json.loads(files["manifest.json"])
-    want, latest = int(manifest["schema"]["pg_version"]), latest_migration(migrations)
+    latest = latest_migration(migrations)
     wait(lambda: cfg.ch("SELECT 1"))
 
     def migrated() -> None:
         rows = cfg.pg_rows("SELECT version::text FROM schema_migrations")
-        if not rows or not rows[0][0].isdigit() or int(rows[0][0]) < want:
+        if not rows or not rows[0][0].isdigit() or int(rows[0][0]) < canonical.PG_RESTORE_VERSION:
             raise RuntimeError("postgres migrations not applied yet")
 
     try:
         wait(migrated)
     except Exception:  # noqa: BLE001 - the strict gate below names exactly what is wrong
         pass
-    gate = gate_facts(cfg, want, latest)
+    gate = gate_facts(cfg, latest)
     if not rec.check(
         phase,
         "target is provably fresh (migrations, empty tables, no clickhouse tables)",
@@ -1267,12 +1298,23 @@ def seed_pack(
             cfg.ch(stmt, fmt=None)
             count += 1
     problems = packverify.ch_schema_problems(ch_actual_schema(cfg))
+    problems += ch_retention_problems(cfg, enabled=True)
     if not rec.check(
         phase,
         "clickhouse schema applied and equal to the migration",
         not problems,
         "; ".join(problems[:3]),
     ):
+        return rec.finish("seed")
+
+    # The sandbox has no collector on the pack path. Apply the production migrations first
+    # to check compatibility, then turn off expiration on these fresh synthetic tables.
+    for table in canonical.CH_TTL_TABLES:
+        cfg.ch(
+            f"ALTER TABLE {table} REMOVE TTL SETTINGS materialize_ttl_after_modify = 0", fmt=None
+        )
+    problems = ch_retention_problems(cfg, enabled=False)
+    if not rec.check(phase, "clickhouse pack tables have no expiration", not problems, problems):
         return rec.finish("seed")
 
     anchor = packverify.anchor_text(now())
@@ -1846,6 +1888,8 @@ def phase_pack(ctx: Ctx) -> None:
         else:
             rec.check(p, "pack format 1: n/a (the smoke seed has no restore_expect)", True)
         return
+    retention = ch_retention_problems(cfg, enabled=False)
+    rec.check(p, "clickhouse pack tables still have no expiration", not retention, retention)
     pg_rows = {t: cfg.pg_json(packverify.pg_select(t)) for t in canonical.PG_PACK_TABLES}
     ch_rows = {t: cfg.ch(packverify.ch_select(t))["data"] for t in canonical.CH_PACK_TABLES}
     errors, anchor = packverify.compare_restore(ctx.restore, pg_rows, ch_rows, datetime.now(UTC))

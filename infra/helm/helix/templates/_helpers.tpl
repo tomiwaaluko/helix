@@ -281,5 +281,6 @@ bucket creation or deletion, no admin.
   (dict "Effect" "Allow" "Action" (list "s3:ListAllMyBuckets") "Resource" (list "arn:aws:s3:::*"))
   (dict "Effect" "Allow" "Action" (list "s3:GetBucketLocation" "s3:ListBucket" "s3:ListBucketMultipartUploads") "Resource" $buckets)
   (dict "Effect" "Allow" "Action" (list "s3:GetObject" "s3:PutObject" "s3:AbortMultipartUpload" "s3:ListMultipartUploadParts") "Resource" $objects)
+  (dict "Effect" "Allow" "Action" (list "s3:PutObjectTagging") "Resource" (list (printf "arn:aws:s3:::%s/????/??/??/*.bin" .Values.minio.bucket)))
 ) | toJson }}
 {{- end }}

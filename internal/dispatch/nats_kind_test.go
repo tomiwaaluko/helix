@@ -15,6 +15,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
+	"github.com/tomiwaaluko/helix/internal/config"
 )
 
 func kindEnv(t *testing.T, key string) string {
@@ -53,20 +54,35 @@ func expectViolation(t *testing.T, errs chan error, what string) {
 }
 
 func TestKind_OrchestratorDispatches(t *testing.T) {
-	c, err := NewClient(kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"))
+	url := kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL")
+	c, err := NewClient(url, config.DefaultTasksMaxBytes, true)
 	if err != nil {
 		t.Fatalf("orchestrator NewClient (ensures HELIX_TASKS): %v", err)
 	}
 	defer c.Close()
 	env := &helixv1.TaskEnvelope{TaskId: "kind-smoke", RunId: "kind-smoke"}
-	if err := c.PublishTaskEnvelope(context.Background(), "deep_research", env); err != nil {
+	if err := c.PublishTaskEnvelope(context.Background(), "deep_research", "kind-smoke:1", env); err != nil {
 		t.Fatalf("orchestrator publish: %v", err)
+	}
+	// A different limit exercises STREAM.UPDATE, which an idempotent create never calls.
+	const newLimit = config.DefaultTasksMaxBytes + 1
+	restarted, err := NewClient(url, newLimit, true)
+	if err != nil {
+		t.Fatalf("orchestrator update stream: %v", err)
+	}
+	defer restarted.Close()
+	info, err := restarted.js.StreamInfo(streamName)
+	if err != nil {
+		t.Fatalf("orchestrator inspect stream: %v", err)
+	}
+	if info.Config.MaxBytes != newLimit {
+		t.Fatalf("MaxBytes = %d, want %d", info.Config.MaxBytes, newLimit)
 	}
 }
 
 // The orchestrator's queue metrics list the consumers, so its permissions must allow that.
 func TestKind_OrchestratorReadsQueueStats(t *testing.T) {
-	c, err := NewClient(kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"))
+	c, err := NewClient(kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"), config.DefaultTasksMaxBytes, true)
 	if err != nil {
 		t.Fatalf("orchestrator NewClient: %v", err)
 	}
@@ -91,8 +107,11 @@ func TestKind_WorkerCannotDispatchOrManageStreams(t *testing.T) {
 		t.Fatalf("publish: %v", err)
 	}
 	expectViolation(t, errs, "worker publishing a dispatch subject")
-
-	if _, err := NewClient(url); err == nil {
+	if err := nc.Publish("$JS.API.STREAM.UPDATE."+streamName, []byte("{}")); err != nil {
+		t.Fatalf("publish update: %v", err)
+	}
+	expectViolation(t, errs, "worker updating the task stream")
+	if _, err := NewClient(url, config.DefaultTasksMaxBytes, true); err == nil {
 		t.Fatal("worker credentials could create/update the HELIX_TASKS stream")
 	}
 }

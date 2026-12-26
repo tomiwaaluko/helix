@@ -247,6 +247,14 @@ jobs:
           echo hi | $mc pipe app/helix-blobs/compose-smoke
           must_fail $mc mb app/not-allowed
           must_fail $mc admin info app
+      - name: Verify span lifecycle scope and idempotency
+        run: |
+          mc_image=$(docker compose -f infra/compose/docker-compose.yml config --format json \
+            | jq -er '.services["minio-init"].image')
+          docker run --rm --network host --entrypoint sh \
+            -e MC_HOST_root=http://helix:helixhelix@127.0.0.1:9100 \
+            -v "$PWD/infra/helm:/helm:ro" "$mc_image" \
+            /helm/ci/check-span-lifecycle.sh /helm/helix/files/span-lifecycle.sh root/helix-retention-test
       - name: Diagnostics
         if: failure()
         run: docker compose -f infra/compose/docker-compose.yml logs --tail=50

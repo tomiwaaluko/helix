@@ -37,6 +37,12 @@ spec:
               containerPort: {{ .Values.orchestrator.grpcPort }}
               protocol: TCP
           env:
+            - name: HELIX_TASK_LEASES
+              value: {{ .Values.orchestrator.taskLeases | quote }}
+            - name: HELIX_REDISPATCH_AFTER
+              value: {{ .Values.orchestrator.redispatchAfter | quote }}
+            - name: HELIX_TASKS_MAX_BYTES
+              value: {{ .Values.orchestrator.tasksMaxBytes | quote }}
             # Pods must listen on the pod interface or the ClusterIP Service
             # cannot reach them; the binary default is 127.0.0.1.
             - name: BIND_ADDR
@@ -45,6 +51,8 @@ spec:
               value: {{ .Values.orchestrator.port | quote }}
             - name: GRPC_PORT
               value: {{ .Values.orchestrator.grpcPort | quote }}
+            - name: HELIX_RETENTION_ENABLED
+              value: {{ .Values.orchestrator.retentionEnabled | quote }}
             - name: HELIX_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -75,6 +83,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: S3_ENDPOINT
+            - name: S3_BUCKET_BLOBS
+              value: {{ .Values.minio.bucket | quote }}
             - name: S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:

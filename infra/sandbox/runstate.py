@@ -95,7 +95,14 @@ def compose_meets_minimum(text: str) -> bool:
 
 def scrubbed_env(environ: Mapping[str, str]) -> dict[str, str]:
     """Environment for docker compose: the run's env file is the only source of sandbox inputs."""
-    drop = set(audit.REQUIRED_SECRETS) | set(audit.REQUIRED_SETTINGS) | {"HELIX_HOLDOUT_UNLOCK"}
+    drop = (
+        set(audit.REQUIRED_SECRETS)
+        | set(audit.REQUIRED_SETTINGS)
+        | {
+            "HELIX_HOLDOUT_UNLOCK",
+            "HELIX_TASKS_MAX_BYTES",
+        }
+    )
     return {
         k: v
         for k, v in environ.items()

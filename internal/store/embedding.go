@@ -3,10 +3,10 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -40,13 +40,6 @@ type EmbeddingJobStore interface {
 	// configJSON is the TrainConfig as JSON (may be nil when no training ran).
 	// artifactURI is the s3:// URI of the uploaded checkpoint ("" leaves it NULL).
 	UpdateEmbeddingJobOutcome(ctx context.Context, finetuneJobID, status string, triplets int, metricsJSON, configJSON []byte, artifactURI string, promoted bool) error
-
-	// UpdateEmbeddingJobPhase sets an intermediate status on the embedding job linked to taskID.
-	// Looks up via tasks→runs→finetune_jobs→embedding_jobs join.
-	// Phase is one of "mining", "training", "evaluating".
-	// No-op when no embedding_jobs row is linked to taskID's finetune_job workflow,
-	// or when the task is already cancelled, succeeded or failed.
-	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error
 }
 
 // PostgresEmbeddingJobStore implements EmbeddingJobStore against Postgres.
@@ -94,9 +87,7 @@ func (s *PostgresEmbeddingJobStore) CreateEmbeddingJob(ctx context.Context, base
 		return EmbeddingJob{}, fmt.Errorf("embedding store: create job: %w", err)
 	}
 	j.FinetuneJobID = fjID
-	if len(config) > 0 {
-		j.Config = config
-	}
+	j.Config = readableTrainingConfig(config)
 	j.TripletsCount = tripletsCount
 	if len(metrics) > 0 {
 		j.Metrics = metrics
@@ -130,9 +121,7 @@ func (s *PostgresEmbeddingJobStore) GetEmbeddingJob(ctx context.Context, jobID s
 		return EmbeddingJob{}, fmt.Errorf("embedding store: get job: %w", err)
 	}
 	j.FinetuneJobID = fjID
-	if len(config) > 0 {
-		j.Config = config
-	}
+	j.Config = readableTrainingConfig(config)
 	j.TripletsCount = tripletsCount
 	if len(metrics) > 0 {
 		j.Metrics = metrics
@@ -170,9 +159,7 @@ func (s *PostgresEmbeddingJobStore) ListEmbeddingJobs(ctx context.Context) ([]Em
 			return nil, fmt.Errorf("embedding store: scan job: %w", err)
 		}
 		j.FinetuneJobID = fjID
-		if len(config) > 0 {
-			j.Config = config
-		}
+		j.Config = readableTrainingConfig(config)
 		j.TripletsCount = tripletsCount
 		if len(metrics) > 0 {
 			j.Metrics = metrics
@@ -202,10 +189,7 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 		promotedExpr = "now()"
 	}
 
-	cfg := configJSON
-	if len(cfg) == 0 {
-		cfg = []byte("{}")
-	}
+	cfg := trainingConfig(configJSON)
 
 	// The cancellation marker (status failed, metrics.reason cancelled) is tested on this row in
 	// the UPDATE itself: that is the one condition Postgres re-checks against the newest row
@@ -224,7 +208,7 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 		SET    status         = $2,
 		       triplets_count = $3,
 		       metrics        = $4,
-		       config         = $5,
+		       config         = COALESCE($5::jsonb, config),
 		       artifact_uri   = COALESCE($6, artifact_uri),
 		       promoted_at    = %s
 		WHERE  finetune_job_id = $1
@@ -246,37 +230,107 @@ func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobOutcome(
 	return nil
 }
 
-func (s *PostgresEmbeddingJobStore) UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("embedding store: begin phase tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
-
-	// Same lock order as CancelRun and CompleteTask: run, then task, then the embedding job. The
-	// phase applies only while both are live, so a checkpoint queued behind a cancel sees the
-	// cancelled state once it gets the lock instead of overwriting it.
-	runID, live, err := lockRunAndTask(ctx, tx, taskID)
-	if errors.Is(err, ErrNotFound) || err == nil && !live {
+// projectFinetuneCheckpoint runs with the run and task locked by UpsertCheckpoint.
+func projectFinetuneCheckpoint(ctx context.Context, tx pgx.Tx, runID, phase string, config json.RawMessage) error {
+	embeddingPhases := [...]string{"queued", "mining", "training", "evaluating"}
+	finetunePhases := [...]string{"pending", "mining", "training", "promoting"}
+	var stage int
+	switch phase {
+	case "mining":
+		stage = 1
+	case "training":
+		stage = 2
+	case "evaluating":
+		stage = 3
+	default:
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("embedding store: %w", err)
-	}
-
-	if _, err = tx.Exec(ctx, `
+	// Check both jobs' progress because existing runs may have an embedding phase ahead of their
+	// finetune phase. Independently, a late training checkpoint can fill an empty config while
+	// both jobs are active. The run lock serializes that write with cancellation and finalization.
+	if _, err := tx.Exec(ctx, `
+		WITH advanced AS (
+		    UPDATE finetune_jobs fj
+		    SET    status = $2,
+		           updated_at = CASE WHEN fj.status <> $2 THEN now() ELSE fj.updated_at END
+		    WHERE  fj.run_id = $1
+		      AND  fj.status = ANY($3::text[])
+		      AND  NOT EXISTS (SELECT 1 FROM embedding_jobs ej
+		                       WHERE ej.finetune_job_id = fj.id AND ej.status::text <> ALL($4::text[]))
+		    RETURNING fj.id
+		)
 		UPDATE embedding_jobs ej
-		SET    status = $2
-		FROM   finetune_jobs fj
-		WHERE  fj.run_id = $1
-		  AND  ej.finetune_job_id = fj.id
-		  AND  ej.status IN `+embeddingJobActive,
-		runID, phase,
+		SET    status = CASE WHEN advanced.id IS NOT NULL THEN $5::embedding_job_status ELSE ej.status END,
+		       config = COALESCE($6::jsonb, ej.config)
+		FROM   finetune_jobs fj LEFT JOIN advanced ON advanced.id = fj.id
+		WHERE  fj.run_id = $1 AND ej.finetune_job_id = fj.id
+		  AND  (advanced.id IS NOT NULL OR (
+		        $6::jsonb IS NOT NULL AND ej.config = '{}'::jsonb
+		        AND fj.status IN `+finetuneJobInFlight+` AND ej.status IN `+embeddingJobActive+`))`,
+		runID, finetunePhases[stage], finetunePhases[:stage+1], embeddingPhases[:stage+1], phase, config,
 	); err != nil {
 		return fmt.Errorf("embedding store: update phase: %w", err)
 	}
-	if err = tx.Commit(ctx); err != nil {
-		return fmt.Errorf("embedding store: commit phase tx: %w", err)
-	}
 	return nil
+}
+
+// trainingConfig projects only the stock worker's TrainConfig fields and types.
+// An empty projection is nil so writes can preserve any config already stored.
+func trainingConfig(raw json.RawMessage) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	config := make(map[string]any, 7)
+	for key, raw := range fields {
+		if isJSONNull(raw) {
+			continue
+		}
+		switch key {
+		case "lr", "warmup_ratio":
+			var value float64
+			if json.Unmarshal(raw, &value) == nil {
+				config[key] = value
+			}
+		case "batch_size", "epochs", "negatives_per_query", "seed":
+			var value int64
+			if json.Unmarshal(raw, &value) == nil {
+				config[key] = value
+			}
+		case "loss":
+			var value string
+			if json.Unmarshal(raw, &value) == nil && value == "info_nce" {
+				config[key] = value
+			}
+		}
+	}
+	if len(config) == 0 {
+		return nil
+	}
+	// All values are JSON primitives decoded above, including only finite floats.
+	result, _ := json.Marshal(config)
+	return result
+}
+
+// readableTrainingConfig applies the same allowlist to rows written before it was enforced.
+// Reads also keep the labels that mark seeded rows as synthetic, which workers cannot write.
+func readableTrainingConfig(raw json.RawMessage) json.RawMessage {
+	config := map[string]json.RawMessage{}
+	if training := trainingConfig(raw); training != nil {
+		// training is a marshalled object, so this cannot fail.
+		_ = json.Unmarshal(training, &config)
+	}
+	var stored map[string]any
+	if json.Unmarshal(raw, &stored) == nil {
+		if synthetic, ok := stored["synthetic"].(bool); ok {
+			config["synthetic"], _ = json.Marshal(synthetic)
+		}
+		switch provenance := stored["provenance"]; provenance {
+		case "authored", "authored-state", "offline-replay":
+			config["provenance"], _ = json.Marshal(provenance)
+		}
+	}
+	// Every value is valid JSON built above.
+	result, _ := json.Marshal(config)
+	return result
 }

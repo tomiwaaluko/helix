@@ -48,14 +48,17 @@ class FakeStore:
         fail_ch_insert: int | None = None,
         fail_pg: bool = False,
         reverse_columns: bool = False,
+        ignore_ttl_removal: bool = False,
     ) -> None:
         self.migrations = (
-            migrations if migrations is not None else [[str(canonical.PG_VERSION), "f"]]
+            migrations if migrations is not None else [[str(canonical.PG_RESTORE_VERSION), "f"]]
         )
         self.tables, self.counts = tables, counts or {}
         self.ch_tables = list(ch_tables)
         self.schema_edit, self.fail_ch_insert, self.fail_pg = schema_edit, fail_ch_insert, fail_pg
         self.reverse_columns = reverse_columns
+        self.ignore_ttl_removal = ignore_ttl_removal
+        self.ddl: dict[str, str] = {}
         self.column_queries: list[str] = []
         self.log: list[str] = []
         self.ch_inserts: list[str] = []
@@ -90,9 +93,25 @@ class FakeStore:
             return {}
         if sql.startswith("CREATE TABLE"):
             self.log.append("ch_ddl")
-            self.ch_tables.append(re.match(r"CREATE TABLE IF NOT EXISTS (\w+)", sql).group(1))
+            table = re.match(r"CREATE TABLE IF NOT EXISTS (\w+)", sql).group(1)
+            self.ch_tables.append(table)
+            self.ddl[table] = " ".join(sql.split()).replace("INTERVAL 90 DAY", "toIntervalDay(90)")
+            return {}
+        if sql.startswith("ALTER TABLE"):
+            self.log.append("ch_ddl")
+            table = sql.split()[2]
+            if "MODIFY TTL" in sql:
+                self.ddl[table] = (
+                    f"CREATE TABLE {table} TTL toStartOfDay(start_time) + toIntervalDay(90)"
+                )
+            elif not self.ignore_ttl_removal:
+                self.ddl[table] = f"CREATE TABLE {table}"
             return {}
         if "system.tables" in sql:
+            if "create_table_query" in sql:
+                return {
+                    "data": [{"name": n, "create_table_query": sql} for n, sql in self.ddl.items()]
+                }
             return {"data": [{"name": n} for n in self.ch_tables]}
         if "system.columns" in sql:
             schema = {t: [list(c) for c in cols] for t, cols in canonical.CH_SCHEMA.items()}
@@ -108,12 +127,18 @@ class FakeStore:
         return {"data": [{"one": 1}]}
 
 
-def seed(store: FakeStore, *, digest: str = DIGEST, now: datetime | None = None):
+def seed(
+    store: FakeStore,
+    *,
+    digest: str = DIGEST,
+    now: datetime | None = None,
+    migrations: Path = MIGRATIONS,
+):
     lines: list[str] = []
     rec = verify.Recorder(out=lines.append)
     stamp = now or datetime(2026, 12, 19, 22, 30, 15, 123456, tzinfo=UTC)
     code = verify.seed_pack(
-        store, rec, PACK, MIGRATIONS, digest, now=lambda: stamp, wait=lambda fn: fn()
+        store, rec, PACK, migrations, digest, now=lambda: stamp, wait=lambda fn: fn()
     )
     return code, lines, rec
 
@@ -169,8 +194,8 @@ def test_the_mount_must_equal_the_staged_digest_before_any_datastore_call():
 # ── the gate ──
 
 
-def gate_refuses(store: FakeStore, needle: str) -> None:
-    code, _, rec = seed(store)
+def gate_refuses(store: FakeStore, needle: str, *, migrations: Path = MIGRATIONS) -> None:
+    code, _, rec = seed(store, migrations=migrations)
     assert code == 1, "the gate must stop the restore"
     assert store.ch_inserts == [] and store.pg_files == [], "nothing may be written"
     assert "ch_ddl" not in store.log, "not even the schema is applied to a stale target"
@@ -178,16 +203,22 @@ def gate_refuses(store: FakeStore, needle: str) -> None:
     assert needle in detail, detail
 
 
-def test_migrations_wrong_version():
-    gate_refuses(FakeStore(migrations=[["202606160002", "f"]]), "version")
+@pytest.mark.parametrize("version", [canonical.PG_VERSION, canonical.PG_RESTORE_VERSION + 1])
+def test_migrations_wrong_version(version):
+    gate_refuses(FakeStore(migrations=[[str(version), "f"]]), "version")
+
+
+def test_unreviewed_bundled_migration_fails_before_any_write(tmp_path):
+    (tmp_path / f"{canonical.PG_RESTORE_VERSION + 1}_unreviewed.up.sql").touch()
+    gate_refuses(FakeStore(), "not the latest migration", migrations=tmp_path)
 
 
 def test_migrations_dirty():
-    gate_refuses(FakeStore(migrations=[[str(canonical.PG_VERSION), "t"]]), "dirty")
+    gate_refuses(FakeStore(migrations=[[str(canonical.PG_RESTORE_VERSION), "t"]]), "dirty")
 
 
 def test_migrations_two_rows():
-    rows = [[str(canonical.PG_VERSION), "f"], [str(canonical.PG_VERSION - 1), "f"]]
+    rows = [[str(canonical.PG_RESTORE_VERSION), "f"], [str(canonical.PG_VERSION), "f"]]
     gate_refuses(FakeStore(migrations=rows), "2 rows")
 
 
@@ -238,6 +269,13 @@ def test_clickhouse_schema_mismatch_fails_before_insert():
         schema["other"] = [["a", "String"]]
 
     assert seed(FakeStore(schema_edit=extra_table))[0] == 1
+
+
+def test_pack_refuses_to_insert_if_retention_remains_enabled():
+    store = FakeStore(ignore_ttl_removal=True)
+    code, _, rec = seed(store)
+    assert code == 1 and store.ch_inserts == [] and store.pg_files == []
+    assert "clickhouse pack tables have no expiration" in failures(rec)
 
 
 def test_clickhouse_schema_is_read_back_as_flat_rows_not_tuples():

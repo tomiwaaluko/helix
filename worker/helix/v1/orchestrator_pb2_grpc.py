@@ -54,6 +54,11 @@ class OrchestratorStub:
                 request_serializer=helix_dot_v1_dot_orchestrator__pb2.CheckpointRequest.SerializeToString,
                 response_deserializer=helix_dot_v1_dot_orchestrator__pb2.CheckpointResponse.FromString,
                 _registered_method=True)
+        self.ClaimTask = channel.unary_unary(
+                '/helix.v1.Orchestrator/ClaimTask',
+                request_serializer=helix_dot_v1_dot_orchestrator__pb2.ClaimTaskRequest.SerializeToString,
+                response_deserializer=helix_dot_v1_dot_orchestrator__pb2.ClaimTaskResponse.FromString,
+                _registered_method=True)
 
 
 class OrchestratorServicer:
@@ -83,6 +88,12 @@ class OrchestratorServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ClaimTask(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_OrchestratorServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -105,6 +116,11 @@ def add_OrchestratorServicer_to_server(servicer, server):
                     servicer.Checkpoint,
                     request_deserializer=helix_dot_v1_dot_orchestrator__pb2.CheckpointRequest.FromString,
                     response_serializer=helix_dot_v1_dot_orchestrator__pb2.CheckpointResponse.SerializeToString,
+            ),
+            'ClaimTask': grpc.unary_unary_rpc_method_handler(
+                    servicer.ClaimTask,
+                    request_deserializer=helix_dot_v1_dot_orchestrator__pb2.ClaimTaskRequest.FromString,
+                    response_serializer=helix_dot_v1_dot_orchestrator__pb2.ClaimTaskResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -215,6 +231,33 @@ class Orchestrator:
             '/helix.v1.Orchestrator/Checkpoint',
             helix_dot_v1_dot_orchestrator__pb2.CheckpointRequest.SerializeToString,
             helix_dot_v1_dot_orchestrator__pb2.CheckpointResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ClaimTask(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/helix.v1.Orchestrator/ClaimTask',
+            helix_dot_v1_dot_orchestrator__pb2.ClaimTaskRequest.SerializeToString,
+            helix_dot_v1_dot_orchestrator__pb2.ClaimTaskResponse.FromString,
             options,
             channel_credentials,
             insecure,

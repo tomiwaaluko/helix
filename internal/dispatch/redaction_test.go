@@ -3,6 +3,8 @@ package dispatch
 import (
 	"strings"
 	"testing"
+
+	"github.com/tomiwaaluko/helix/internal/config"
 )
 
 func TestNewClientErrorsDoNotLeakCredentials(t *testing.T) {
@@ -15,7 +17,7 @@ func TestNewClientErrorsDoNotLeakCredentials(t *testing.T) {
 		"spaced list":      "nats://127.0.0.1:1, nats://" + marker + "@127.0.0.1:notaport",
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := NewClient(url)
+			_, err := NewClient(url, config.DefaultTasksMaxBytes, false)
 			if err == nil {
 				t.Fatal("expected an error")
 			}

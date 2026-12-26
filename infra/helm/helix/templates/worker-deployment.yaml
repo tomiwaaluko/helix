@@ -41,6 +41,8 @@ spec:
               value: {{ .Values.worker.pool | quote }}
             - name: HELIX_ENV
               value: "production"
+            - name: HELIX_WORKER_TASK_LEASES
+              value: {{ .Values.worker.taskLeases | quote }}
             - name: HOME
               value: /tmp
             # The root filesystem is read-only, so spans cannot go to the default data/ path.
@@ -92,6 +94,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: S3_ENDPOINT
+            - name: S3_BUCKET_BLOBS
+              value: {{ .Values.minio.bucket | quote }}
             - name: S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -186,6 +190,8 @@ spec:
               value: {{ .Values.worker.finetune.pool | quote }}
             - name: HELIX_ENV
               value: "production"
+            - name: HELIX_WORKER_TASK_LEASES
+              value: {{ .Values.worker.taskLeases | quote }}
             - name: HOME
               value: /tmp
             # The root filesystem is read-only, so spans cannot go to the default data/ path.
@@ -242,6 +248,8 @@ spec:
                 secretKeyRef:
                   name: {{ include "helix.secretName" . }}
                   key: S3_ENDPOINT
+            - name: S3_BUCKET_BLOBS
+              value: {{ .Values.minio.bucket | quote }}
             - name: S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:

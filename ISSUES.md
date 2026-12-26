@@ -25,6 +25,86 @@
 
 ## Local sandbox
 
+### A shell byte cap overrode the sandbox run env file
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** A launcher with `HELIX_TASKS_MAX_BYTES` set rendered that value even when
+  the sandbox run env file specified a different one.
+- **Root cause:** Compose prefers the inherited environment to `--env-file`, and the cap
+  was missing from the sandbox environment scrubber.
+- **Fix:** Drop the inherited cap along with the other Compose inputs.
+- **Guard:** `test_pinned_env_forces_one_endpoint_and_drops_overrides`.
+
+### Inline Linux test scripts lost their quotes in Windows PowerShell
+
+- **Date / session:** 2026-12-26, Codex CLI (S5.4b)
+- **Symptom:** Docker's `sh -c` test runner exited with a syntax error near a command substitution.
+- **Root cause:** Windows PowerShell's native argument handling split the multiline command
+  containing shell quotes.
+- **Fix:** Bind-mount an LF-terminated script and run it as a file inside the test container.
+
+### Postgres appeared ready before its TCP listener started
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** On a fresh rehearsal, the orchestrator started migrations as the
+  Postgres container stopped its temporary server, then exited with connection refused.
+- **Root cause:** The Unix-socket probe reported the temporary initdb server healthy.
+  The orchestrator connects over TCP, which that server does not serve.
+- **Fix:** The shared Compose healthcheck polls loopback TCP, which only the final
+  server opens. Both the smoke and pack stacks inherit the probe.
+- **Guard:** The sandbox static checks require the TCP probe.
+
+### The demo pack outlives telemetry retention
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** A pack starts with all fixture timestamps less than 72 hours old but a
+  long-running demo would gradually lose spans, LLM calls and retrievals as TTL merges run.
+- **Root cause:** The pinned timestamp offsets are rebased at restore, so the expiration
+  clock starts then. Rebasing only delays deletion.
+- **Fix:** Verify the production TTLs as part of schema compatibility, then remove them
+  from the isolated pack tables before their first insert. The sandbox disables the
+  Postgres janitor. The smoke stack keeps its ClickHouse TTLs.
+- **Guard:** The restore gate rejects a pack table whose TTL is still active and the live
+  verifier checks for TTLs again. The pinned pack bytes and original Postgres target stay fixed.
+
+### An additive Postgres migration blocked the pinned pack restore
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** The daemon-free schema checks and the first-write gate rejected
+  `demo-v1` after the outbox migration. Once the gate passed, the live comparison
+  flagged the new `runs.idempotency_key` column on every restored run.
+- **Root cause:** The verifier used the pack's original insert schema version as
+  the exact target migration version. The live verifier reads every column, and
+  the pinned comparison data predates the new nullable column.
+- **Fix:** Keep the original schema version in the pinned pack and explicitly
+  review `202612240001` as a compatible restore target. Require one clean migration
+  row at that exact version, an empty outbox before and after restore, and an
+  explicit SQL NULL idempotency key on each restored run. The pack bytes and
+  commit pin stay fixed.
+- **Guard:** Tests refuse stale, newer, dirty and unreviewed migration versions
+  before any write, check the target table set against migrations and reject
+  populated untouched tables or missing and non-null idempotency keys after restore.
+- **S5.2c follow-up:** The reviewed target was `202612240002`. The same comparison
+  requires `attempt = 1`, a null lease owner and a null expiry on every restored task.
+  Run the static sandbox check before Next.js generates `web/next-env.d.ts`, or
+  remove that generated file before checking the build context.
+- **Retention indexes follow-up:** The reviewed target is now `202612260001` (additive
+  indexes on `checkpoints` and `task_outbox` only; pack row expectations unchanged).
+
+### The sandbox netless shell tests require Unix host tools
+
+- **Date / session:** 2026-12-26, Codex (PR #45)
+- **Symptom:** Four `test_packenv.py` cases failed on Windows with
+  `dirname is needed by the script`.
+- **Root cause:** Windows reports a `bash` executable, but the tests also need
+  Unix `dirname`, executable bits and a POSIX `PATH`.
+- **Fix:** Run these tests in the Linux Python 3.12 container using a read-only
+  sandbox mount. All 20 `test_packenv.py` cases passed there.
+- **Guard:** The hosted sandbox rehearsal runs the suite on Linux.
+- **S5.2c follow-up:** With Git Bash coreutils on PATH, three Unix shim tests failed
+  because the temporary commands did not override the Windows host probe. All 20
+  cases passed again in the Linux Python 3.12 container.
+
 ### The hourly canary has no answer for a pack deployment (open: needs a decision)
 
 - **Date / session:** 2026-12-25, Claude Code (follow-ups to PR #36)
@@ -509,9 +589,217 @@
 - **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
 - **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
 
+## Task dispatch
+
+### Stream limits stranded tasks when lease enforcement was disabled
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** A live dispatch can expire or be evicted after its outbox row is published.
+  In `off` and `claim`, the task then has no path to redispatch from the outbox.
+- **Root cause:** Startup applied broker limits in every lease mode, while only `enforce`
+  starts the sweeper that recovers evicted dispatches.
+- **Fix:** Gate both limits on enforcement and clear previously applied limits otherwise.
+- **Guard:** `TestTaskStreamLimits` checks the three modes and reads retained dispatches after
+  a restart in `off`. The expiry recovery test uses a dedicated disposable broker because
+  forcing a short age limit on a shared broker would also expire unrelated messages.
+
+### A `claim` replica accepted a result that an `enforce` replica had superseded
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** During the roll to `enforce`, an `enforce` replica recovered attempt 1 and
+  granted attempt 2. A `claim` replica then accepted attempt 1's late result, and attempt 2's
+  result was superseded. In `enforce`, a result with the current attempt number was also
+  accepted from a worker that did not hold the claim. A stale attempt's checkpoint replaced
+  the current one and moved the embedding job to `evaluating`.
+- **Root cause:** `CompleteTask` compared attempts only when its own replica was in
+  `enforce`, never compared the owner, and `Checkpoint` checked neither. Replicas in
+  different modes share one database, so the check cannot depend on the mode.
+- **Fix:** `taskAttemptMatches` (`internal/store/pg.go`) runs under the task lock in every
+  mode, for results and checkpoints: the attempt must be current and a claimed task must be
+  written by `claimed_by`. `CheckpointRequest` carries `worker_id` (field 4). The rollout
+  text in `docs/api.md` now requires every replica on this release before any replica sweeps.
+- **Guard:** `TestTaskLeaseEveryModeFencesCompletionByAttemptAndOwner`,
+  `TestTaskLeaseUnclaimedTaskAcceptsOnlyItsCurrentDispatch` and
+  `TestTaskLeaseStaleCheckpointIsIgnored` use two stores in different modes on one schema.
+- **Watch for:** any store check gated on `enforceTaskLeases`. Only the sweeper may be.
+
+### Lease rows that outlived their claim: open attempts and unregistered owners
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** Cancelling a claimed task left its `task_attempts` row `running` with
+  `finished_at` NULL for good. A worker whose row was gone could still claim a task, then
+  never renew it, because its heartbeat failed.
+- **Root cause:** `CancelRun` cleared the claim but not the attempt row the claim had
+  opened. `tasks.claimed_by` was a bare UUID, and `ClaimTask` never looked at `workers`.
+- **Fix:** `CancelRun` closes the running attempt as `cancelled`. The lease migration
+  (`migrations/202612240002_task_leases.up.sql`) declares `claimed_by UUID REFERENCES workers(id)`
+  (immediate, no cascade) with `tasks_claimed_by_idx`, and `ClaimTask` locks the worker row
+  `FOR KEY SHARE` before the run and task. A missing worker is `ErrWorkerNotRegistered`,
+  `FAILED_PRECONDITION` on the wire, and the worker registers again. Worker pruning
+  (S5.4a, merged in PR #47) relies on this constraint, so worker pruning is enabled on the
+  migrated schema.
+- **Guard:** `TestCancelRunClosesTheClaimedAttempt`, `TestTaskLeaseOwnerMustBeARegisteredWorker`
+  (constraint shape, a claim racing a worker delete, and a refused delete of a claim's owner).
+- **Watch for:** a new path that takes a task out of `running` without clearing `claimed_by`:
+  the foreign key then blocks that worker's deletion.
+
+### Lease recovery needs the live task's last outbox envelope
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** Pruning every seven-day-old published envelope would leave a live task
+  without its recovery input after a long orchestrator outage.
+- **Root cause:** S5.2c looks up the current attempt's envelope for redispatch and lease
+  recovery. The worker reference must likewise survive while a task is claimed.
+- **Fix:** Prune superseded published attempts and published history of terminal tasks.
+  Keep the latest envelope while its task is live. Worker pruning locks candidate worker
+  rows and requires a foreign key once tasks carry an owner.
+- **Guard:** Postgres integration tests retain the live task's current envelope,
+  unpublished and recent outbox rows, and a stale worker with a claimed task.
+
+### Dotted workflow names can leave committed tasks unroutable
+
+- **Date / session:** 2026-12-26, Codex (S5.2b)
+- **Symptom:** Submitting `batch.daily` returned 201, but the root task stayed ready while the relay retried dispatch.
+- **Root cause:** Run submissions use the workflow name as the pool. The JetStream filter
+  `helix.tasks.dispatch.*` matches exactly one token after the prefix, so a dotted pool has no matching stream.
+- **Fix:** The runs handler returns 400 for names that cannot be one subject token, and the shared
+  outbox enqueue validates both submission paths. Legacy invalid rows stay pending with a specific
+  `last_error` and a relay warning carrying the outbox ID. The relay skips the broker call and can
+  continue to later rows.
+- **Guard:** HTTP tests cover invalid tokens. A Postgres integration test verifies the failure
+  record and delivery of the next valid row.
+- **Watch for:** Check `task_outbox.last_error` for `dispatch pool must be a single NATS subject token`.
+
+### A long submitter can exceed the keyed submission index limit
+
+- **Date / session:** 2026-12-26, Codex (S5.2b)
+- **Symptom:** A keyed run submission with a long, incompressible `submitted_by` returned 500.
+- **Root cause:** The partial B-tree index stores the submitter and key together. A large submitter
+  can exceed the index tuple limit.
+- **Fix:** The runs handler limits `submitted_by` to 512 bytes when the request includes a nonempty
+  key. The shared key limit is 255 bytes.
+- **Guard:** A Postgres integration test covers the 512-byte boundary, a 5,000-byte submitter with
+  and without a key, and the key limit on both submission routes.
+
+### Retrying the oldest outbox rows can starve later tasks
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** a task that repeatedly fails to publish can keep other committed tasks out of the relay's batch.
+- **Root cause:** an unpublished row keeps its ID and sorts ahead of newer work on every scan.
+  Without an upper bound, continuous inserts can also prevent a scan from wrapping back to earlier failures.
+- **Fix:** the relay advances past each attempted ID, including failures, and wraps at the last
+  pending ID captured at the start of its sweep. It takes one row lock per transaction and bounds
+  each broker publish to 500 ms.
+- **Guard:** Postgres integration tests exercise competing publishers, timeout and retry state.
+  The JetStream integration test verifies relay recovery after a broker failure and a lost acknowledgment.
+
 ## Worker
 
-### A run cancelled while queued still executes (open)
+### Redelivery tests tried to recreate the orchestrator's stream
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** The worker NATS integration fixture failed with `stream name already in use
+  with a different configuration`.
+- **Root cause:** The real orchestrator created the stream with limits, and the fixture
+  tried to create it again using the broker defaults.
+- **Fix:** Look up the stream and create it only when NATS reports that it is missing.
+- **Guard:** `worker-nats-integration` runs the redelivery tests with an enforce-mode
+  orchestrator on the same broker.
+
+### Promotion could pass a cancellation when the claim RPC was disabled
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #50 review)
+- **Symptom:** A cancelled or superseded fine-tune could still point `corpus.active` at its
+  candidate.
+- **Root cause:** The pre-swap gate relied on an optional lease claim. With worker leases
+  disabled or `ClaimTask` returning `UNIMPLEMENTED`, the gate gave permission without checking
+  the task.
+- **Fix:** Keep the lease owner check and request a one-shot heartbeat for the exact task
+  ref immediately before swapping in every lease mode. A cancellation, RPC error or missing
+  response aborts the swap.
+- **Guard:** `test_pre_swap_checks_task_liveness_through_promote_job`.
+- **Watch for:** The final heartbeat and the Qdrant swap are separate operations. A cancel
+  can still land between them.
+
+### Duplicate deliveries hid running handlers from cancellation
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #50 review)
+- **Symptom:** A heartbeat could miss a running handler or cancel only one of two handlers
+  for the same ref.
+- **Root cause:** Each handler replaced the previous entry for its ref and removed the entry
+  on exit. The cancellation flag also belonged to the ref.
+- **Fix:** Track all handlers for each ref and store the cancellation flag per handler.
+- **Guard:** `test_duplicate_handlers_stay_in_heartbeat_and_each_gets_cancelled`.
+
+### Cancelling an awaited `asyncio.to_thread` leaves the thread running
+
+- **Date / session:** 2026-12-26, Claude Code (PR #50 review)
+- **Symptom:** a fine-tune cancelled during model download, load or evaluation released the training
+  slot and deleted its temporary directory while the thread was still using both, so a second task
+  could start on the same memory.
+- **Root cause:** cancellation ends the awaiter, not the thread. Only the training loop had a
+  cooperative stop.
+- **Fix:** `worker/helix/runtime/threads.py` (`to_thread_to_completion`) waits for the thread
+  before re-raising `CancelledError`. Checkpoint upload and cleanup also use it. During
+  cooperative training stop, waiting for the future without reading its result keeps a
+  backend exception from replacing cancellation.
+- **Guard:** The warmup, training and artifact upload cancellation tests.
+- **Watch for:** a new `asyncio.to_thread` call inside a task that holds a slot, lock or temporary
+  directory.
+
+### A worker that always claimed could not start work while the orchestrator was down
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** With the orchestrator stopped and `HELIX_TASK_LEASES` at its default `off`, a
+  task used all five JetStream deliveries on `UNAVAILABLE` from `ClaimTask` and never ran.
+  The sweeper is off in that mode, so nothing republished it. Before S5.2c the handler ran
+  and only the report waited for the orchestrator.
+- **Root cause:** The worker called `ClaimTask` before every handler and fell back to legacy
+  delivery only on `UNIMPLEMENTED`, which a stopped server cannot answer.
+- **Fix:** Claims are opt-in on the worker (`RemoteEngine(task_leases=True)`,
+  `HELIX_WORKER_TASK_LEASES=1`, Helm `worker.taskLeases`). Without it the worker makes no
+  orchestrator call before a handler. With it, an outage still stops new work, which is the
+  price of the lease and the reason for step 2 of the rollout in `docs/api.md`.
+- **Guard:** `test_without_task_leases_an_orchestrator_outage_does_not_stop_the_handler` and
+  `test_worker_claims_task_leases_only_when_asked`.
+- **Watch for:** any new orchestrator call placed before the handler on the default path.
+
+### A claim whose response was lost cost an execution attempt
+
+- **Date / session:** 2026-12-26, Devin (Codex review thread on PR #48)
+- **Symptom:** `ClaimTask` committed but its response timed out. The worker nak'd for
+  `ack_wait` (30 s). The 30-second lease expired first, no heartbeat renewed it because the
+  attempt was never in the in-flight set, and the sweeper counted an execution that never
+  ran. A `finetune_job` has one execution, so it went `dead`.
+- **Fix:** The worker retries a claim that failed with an outage code at once (0.2, 0.5, 1,
+  2 and 4 s apart) under the same worker ID, which the orchestrator treats as a renewal. The
+  delivery stays `in_progress` meanwhile. Only then does it nak. `INVALID_ARGUMENT` and auth
+  codes are not retried.
+- **Guard:** `test_an_ambiguous_claim_is_retried_at_once_as_the_same_worker`,
+  `test_a_claim_that_keeps_failing_falls_back_to_redelivery`.
+- **Watch for:** `lease_expired` dead letters with a `task_attempts` row that has no span.
+  If the orchestrator stays unreachable for a whole lease after the claim committed, the
+  attempt is still lost: nothing on the worker can renew it.
+
+### A heartbeat stream can stop answering without a gRPC error
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** A stream whose responses stopped stayed open. The worker kept sending
+  requests into it, its leases expired, the sweeper granted the next attempt, and the
+  first handler ran on beside it.
+- **Root cause:** `async for _ in stub.Heartbeat(...)` waits for the next response without
+  a deadline, and the request generator does not depend on responses.
+- **Fix:** The server answers every request, so the worker ends a stream that has not
+  answered 10 s after a response was due (20 s after the last one) and opens a new one
+  1 s later, in time to renew a 30-second lease. `FAILED_PRECONDITION` on the stream or on
+  a claim makes the worker register again. The handler is not stopped: a superseded
+  attempt's result and checkpoints are refused by the store, and stopping handlers belongs
+  to S5.3 (`cancel_tasks`, heartbeat response field 2).
+- **Guard:** `test_a_heartbeat_stream_that_stops_answering_is_replaced`,
+  `test_an_unregistered_worker_registers_again_from_its_heartbeat`.
+- **Watch for:** `no heartbeat response for 20s; reconnecting` in worker logs.
+
+### A run cancelled while queued could still execute
 
 - **Date / session:** 2026-12-25, Claude Code (T3 sub-agent), from the independent review of PR #39
 - **Symptom:** `POST /api/v1/runs/{run_id}/cancel` marks a queued run `cancelled`, yet the worker
@@ -520,10 +808,26 @@
   worker never asks for the run's status: the gRPC service has no call for it and the heartbeat
   response carries only `drain`. `CompleteTask` then discards the result as superseded. It
   predates PR #39, but renaming the pool exposes every run cancelled while nothing consumed it.
-- **Fix:** none yet; it needs a proto or dispatch change, so a plan first. For the upgrade
-  backlog, "Upgrading from the `research` worker pool" in `infra/helm/README.md` skips the queue.
-- **Guard:** none.
+  S5.2b can also publish a queued task after cancellation when the inline publish failed.
+- **Fix:** In claim and enforce modes, `ClaimTask` supersedes a queued delivery once
+  cancellation commits. Legacy workers, and workers without `HELIX_WORKER_TASK_LEASES=1`,
+  can still execute queued work.
+- **Guard:** Postgres and worker tests verify that a superseded claim skips execution.
 - **Watch for:** `llm_calls` rows for a `cancelled` run.
+
+### Broker deduplication could allow two executions of one attempt
+
+- **Date / session:** 2026-12-26, Codex (S5.2c)
+- **Symptom:** The outbox relay can republish a stored message after the broker's duplicate
+  window if Postgres never received the publish acknowledgment.
+- **Root cause:** JetStream tracks duplicate IDs for a finite window. The Redis guard is
+  optional, and two deliveries in one process share the same worker ID.
+- **Fix:** Claims share a run-first lock order with completion, cancellation and sweeping.
+  Only the sweeper advances an expired attempt. The worker excludes concurrent claims for
+  the same attempt locally. Unclaimed republishes use new dispatch numbers but spend a
+  separate budget from actual executions.
+- **Guard:** The JetStream integration test repeats a publish after its duplicate window.
+  Postgres and Python tests cover expired and concurrent claims and same-process deliveries.
 
 ### The NATS users cannot purge the stream or delete the pull consumers (rollback open)
 
@@ -608,9 +912,8 @@
   recreates the push consumer `worker-{pool}` and replays the pool's whole history. Drain, stop and
   purge the pool's subject first (`infra/helm/README.md`). The Helm worker Deployments use `Recreate`.
 - **Open limit:** deleting `worker-{pool}-pull` on a live stream re-creates it with
-  `DeliverPolicy.ALL` and replays the pool's history, `finetune_job` included (the "done" claim
-  lasts 10 minutes). A fix needs orchestrator-side state or different stream retention
-  (WorkQueue cannot be applied to an existing stream).
+  `DeliverPolicy.ALL` and replays retained history. With worker claims and lease enforcement,
+  the orchestrator supersedes deliveries for finished tasks. See the S5.4b limits entry below.
 - **Guard:** `worker/tests/test_remote_engine_ack.py`; `tests/integration/test_redelivery.py`
   (CI job `worker-nats-integration`).
 - **Watch for:** a task stuck `running`: `max_deliver` used up, an abandoned `finetune_job`
@@ -619,6 +922,24 @@
   recreates the legacy consumer, which the next new worker deletes again.
   On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
   `localhost` can exceed the client's 2s connect timeout.
+
+### JetStream can acknowledge a dispatch it immediately evicts
+
+- **Date / session:** 2026-12-26, Codex CLI (S5.4b)
+- **Symptom:** On NATS 2.10, a publish larger than the stream byte cap got a publish ACK, then
+  reading that sequence returned message not found. An in-place update from Limits to WorkQueue
+  also failed with `stream configuration update can not change retention policy to/from workqueue`.
+- **Root cause:** `DiscardOld` evicts oldest messages to enforce `MaxBytes`. A message that
+  cannot fit by itself can evict the entire backlog and then be evicted too. NATS 2.10 also
+  forbids changing an existing stream to or from WorkQueue retention.
+- **Fix:** S5.4b retains Limits and updates the stream in place. Size the cap for the largest
+  stored dispatch and the expected backlog. The lease sweeper recovers evicted or expired
+  deliveries through the outbox, subject to the task's budgets. Drain queued work from before
+  the outbox migration before applying limits.
+- **Guard:** `TestTaskStreamLimits` and `TestTaskLeaseRecoversExpiredJetStreamMessages`.
+- **Watch for:** rising redispatches or `never_claimed` dead-letter rows while the task stream
+  is at its byte cap.
+
 ## Worker image
 
 ### A strict checkpoint load kept the base model's input limit, so long inputs embedded differently
@@ -805,6 +1126,30 @@
 ---
 
 ## Fine-tune loop
+
+### Overlapping fine-tunes shared checkpoint, artifact and collection names
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #50 review)
+- **Symptom:** A cancelled execution could delete its replacement's local checkpoint or
+  overwrite the model referenced by the replacement's active vectors.
+- **Root cause:** Paths, artifact keys and candidate collections used the job ID alone.
+  Cancellation released the slot before directory cleanup and could leave an S3 upload
+  running. A job-wide serving cache would also reuse the first extracted checkpoint.
+- **Fix:** Give each execution a distinct checkpoint ID and use it for storage, the
+  candidate collection and serving cache. Clean up before releasing the training slot.
+  Readers accept the flat legacy job-wide format. Keep the extraction staging prefix
+  short so the nested archive directory fits under Windows path limits.
+- **Guard:** The checkpoint cleanup, artifact upload, and serving resolver tests cover
+  duplicate executions and legacy artifacts. The MinIO presigner test covers the new key.
+
+### Late phase checkpoints rolled back visible finetune progress
+
+- **Date / session:** 2026-12-26, Codex
+- **Symptom:** Earlier checkpoints could replace a later embedding phase while the linked finetune job still showed `pending`. After adding a forward-only guard, a delayed training checkpoint could lose its config. Cancellation could also leave a raw training checkpoint with an empty job config.
+- **Root cause:** Checkpoint storage and phase projection used separate transactions. The forward-only guard also controlled config writes, and the projection copied caller JSON into a public job field.
+- **Fix:** `UpsertCheckpoint` commits task state and both job updates together. A late training checkpoint only fills an empty config on active jobs. Config writes and reads use the stock worker's field allowlist.
+- **Guard:** Postgres tests cover queued cancellation in both orders, projection rollback, delayed training, legacy rows and config filtering on checkpoint and completion.
+- **Watch for:** A job showing an earlier phase after evaluation started, missing config after training, or unexpected keys in embedding job config.
 
 ### An S3 resolver test dialed a real MinIO when the shell exported `S3_ENDPOINT`
 
@@ -1052,6 +1397,41 @@
 
 ## Environment & tooling
 
+### `make proto` needs tools that are not on PATH on the Windows host
+
+- **Date / session:** 2026-12-26, Devin (review of PR #48)
+- **Symptom:** `make proto` fails with `protoc: command not found`, and `python3.12` has no
+  `grpc_tools`.
+- **Root cause:** The committed stubs come from `protoc` 3.21.12, `protoc-gen-go` v1.36.11,
+  `protoc-gen-go-grpc` 1.6.2 and `grpcio-tools` 1.81.1 (protobuf gencode 6.33.5). None is
+  installed globally on this machine.
+- **Fix:** Put those three binaries on PATH and run the two commands from the `proto` target
+  with a Python that has `grpcio-tools` 1.81.1. Run them first on a clean tree: no diff means
+  the toolchain matches, and only then change the `.proto`.
+- **Guard:** none. A stub from another version shows up as a noisy diff in the header comment.
+- **Watch for:** a hand-edited stub. Files that an editor wrote with CRLF also show up in
+  `gofmt -l`, although `.gitattributes` stores them with LF. Check `git ls-files --eol`.
+
+### Windows worktree cannot reach the Docker Desktop Linux engine
+
+- **Date / session:** 2026-12-25, Codex (S5.2a)
+- **Symptom:** `docker info` cannot open the `dockerDesktopLinuxEngine` named pipe. Port 5432 also has no local listener.
+- **Root cause:** The Docker Desktop Linux engine is unavailable in this session.
+- **Fix:** Compile the integration tests locally and run them in the Postgres CI job.
+- **Guard:** The CI `store` job starts Postgres 15 and runs `make test-store`.
+- **S5.2b follow-up:** `docker desktop start` brought the local engine up. Using `127.0.0.1`
+  for the test database avoided the slow `localhost` connections that used up the store
+  suite's timeout. The outbox tests ran against local Postgres 15 and NATS 2.10.
+
+### Go lint descends into the dashboard's installed dependencies
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** `golangci-lint run ./...` reports `govet` findings in
+  `web/node_modules/flatted/golang/pkg/flatted` after `make lint` installs web dependencies.
+- **Root cause:** The npm package includes a Go package, and the root Go wildcard discovers it.
+- **Fix:** Lint repository packages with `golangci-lint run ./cmd/... ./internal/... ./gen/...`.
+  The Go CI job starts from a checkout without installed dashboard dependencies.
+
 ### MinIO images are gone from Docker Hub
 
 - **Date / session:** 2026-12-24, Devin (T3 Code)
@@ -1131,6 +1511,18 @@
 - **Watch for:** a trusted-looking ancestor check added back above the open of the marker; or a broad
   `except OSError` that returns host (an unreadable path is not confirmed absence).
 
+### Local Make checks can rewrite the web lockfile
+
+- **Date / session:** 2026-12-25, Codex CLI (S5.4c)
+- **Symptom:** `make lint` and `make test` changed `web/package-lock.json` with no manifest edits.
+- **Root cause:** Both targets invoke `npm install`. The local npm 11.6.2 re-resolved some optional dependencies and updated peer metadata.
+- **Fix:** Restored the lockfile after the checks. For direct web checks, `npm ci` installs from the committed lockfile.
+- **Guard:** The web CI job uses `npm ci`.
+- **S5.4a follow-up:** `next lint` generated an untracked `web/next-env.d.ts` that the
+  sandbox build-context check rejected. Remove the generated file before rehearsing.
+  `golangci-lint run ./...` also picked up third-party Go files under `web/node_modules`.
+  Lint `./cmd/...`, `./internal/...` and `./gen/...` directly when web dependencies are present.
+
 ### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
 
 - **Date / session:** 2026-12-20, Devin (S1.7 phase A)
@@ -1147,6 +1539,17 @@
   path-based opens. Its traversal tests skip on Windows; run them on Linux, e.g. through WSL with a
   stub `helix`/`helix.tools` package (the module imports only the standard library).
 - **Guard:** `test_reading_is_refused_on_platforms_without_nofollow_dir_fd` (runs everywhere).
+- **2026-12-25 follow-up (Codex):** native Windows Make also rejects the POSIX `PYTHONPATH=worker`
+  assignment in `make lint`; `make test` requires pytest installed under the specific
+  `python3.12` executable. The integrity check passes with `PYTHONPATH` set in PowerShell.
+  The Linux CI jobs are the reference for the full lint and test run.
+- **2026-12-26 follow-up (Codex, S5.2c):** A reused editable Python environment imported
+  `helix` from its previous worktree. Use the current worktree's `worker` directory
+  as `PYTHONPATH` and verify `helix.__file__` before running the worker tests.
+- **2026-12-26 follow-up (Codex):** The three newline and path failures also reproduced on
+  `origin/master` under Windows Python 3.12. The local `httpx` 0.29.0 and Click 8.5.1 installs
+  lacked `py.typed`. Strict mypy passed with typed `httpx` 0.28.1 and Click 8.1.8 on a temporary
+  `PYTHONPATH` overlay.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.
@@ -1273,6 +1676,85 @@
 ---
 
 ## Third-party bugs / traps
+
+### A tag-only MinIO rule can expire model artifacts
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** A tagged object could expire under `artifacts/`. Repeated identical
+  `mc ilm rule add` commands generated different rule IDs. The worker's S3 user also
+  needs tagging permission for an inline tagged upload.
+- **Root cause:** A tag-only lifecycle filter applies across the bucket. The client
+  assigns a new ID for each add and replaces the full configuration for each edit.
+  The pinned MinIO accepts tags sent inline with `PutObject` without that
+  permission, so the lifecycle prefix is what protects `artifacts/`.
+- **Fix:** The shared setup script replaces the legacy rule with one rule that requires
+  both the key prefix `2` (dated span keys start with the year) and the span tag. It
+  makes no write on repeat setup. The upgrade guide says lifecycle writers must not
+  overlap on a bucket. The app policy scopes `s3:PutObjectTagging` to dated span keys.
+- **Guard:** `infra/helm/ci/check-span-lifecycle.sh` runs in the `compose-auth` job on
+  the pinned images. It checks expiration headers for tagged dated payloads, tagged
+  artifacts, untagged dated blobs and an unrelated operator rule. It also rejects any
+  lifecycle write on a second setup.
+
+### A ClickHouse TTL added at startup can leave old parts behind and reset overrides
+
+- **Date / session:** 2026-12-26, Codex (S5.4a review)
+- **Symptom:** Old parts can stay past 90 days. A collector restart reset operator TTLs to 90 days.
+- **Root cause:** The startup ALTER deliberately suppresses the materialization mutation.
+  It previously ran even when the table already had a TTL.
+- **Fix:** Read the existing table TTL before applying the default. The upgrade guide
+  documents explicit catch-up, one daily partition at a time, for pre-upgrade parts.
+  It also says that an ordinary merge of pre-upgrade parts deletes their expired rows.
+- **Guard:** ClickHouse integration covers a longer TTL across restarts, startup
+  without metadata for old parts, and one-partition materialization.
+
+### Worker retention needs to coordinate with incoming task claims
+
+- **Date / session:** 2026-12-26, Codex (S5.4a review)
+- **Symptom:** The old task-table lock delayed unrelated writes. A later claim could
+  still reference a worker already deleted by the janitor.
+- **Root cause:** Task writers have no worker constraint on the initial lease schema.
+  A table lock can order the writes but cannot validate the reference after deletion.
+- **Fix:** Lock bounded sets of worker rows, skip locked rows and recheck references
+  before deleting. On a lease schema, enable worker pruning only when an immediate,
+  validated foreign key guards `tasks.claimed_by`. Otherwise the pass deletes no
+  worker and the orchestrator logs a warning. `migrations/202612240002_task_leases.up.sql`
+  adds that foreign key, so worker pruning is enabled (`WorkersSkipped = false`) on the
+  migrated schema.
+- **Guard:** Postgres integration holds a claim transaction open through the janitor
+  run, checks rejection of a pruned owner and covers a lease schema without the FK.
+
+### The Postgres retention janitor cannot clear a large backlog
+
+- **Date / session:** 2026-12-26, Devin review of S5.4a; budgets added the same day; indexes added 2026-12-26.
+- **Symptom:** With 400k eligible checkpoints and 800k outbox rows, each pass deleted
+  about 33k checkpoints, hit its deadline and deleted no outbox rows.
+- **Root cause:** One 30 s deadline covered all three tables, the pass runs daily, and
+  there was no index on `checkpoints.updated_at` or `task_outbox.published_at`.
+- **Fix:** Checkpoints, `task_outbox` and workers each get their own 30 s budget
+  (`internal/store/retention.go`), so a checkpoint backlog no longer starves the other
+  two. The budget is checked between batches under a 2-minute pass deadline, because
+  pgx closes a connection whose context ends mid-query. A table that stops at its budget
+  after a full batch sets its `Backlog` flag on `RetentionResult` and the orchestrator
+  logs a warning.
+  `migrations/202612260001_retention_indexes.up.sql` adds `checkpoints_updated_at_idx`
+  on `checkpoints (updated_at, task_id)` and partial index `task_outbox_published_idx`
+  on `task_outbox (published_at, id) WHERE published_at IS NOT NULL`, matching the
+  janitor's predicates and `ORDER BY ... LIMIT 1000` batches without indexing `workers`
+  (whose 5 s `last_heartbeat` updates rely on HOT updates and stay bounded by worker count).
+  **What remains:** the janitor still runs once daily in 1,000-row batches under the
+  30 s per-table budget and 2-minute pass deadline. An extreme single-day backlog or
+  heavy lock contention that outlasts 30 s still sets `Backlog=true`, logs the
+  `"ran out of time"` warning, and leaves the rest for the next daily pass; a single
+  statement that exceeds the 2-minute `passDeadline` still ends the pass for all three
+  tables.
+- **Guard:** `TestPruneRetentionGivesEachTableItsOwnBudget` (per-table budget isolation),
+  `TestPruneRetentionPlannerUsesSupportingIndexes` (`EXPLAIN` with `enable_seqscan = off`
+  on the real `pruneCheckpoints` and `pruneOutbox` queries), and
+  `TestRetentionIndexesMigrationAppliesOnPopulatedDatabase` (applies `202612260001` onto
+  a populated `202612240002` schema and prunes expired rows).
+- **Watch for:** the `"ran out of time"` retention warning on repeated passes, or a
+  statement exceeding the 2-minute `passDeadline`.
 
 ### Default embedder fails to load on transformers 5 (5.17 and later)
 

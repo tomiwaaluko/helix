@@ -72,15 +72,30 @@ CREATE TABLE tasks (
   input           JSONB NOT NULL,
   output          JSONB,
   attempts        INT NOT NULL DEFAULT 0,
+  attempt         INT NOT NULL DEFAULT 1,
+  claimed_by      UUID REFERENCES workers(id),
+  lease_expires_at TIMESTAMPTZ,
   UNIQUE (run_id, node_id)
 );
 CREATE INDEX tasks_run_idx    ON tasks (run_id);
 CREATE INDEX tasks_status_idx ON tasks (status) WHERE status IN ('ready', 'running');
+CREATE INDEX tasks_lease_idx ON tasks (lease_expires_at) WHERE status = 'running';
+CREATE INDEX tasks_claimed_by_idx ON tasks (claimed_by) WHERE claimed_by IS NOT NULL;
 ```
+
+`attempt` is the current dispatch number, also used in the task envelope and outbox key.
+It advances on recovery and on unclaimed redispatch. `attempts` counts completed or expired
+executions. A ready task taking a lease becomes running and records the owning worker and expiry.
+`claimed_by` is set only while the task is running. Its foreign key is immediate and has no
+cascade, so a worker that owns a claim cannot be deleted, and a claim by a worker with no row
+is refused. Completions and checkpoints are accepted only for the current `attempt` and, on a
+claimed task, only from `claimed_by`.
 
 ### `task_attempts`
 
-Each retry is a row. Append-only.
+Each claimed execution gets a running row. Completion fills in that row, including the
+finish time and result status. An expired execution is recorded as failed, and cancelling
+the run closes a running row as cancelled. Legacy completions can still insert a row directly.
 
 ```sql
 CREATE TABLE task_attempts (
@@ -108,11 +123,14 @@ CREATE TABLE checkpoints (
   state       BYTEA NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX checkpoints_updated_at_idx ON checkpoints (updated_at, task_id);
 ```
 
 ### `dead_letter_queue`
 
-Tasks that exhausted retries. Replayable by hand or by API.
+In enforce mode, the sweeper parks tasks that exhaust their execution or unclaimed
+redispatch budget. It writes the dead-letter row, dead task status, and failed run in
+one transaction. The row records the reason and final dispatch attempt number.
 
 ```sql
 CREATE TABLE dead_letter_queue (
@@ -425,15 +443,15 @@ Two collection roles, with an alias indirection for atomic swap on promotion.
   - `text: text` (indexed for BM25 hybrid)
   - `published_at: datetime`
 
-**`corpus.candidate.<job_id>`** — vectors from a candidate (fine-tuned) embedding model. Created during a fine-tune job; promoted to `corpus.base` via alias swap if the held-out lift is significant.
+**`corpus.candidate.<checkpoint_id>`** holds vectors from one fine-tune execution. Each worker execution uses a checkpoint ID of `<job_id>.<execution_id>`, including overlapping deliveries of the same task attempt. The local CLI uses the job ID.
 
-- Extra payload on every point: `alias` and `indexed_at` (scope and age for pruning), and the collection manifest `checkpoint_uri`: where serving loads the query embedder that matches these vectors (`s3://helix-blobs/artifacts/<job_id>.tar.gz`, or a checkpoint directory under the models dir (`HELIX_MODELS_DIR`, or the CLI's `--models-dir`) for a local CLI promotion). A candidate without a loadable checkpoint is never swapped in.
+- Every point records `alias` and `indexed_at` for pruning and `checkpoint_uri` for serving. The worker uploads `s3://helix-blobs/artifacts/<checkpoint_id>.tar.gz` and serving caches it under `HELIX_MODELS_DIR/serving/<checkpoint_id>`. Older `artifacts/<job_id>.tar.gz` manifests remain loadable. Local CLI promotions point to a checkpoint directory under `HELIX_MODELS_DIR` or `--models-dir`. Promotion requires a loadable checkpoint.
 
 ### Alias
 
 ```
 corpus.active → corpus.base       (initial state)
-corpus.active → corpus.candidate.<job_id>   (after promotion)
+corpus.active → corpus.candidate.<checkpoint_id>   (after promotion)
 ```
 
 Promotion is a single Qdrant API call. The retriever resolves `corpus.active` to its concrete collection (cached for 60 s), picks the query embedder from that collection's manifest (base model when a non-candidate collection has none; a candidate without one is an error), and searches the concrete collection, so the query vector always matches the vector space it searches.
@@ -444,9 +462,11 @@ Reads typically filter on `source` and optionally `published_at`. Indexed payloa
 
 ## Event schemas (NATS)
 
-### `helix.tasks.dispatch`
+### `helix.tasks.dispatch.<pool>`
 
-Published by the orchestrator. Consumed by workers in the target pool.
+Published by the orchestrator to `HELIX_TASKS` and consumed by workers in the target pool.
+Limits retention keeps acknowledged messages until they expire or are evicted. Postgres keeps
+the latest outbox envelope for live tasks so the lease sweeper can recover removed deliveries.
 
 ```json
 {
@@ -463,22 +483,8 @@ Published by the orchestrator. Consumed by workers in the target pool.
 }
 ```
 
-### `helix.events.completion`
-
-Published by workers. Consumed by the orchestrator.
-
-```json
-{
-  "task_id": "uuid",
-  "attempt_number": 1,
-  "worker_id": "uuid",
-  "status": "succeeded",
-  "output": {},
-  "error": null,
-  "span_id": "...",
-  "duration_ms": 1842
-}
-```
+Workers report task results to the orchestrator through the gRPC `CompleteTask` call.
+See the [gRPC API](api.md#orchestrator-service) for the completion contract.
 
 ### `helix.events.heartbeat`
 
@@ -533,6 +539,26 @@ s3://helix-blobs/<yyyy>/<mm>/<dd>/<span_id>.bin
 Spans reference these blobs via the `prompt_uri` and `completion_uri` columns in `llm_calls` (or analogous fields in the parent `spans` row's attributes map for tool calls).
 
 Blobs are content-hashed; deduplication is opportunistic (identical prompts map to the same blob).
+
+## Data retention
+
+- ClickHouse expires `spans`, `llm_calls` and `retrievals` at the start of the UTC day
+  90 days after `start_time` by default. Background merges apply the TTL. The collector
+  keeps existing table TTLs and sets the LLM and retrieval defaults without rewriting old
+  parts. The [upgrade procedure](../infra/helm/README.md#s54a-retention-upgrade) covers catch-up.
+  `eval_events` has no TTL.
+- Postgres deletes checkpoints once both the checkpoint and the completion of its terminal
+  task's run are older than seven days. A published outbox row ages from `published_at`.
+  The latest envelope of a live task stays available for recovery, and unpublished envelopes
+  remain queued. Worker records age from their last heartbeat and are eligible after seven
+  days only if no task references them as its current owner. Once leases exist, worker pruning
+  requires a validated, immediate foreign key from `tasks.claimed_by` to `workers.id`. Without
+  it the janitor keeps every worker row and logs a warning on each pass.
+  `runs`, `tasks` and task attempt history are retained.
+- MinIO expires span blobs 90 days after upload when the key starts with `2`, the first
+  digit of the year in a dated span key, and the object has the
+  `helix-retention=span-payload` tag. Untagged blobs and everything under `artifacts/`
+  are outside the Helix rule.
 
 ## Migration policy
 
