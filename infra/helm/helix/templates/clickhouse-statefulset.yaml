@@ -18,10 +18,15 @@ spec:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: clickhouse
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.clickhouse.podSecurityContext | nindent 8 }}
       containers:
         - name: clickhouse
           image: {{ .Values.clickhouse.image | quote }}
           imagePullPolicy: {{ .Values.clickhouse.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.clickhouse.securityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: {{ .Values.clickhouse.port }}

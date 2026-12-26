@@ -1,5 +1,265 @@
 ## Unreleased
 
+- Helm now defaults to the published 0.2.0 orchestrator, collector and worker images.
+
+- **MinIO mirror, installable chart defaults, REST pool fix.** The two pinned Chainguard MinIO
+  images are copied unchanged into `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client`
+  (`mirror-images.yml`, AGPLv3 notice in `infra/mirror/`), and chart, compose and rehearsal pull
+  from there. The chart's app images default to published `sha-*` tags instead of the
+  non-existent `0.2.0`. The worker's default pool is now `deep_research`, so REST runs execute;
+  **upgrading runs any that were left queued, cancelled ones included**; `infra/helm/README.md`
+  says how to skip them.
+- **Canary follow-ups from the PR #36 reviews.** The canary worker stops cleanly on SIGTERM
+  instead of being killed. The hourly unit now starts the worker, runs the check and stops it, and
+  cloud-init installs it, disabled (a pack stack is still refused: see ISSUES.md). The rehearsal
+  workflow runs on a change to any file in the canary image. `ocisbx.py` no longer truncates CLI
+  errors, and `infra/oci/README.md` says how to recover from an SSH lockout.
+- **Sandbox follow-ups from the PR #28 merge review.** The dev-default audit now also rejects the
+  NATS and MinIO passwords added by the Helm hardening change, and the rehearsal's image
+  availability step checks the pinned Chainguard MinIO images (a test keeps the list in step with
+  the compose files).
+- **Synthetic canary (SBX-04).** A separate synthetic-only worker path, `sandbox_canary`
+  (`worker/helix/worker/canary.py`), and `verify.py live --phases canary`: an operator-side
+  `POST /api/v1/runs` on loopback, a labelled run (`submitted_by` "synthetic canary (no model,
+  not a live workflow)") that must succeed with the synthetic output contract, appear through the
+  read-only edge, and leave `llm_calls` unchanged. Its image holds only the 16 runtime files it
+  needs; `rehearse.sh --canary` runs it on smoke stacks only. Hourly systemd templates for the VM
+  are in `infra/oci/systemd/` (not installed). No API, schema or proto change.
+- **Sandbox review fixes (PR #28).** `ocisbx.py` now enforces 2 OCPU and 12 GB, the current
+  Always Free A1 allowance (it allowed 4 and 24, which can bill), passes `--region` with the
+  validated home region on every `oci` call and drops `OCI_CLI_ENDPOINT`, and reuses the tagged
+  VCN, gateway and subnet when `apply` is retried. The VM's firewall is an `iptables` chain
+  instead of UFW, which Oracle says can stop an Ubuntu instance booting; the operator CIDR must
+  be IPv4. A `sandbox-pin` CI job checks that `PACK_COMMIT` is still reachable, so the branch
+  holding it must be merged with a merge commit. The sandbox turns the orchestrator's metrics
+  listener off. Nothing was provisioned.
+
+- **Sandbox rehearsal on hosted runners, Arm64 fit and free-only OCI tooling (SBX-01/03/05).**
+  `.github/workflows/sandbox-rehearsal.yml` runs the smoke rehearsal and two clean `demo-v1`
+  restores, local images only, on `ubuntu-24.04` and `ubuntu-24.04-arm` and records image
+  availability, memory and disk (`scripts/sandbox_footprint.py`). Fix: the staged pack is now
+  0755/0444 so the capability-less verifier can read it on a Linux daemon (it failed with
+  `PermissionError` on both runners). Results and the provisioning runbook are in
+  `infra/oci/README.md`; `infra/oci/ocisbx.py` provisions one Always Free A1 VM and refuses
+  anything outside the free allowance. Nothing was provisioned.
+
+- **Sandbox authorization guards (SBX-03).** The effective no-pull check now needs a render that
+  exits 0 and holds the complete service map (all 12 services; an empty or partial map is an
+  error, not an empty set of violations), and the one-seed-per-run claim first binds the supplied
+  env path to the acquired run: canonical `.local/runs/<id>/sandbox.env`, the active lock and an
+  active matching ownership record. The pack bytes and the smoke default are unchanged.
+
+- **Sandbox pack review fixes (SBX-03).** A pack run now selects its path from its own env
+  (`SANDBOX_PACK_MODE` and the digest), never from the mounted manifest, so a missing, malformed
+  or other-format manifest fails closed instead of falling back to the smoke seed or reporting
+  `n/a`. The ClickHouse schema check reads flat `system.columns` rows (no tuple serialisation).
+  Local-image runs accept only the supported compose command shapes and re-render the effective
+  config before `up` and `run`; the one-seed-per-run marker moved into `verify.py compose`. The
+  exact comparison treats a missing column as a mismatch, compares `cost_usd` as an exact
+  decimal and rechecks the six unwritten Postgres tables empty. The running authored run has no
+  telemetry (its root was never claimed): 44 restored model calls, 45 cache entries.
+
+- **Sandbox demo data pack `demo-v1` (SBX-03).** `infra/sandbox/packs/demo-v1/` (about 1 MB):
+  420 fictional documents, 24 two-hop questions, 21 `deep_research` runs replayed offline with a
+  scripted model through the real workflow, retriever, disk LLM cache and eval harness, three
+  authored run states (failed, cancelled, running), a 63-event baseline eval, a finetune and an
+  embedding job, the LLM cache and full Postgres and ClickHouse rows. Generation and replay run
+  in a network-denied process (`netless.sh`); replay is 45 cache hits, 0 misses and 0 model or
+  cost calls. `rehearse.sh --pack NAME --pack-commit SHA` restores it once into a provably
+  fresh stack from bytes equal to the pinned reviewed commit's tree, local images only for every
+  compose call, and the verifier's new `pack` phase checks every restored row, one timestamp
+  anchor and exactly zero uncached spend. The smoke seed and its default path are unchanged.
+  New targets: `sandbox-pack`, `sandbox-pack-check`, `sandbox-replay-check`.
+
+- **Sandbox NATS token contract (SBX-02).** Generated secrets now always start with a letter and
+  `validate_env` refuses a digit-first `HELIX_NATS_TOKEN`. nats-server parses `$NATS_TOKEN` as a
+  config value, so about 7% of random hex tokens (`12e5...`, `7eb9...`) made it exit at startup,
+  an intermittent failure. `infra/sandbox/tools/natsconf` reproduces it with the real parser.
+
+- **Local sandbox rehearsal (SBX-02).** New `infra/sandbox/`: a compose overlay, nginx edge
+  template, synthetic smoke seed and a stdlib verifier that rehearse a read-only public
+  demo entirely on one machine, with no deployment config. Docker Desktop Linux containers
+  only: Postgres, ClickHouse and NATS sit on a private internal bridge, and the edge, the
+  dashboard, the orchestrator and the verifier share one network namespace, so the app and
+  the edge bind loopback and **no port is published and no host networking is used**. The
+  overlay requires every credential from a generated, gitignored env file (compose renders
+  fail without them; placeholders, dev defaults and weak values are refused everywhere),
+  enables NATS auth, and disables Qdrant, Redis and MinIO. Each rehearsal takes an exclusive
+  lock and gets its own env file, compose project and ownership labels, resolves and pins
+  one local Docker endpoint (only a local Windows named pipe on Windows) before any daemon
+  call, and cleans up only its own resources: the owner cleans up with its token, while
+  `--down` recovers a run only if Python itself finds the recorded owner process gone, and
+  all cleanups are serialized by an OS lock (a cleanup failure is reported and keeps the
+  lock). The image build context is an allow-list that denies dotenv, key and
+  credential files. The verifier uses the stock `psql` client instead of a hand-written
+  Postgres client and scans every asset referenced by every exercised page (including `.otf`, `Link`
+  preloads and exact query strings, with parentheses kept inside quoted URLs). On Git Bash
+  the owner pid is mapped through `/proc/$$/winpid` and the rehearsal refuses to start if it
+  cannot be, and recovery rejects a malformed owner start token even when both records match. The HTTPS default server answers 421 for a foreign Host (nginx routes by Host after the
+  handshake) while still refusing unknown SNI, and cleanup takes the project down with every
+  profile enabled but without `-v`, then deletes volumes and networks itself by exact name only
+  when both its run and project labels match, refusing to touch a volume or network at a
+  configured name that lacks either label. Owner pids are bounded to a Windows DWORD, `Link`
+  preload targets are parsed exactly, and datastore DSNs are detected even without credentials. Compose
+  >= 2.24.4 is required. The edge refuses unknown or
+  missing SNI at the TLS layer, answers 421 for any Host other than the canonical
+  authority, redirects HTTP to a fixed origin, allows only `GET`/`HEAD`, overwrites
+  forwarding headers, strips client auth, rate-limits per IP with a static-asset
+  exemption, and replaces upstream 5xx bodies with a fixed 503. `make sandbox-check` runs
+  unit tests plus a static audit of the rendered compose config (no Docker daemon);
+  `make sandbox-rehearse` runs the live verifier (authenticated datastore probes, listener
+  and publication audit, exact-field fixture reads, a typed ClickHouse read, mutation
+  refusal with unchanged state, disclosure scan, rate-limit and error-path checks) and is
+  meant to be run with operator approval. Infra and docs only; no app, proto or migration
+  change, and no CI job yet.
+
+- **Helm and compose upgrade fixes from review of the hardening change.** Upgrading an existing
+  install crash-looped NATS, Qdrant and MinIO, because their volumes were written by root and the
+  new pods run as uid 1000. A root `fix-ownership` init container (`CHOWN` and `DAC_OVERRIDE` only,
+  `fixVolumeOwnership: true`) now hands the files over; compose does the same for `minio_data` with a
+  one-shot `minio-permissions` service. `values-prod.yaml` sets `secrets.rejectDevDefaults`, so a
+  production render fails unless the API token, gRPC token, Postgres password and MinIO root
+  password are all set to non-default values. **Existing production installs on the defaults must
+  rotate them** (`infra/helm/README.md`, Upgrading). Worker `/tmp` is capped by
+  `worker.tmpSizeLimit` (10Gi). The upgrade command now passes all current credentials, rollback is
+  documented, and a `helm-kind-upgrade` CI job upgrades, rolls back and upgrades again with data in
+  NATS, Postgres, MinIO and Qdrant.
+- **Fix: a graceful worker restart redelivers its tasks at once.** A worker with a free slot had a
+  fetch open when it was stopped, and the server redelivered its shutdown `nak` to that dead
+  request: the task waited `ack_wait` (30s) and each restart used two of `max_deliver`, so a few
+  restarts dropped it. The worker now unsubscribes before it naks. No change to messages, stream or
+  consumer settings.
+- **Fix: a worker crash no longer loses its task (S5.1).** Workers ack a task only after
+  `CompleteTask` returns, keep it alive with `in_progress`, and pull at most 4 at a time from a new
+  durable `worker-{pool}-pull` (heartbeats report the real `in_flight`). Delivery is at-least-once,
+  up to `HELIX_NATS_MAX_DELIVER` (5) with `HELIX_NATS_ACK_WAIT_S` (30). `finetune_job` is instead
+  **at-most-once**: acked before it runs, so a crash or restart leaves it unfinished, with no
+  automatic retry until leases exist. A failed report is retried on its own and never re-runs the
+  handler. Outage and auth codes (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `UNKNOWN`,
+  `ABORTED`, `CANCELLED`) back off (up to 30s) without limit, so an orchestrator or Postgres outage
+  costs no result and no redelivery; auth failures also pause fetching. Only a rejected result
+  (`INVALID_ARGUMENT`, or `RESOURCE_EXHAUSTED` when oversized) is resent once as `failed`; if that
+  or any other code is rejected the message is dropped, leaving the task unfinished. A lost
+  `finetune_job` result is logged (`UNREPORTED at-most-once result`) to reconcile by hand; durable
+  recovery is S5.2. A stalled Redis no longer stops the keepalive: each Redis call for a delivery
+  is abandoned after a sixth of `ack_wait`.
+  **Orchestrator change:** `CompleteTask` store errors are no longer all `INTERNAL`: an unknown task
+  is `NOT_FOUND`, a Postgres data error `INVALID_ARGUMENT`, anything else `UNAVAILABLE`. Upgrade the
+  orchestrator with or before the workers: a new worker retries an old orchestrator's `INTERNAL`
+  without limit.
+  The Helm worker Deployments now use the `Recreate` strategy. Upgrade: **stop old workers before starting new ones.** The new consumer
+  resumes after the old `worker-{pool}` ack floor, then deletes that consumer.
+  **Rollback warning:** a pre-S5.1 worker recreates `worker-{pool}` and replays the pool's whole
+  history. Drain, stop the workers and purge the pool's subject first: see "Rolling back the
+  workers" in `infra/helm/README.md`.
+  Open limit: deleting `worker-{pool}-pull` on a live stream replays the pool's whole history,
+  `finetune_job` included. No proto or schema change.
+- **Fix: the image applies a checkpoint's saved input limit (S1.7 phase B).** Strict loading now
+  restores `model_max_length` from the validated `tokenizer_config.json` (refused unless it is an
+  integer from 1 to the baked limit), so inputs over the trainer's 512 tokens embed as they do in
+  host mode. The worker image's `latest` tag now moves only for the highest `vX.Y.Z` tag.
+
+- **Worker CPU image and strict checkpoint loading (S1.7 phase B).** `infra/worker/Dockerfile` builds `ghcr.io/tomiwaaluko/helix-worker` (linux/amd64, CPU) from a tracked-files-only context: one hash-locked dependency set (`worker/requirements/linux-cpu.txt`, wheels only, `--require-hashes`), and only the reviewed model revisions in `infra/worker/models.lock.json` (BAAI/bge-reranker-base 2cfc18c, nomic-embed-text-v1.5 e9b6763, nomic-bert-2048 modeling code 7710840), each file checked against the live Hub tree and the lock (SHA-256 for LFS files, git blob id otherwise); no pickle or ONNX files. Nomic's `auto_map` is pointed at the baked code, and the remote-code module cache is warmed at build time with no network and left root-owned. `/opt/helix` (venv, app, models, module cache, policy marker) is root-owned and closed to group/other writers; the worker runs as uid 10001. `GOLDEN_CHECKPOINT_SCHEMA` is now the exact output of a real trainer run in the image (the copied `.py` files pinned to the reviewed bytes, `modules.json` pinned as a document), and `Embedder` applies checkpoints with `apply_embedder_checkpoint`: the validated tensor bytes are parsed in memory and loaded with `strict=True` after a name/shape/dtype pre-check. New `python -m helix.worker.startup_check` (strict policy active, baked bytes match the build manifest, embedder and reranker load, with every connection and name lookup refused in-process). `.github/workflows/worker-image.yml` verifies the image layout, runs the startup check and a train, save, strict-reload round trip with `--network none`, and publishes only from master pushes and `v*` tags. The image marker is now inspected by no-follow `stat` before it is opened.
+
+- **Worker model policy for the image (S1.7 phase A).** New `helix/tools/model_policy.py`; `Embedder`, `Reranker` and the trainer's base-model load now go through `load_model`. The strict policy is selected only by the fixed image marker `/opt/helix/policy/strict` (no environment variable selects or relaxes it): opened descriptor-relative with no-follow from `/`, every directory and the file owned by uid 0 and closed to group/other writers, a regular single-link file with exactly `image-strict-v1\n`, and the worker must not run as uid 0. A missing path component means host behavior even under a writable or foreign-owned ancestor (constructor calls unchanged); a marker that exists but fails any check raises. In image mode the constructor gets only a fixed baked location plus `trust_remote_code` from the baked spec and `local_files_only=True`, and `HF_HUB_OFFLINE=1` and an absolute `HELIX_MODELS_DIR` are required. A checkpoint is validated as fixed-schema data before any constructor (no-follow reads from `HELIX_MODELS_DIR`, regular single-link files, each read request bounded by the remaining per-file and total budgets, finite JSON numbers only, unknown entries rejected) and is never reopened by the loader. The golden checkpoint schema and a checkpoint applier do not exist yet, so every checkpoint load is refused in image mode. No Dockerfile, Makefile or dependency change.
+
+- **Helm chart: datastore auth, pod hardening and real worker data mounts (S4.2, S4.3, S4.4,
+  S4.5b, S1.6 chart half).** NATS now refuses anonymous clients: the chart renders a
+  `nats.conf` with an `orchestrator` and a `worker` user, each limited to the subjects it uses
+  (only the orchestrator may publish dispatch subjects or create the `HELIX_TASKS` stream; workers
+  may only bind and ack their consumers). Redis runs with `requirepass`. Clients get a scoped MinIO
+  user (`helix-app`: object read/write and listing on the three Helix buckets, no bucket creation,
+  deletion or admin) made by a post-install/post-upgrade hook Job; root stays with the server.
+  Credentials reach clients through the existing `NATS_URL`, `REDIS_URL` and `S3_*` variables
+  (orchestrator and workers now read different Secret keys for `NATS_URL`). Empty passwords are
+  generated once and reused on upgrade. Every pod runs non-root with `RuntimeDefault` seccomp, no
+  privilege escalation and all capabilities dropped (read-only root filesystem except ClickHouse),
+  and NetworkPolicies deny ingress except from the components that use each service and limit
+  datastore egress to DNS (`networkPolicy.enabled`). Workers mount `worker.data.existingClaim` at
+  `/data` (`HELIX_DATA_DIR`); the finetune pool's models dir can be an existing claim or a
+  chart-made PVC, and the research pool gets a writable `/models`. Compose gets the same NATS users,
+  Redis password and scoped MinIO user (`minio-init`); `make orchestrator`/`worker`/
+  `test-integration` use them. `dispatch.NewClient` no longer prints the NATS password in its
+  connect error. The MinIO images are Chainguard's, pinned by digest, because `minio/minio` and
+  `minio/mc` left Docker Hub. New `helm-kind` and `compose-auth` CI jobs; upgrade notes in
+  `infra/helm/README.md` ("Upgrading to the hardened chart").
+- **Add: `images` workflow (S1.7).** Builds orchestrator, collector and dashboard images on native linux/amd64 and
+  linux/arm64 runners, runs the offline image smoke and a connected startup test against Postgres 15, ClickHouse 24.3
+  and NATS 2.10 that sends one OTLP span through the collector and finds its ClickHouse row, and publishes the tested
+  images to `ghcr.io/tomiwaaluko/helix-*` as multi-arch manifests only on pushes to `master` and `v*` tags.
+- Omit ClickHouse connection URLs from startup logs and mask credentials in tested database and NATS startup errors.
+  Redaction also covers each entry of a comma-separated `NATS_URL`, percent-decoded passwords, credential-like query
+  values and `S3_ENDPOINT` in MinIO client errors.
+- Rename `infra/docker/Dockerfile.go` to `Dockerfile.golang` so `go build ./...`, `go vet ./...` and golangci-lint stop
+  parsing it as Go source.
+
+- **Add: local container images for the orchestrator, collector and dashboard (S1.7, Go and web part).**
+  `infra/docker/Dockerfile.golang` (targets `orchestrator`, `collector`) and `Dockerfile.web` build static Go
+  binaries and a pruned `next start` runtime from digest-pinned official bases (`golang:1.25-alpine3.24`,
+  `alpine:3.24`, `node:22-alpine3.24`). Each runs as numeric `10001:10001` with an exec-form entrypoint
+  (`/app/orchestrator`, `/app/collector`, `next start -H 0.0.0.0 -p 3000`); the orchestrator image carries
+  `/app/migrations` with `WORKDIR /app`. Per-Dockerfile allow-list ignore files keep `data/`, `evals/`, `worker/` and
+  credentials out of the build contexts, and builds run through `scripts/image_build.sh`, which resolves HEAD once
+  and builds from `git archive` of that commit (roots plus the Dockerfile and its ignore file), verifying regular
+  blobs, safe archive members, exact directories and exact blob IDs before docker runs, with BuildKit forced; uncommitted and
+  untracked files cannot reach a build. New `make images`, `image-orchestrator|collector|web`, `image-check`
+  (static and offline, no daemon) and `image-smoke` (`scripts/image_smoke.sh`: the real entrypoints fail fast
+  without services, loopback-only web publish, ordinary Host checks; positive-integer deadlines, per-run
+  ownership labels, verified and retried removals, bounded retried discovery of lost creates by run label, unrecovered or
+  unconfirmed containers reported with a non-zero exit). On
+  Windows use Git Bash (`IMAGE_BASH` selects it per command; the tests find it themselves). Local tags only: no
+  registry login, push, Helm or app/API/dependency changes, and the worker image
+  is not part of this change. See `infra/docker/README.md`.
+- **Prometheus metrics for the orchestrator and collector (S5.6).** Each serves an unauthenticated
+  `/metrics` on loopback by default (`:9464` and `:9465`, `HELIX_METRICS_ADDR`, `off` disables):
+  task publishes and completions, task queue depth per consumer, and collector rows written,
+  dropped, failed flushes and buffer depth. New dependency `prometheus/client_golang` v1.24.1.
+  Workers, Helm and dashboards are not covered.
+- **Security: the worker gRPC API now requires a shared token (S4.1).** Workers send
+  `HELIX_GRPC_TOKEN` as bearer metadata on every call, and server TLS is optional
+  (`HELIX_GRPC_TLS_CERT_FILE`/`KEY_FILE`, `grpcs://` plus `HELIX_GRPC_TLS_CA_FILE` on the worker).
+  Behaviour change: the orchestrator no longer starts on a non-loopback `BIND_ADDR` without the
+  token, and workers need it to reach a non-loopback orchestrator, so set it on both sides before
+  upgrading (Helm: `secrets.grpcToken`). Received messages are capped at
+  `HELIX_GRPC_MAX_RECV_MSG_BYTES` (4 MiB), and `CompleteTask` accepts only `succeeded` or `failed`.
+- **Fix: a finished finetune task is finalized from its stored linkage, in one transaction (S1.5).**
+  After `CompleteTask` accepts a result, `FinalizeFinetuneJob` resolves the finetune job through
+  task -> run -> `finetune_jobs.run_id` and the embedding job through
+  `embedding_jobs.finetune_job_id`, and writes both in one short transaction (run, task, finetune
+  job, embedding job lock order, as in S1.4). Before, the embedding job was found through
+  `output_json.job_id`, which the worker controls, and the two writes were separate statements
+  that could half-apply. Valid outcomes keep their finetune status and raw `outcome`
+  (`promoted`, `archived`, `no_failures`, `no_triplets`); the embedding job becomes `promoted` for
+  `promoted` and `archived` for the other three, with the worker's metrics plus the raw `outcome`.
+  An accepted `succeeded` result that is not a usable outcome (no output, valid JSON that is not
+  an output object or has a field of the wrong type, a `failures` or `triplets` outside the
+  Postgres `INTEGER` range 0..2147483647, a missing or empty outcome, or an unsupported one,
+  including the former default `done`) no longer leaves either job pending: both become `failed`
+  (no new status), the embedding job's `metrics.reason` is a store-owned code
+  (`missing_output`, `malformed_output`, `missing_outcome`, `unsupported_outcome`), the finetune
+  job's `error` is `incomplete result: <code>`, and a readable raw outcome is kept. Worker metrics
+  are kept only when the whole output is well-typed, and then a `reason` the worker sent moves to
+  `metrics.worker_reason`. An explicit `null` `before_recall` or `after_recall` is malformed, not
+  zero. The outcome is read once, from
+  the exact `outcome` key (case-variant keys such as `Outcome` are ignored), and sets the
+  status, raw outcome, metrics and promotion together. `config`, `gate`, `paired` and `deltas` stay
+  opaque: any valid JSON is stored as sent, except that a `null` or absent `config` is stored as
+  `{}`. Invalid JSON is rejected by the JSONB `tasks.output`
+  column before the completion is accepted (the worker gets an error and may retry), so it never
+  reaches the finalizer. Behaviour change: an empty
+  outcome used to finish as `done`, and an unrecognised one was stored as the finetune status.
+  Every failed embedding job (failed task or incomplete result) records
+  `metrics.reached_evaluating`, true when its stored phase before the write was `evaluating`. The
+  canary count counts a failed job whose embedding job is `failed` with
+  `reached_evaluating = true`, alongside the legacy `evaluating` shape, so existing rows count as
+  before. A repeat or late finalization changes nothing, a cancelled job is still refused, and a
+  result with no linked finetune job is a no-op. The write is still after the completion commits,
+  so if it fails the task stays complete and the jobs stay in flight (logged); durable
+  reconciliation is S5.2. It runs on its own 10-second context, so a worker that disconnects
+  after the commit cannot cancel it. A checkpoint sets an embedding job's status only to `mining`,
+  `training` or `evaluating`. The orchestrator now exits at startup if it cannot open the finetune
+  job store, instead of running without finalization. No migration, proto, REST or worker
+  change.
 - **Fix: cancelling a run now holds, and says what happened (S1.4).** `POST
   /api/v1/runs/{id}/cancel` returns the same 200 for a first and a repeated cancel, 404 for an
   unknown run, 409 (`run already finished`) for a run that already succeeded or failed, and a

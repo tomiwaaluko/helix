@@ -17,15 +17,28 @@ spec:
       labels:
         {{- include "helix.labels" . | nindent 8 }}
         app.kubernetes.io/component: nats
+      annotations:
+        {{- include "helix.secretChecksum" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.nats.podSecurityContext | nindent 8 }}
+      {{- if and .Values.fixVolumeOwnership .Values.nats.podSecurityContext.runAsUser }}
+      initContainers:
+        {{- include "helix.fixOwnership" (dict "image" .Values.nats.image "pullPolicy" .Values.nats.pullPolicy "context" .Values.nats.podSecurityContext "volume" "data" "path" "/data") | nindent 8 }}
+      {{- end }}
       containers:
         - name: nats
           image: {{ .Values.nats.image | quote }}
           imagePullPolicy: {{ .Values.nats.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.nats.securityContext | nindent 12 }}
           args:
             - "--jetstream"
             - "--store_dir=/data"
             - "--http_port={{ .Values.nats.monitorPort }}"
+            # Users and permissions (S4.2); without them every connection is refused.
+            - "--config=/etc/nats/nats.conf"
           ports:
             - name: client
               containerPort: {{ .Values.nats.port }}
@@ -52,6 +65,16 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: config
+              mountPath: /etc/nats
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ include "helix.secretName" . }}
+            items:
+              - key: nats.conf
+                path: nats.conf
   volumeClaimTemplates:
     - metadata:
         name: data

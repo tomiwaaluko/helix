@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -16,14 +17,16 @@ import (
 	"github.com/tomiwaaluko/helix/internal/store"
 )
 
-// finetuneJobCompleter is a narrow interface for updating finetune_jobs on task completion.
+// finetuneJobCompleter is a narrow interface for finalizing the jobs linked to a completed task.
+// FinalizeFinetuneJob finds the finetune job and its embedding job from the task's run and writes
+// both in one transaction.
 type finetuneJobCompleter interface {
 	FinalizeFinetuneJob(ctx context.Context, taskID string, outputJSON []byte, taskStatus string) error
 }
 
-// embeddingJobFinalizer is a narrow interface for finalizing embedding_jobs on task completion.
+// embeddingJobFinalizer is a narrow interface for the embedding_jobs phase a checkpoint reports.
+// The embedding job's outcome is written by finetuneJobCompleter, together with the finetune job.
 type embeddingJobFinalizer interface {
-	UpdateEmbeddingJobOutcome(ctx context.Context, finetuneJobID, status string, triplets int, metricsJSON, configJSON []byte, artifactURI string, promoted bool) error
 	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string) error
 }
 
@@ -47,33 +50,15 @@ func NewServer(s store.Store, _ dispatch.Publisher, log *slog.Logger) *Server {
 	}
 }
 
-// embeddingJobMetrics is the embedding_jobs.metrics document for a finished finetune task:
-// the arm means plus the promotion gate's decision when the worker reported one.
-func embeddingJobMetrics(out store.FinetuneTaskOutput) map[string]any {
-	m := map[string]any{
-		"before": map[string]any{"mean": out.BeforeRecall},
-		"after":  map[string]any{"mean": out.AfterRecall},
-	}
-	if out.Reason != "" {
-		m["reason"] = out.Reason
-	}
-	for key, raw := range map[string]json.RawMessage{"gate": out.Gate, "paired": out.Paired, "deltas": out.Deltas} {
-		if len(raw) > 0 {
-			m[key] = raw
-		}
-	}
-	return m
-}
-
-// WithFinetuneJobs wires an optional FinetuneJobStore for updating finetune job
-// status when a finetune_job task completes via CompleteTask.
+// WithFinetuneJobs wires an optional FinetuneJobStore for finalizing the finetune and embedding
+// jobs linked to a task when it completes via CompleteTask.
 func (s *Server) WithFinetuneJobs(fj finetuneJobCompleter) *Server {
 	s.finetuneJobs = fj
 	return s
 }
 
-// WithEmbeddingJobs wires an optional EmbeddingJobStore for finalizing embedding job
-// status when a finetune_job task completes via CompleteTask.
+// WithEmbeddingJobs wires an optional EmbeddingJobStore for updating the embedding job phase
+// from Checkpoint.
 func (s *Server) WithEmbeddingJobs(ej embeddingJobFinalizer) *Server {
 	s.embeddingJobs = ej
 	return s
@@ -148,11 +133,21 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 	}
 }
 
+// finalizeTimeout bounds the job finalization that follows an accepted completion.
+const finalizeTimeout = 10 * time.Second
+
+// checkpointPhases are the embedding_jobs statuses a checkpoint may set. Terminal statuses are
+// written only by completion and cancellation.
+var checkpointPhases = map[string]bool{"mining": true, "training": true, "evaluating": true}
+
 // CompleteTask records the outcome of a task attempt.
 func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequest) (*helixv1.CompleteTaskResponse, error) {
 	r := req.GetResult()
 	if r == nil {
 		return nil, status.Error(codes.InvalidArgument, "result is required")
+	}
+	if err := validateReportedStatus(r.GetStatus()); err != nil {
+		return nil, err
 	}
 
 	storeResult := store.TaskResult{
@@ -172,37 +167,23 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 			"task_id", storeResult.TaskID,
 			"error", err,
 		)
-		return nil, status.Errorf(codes.Internal, "complete task: %v", err)
+		return nil, status.Errorf(completeTaskCode(err), "complete task: %v", err)
 	}
 
-	// Best-effort finetune job status sync (no-op for non-finetune tasks).
+	// Linked finetune and embedding jobs are finalized in one short transaction after the accepted
+	// completion committed (no-op for non-finetune tasks). A superseded completion never reaches
+	// it. If it fails the task stays complete and the jobs stay in flight: logged, not retried
+	// here; durable reconciliation is S5.2.
 	if s.finetuneJobs != nil && disposition == "accepted" {
-		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(ctx, storeResult.TaskID, storeResult.OutputJSON, storeResult.Status); fjErr != nil {
+		// The completion is committed and a retry would be superseded, so a worker that
+		// disconnects or times out now must not cancel the finalization.
+		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
+		defer cancel()
+		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(finalizeCtx, storeResult.TaskID, storeResult.OutputJSON, storeResult.Status); fjErr != nil {
 			s.logger.WarnContext(ctx, "FinalizeFinetuneJob failed (non-fatal)",
 				"task_id", storeResult.TaskID,
 				"error", fjErr,
 			)
-		}
-	}
-
-	// Best-effort embedding job outcome sync when a finetune_job task completes.
-	if s.embeddingJobs != nil && disposition == "accepted" && len(storeResult.OutputJSON) > 0 {
-		var out store.FinetuneTaskOutput
-		if unmarshalErr := json.Unmarshal(storeResult.OutputJSON, &out); unmarshalErr == nil && out.JobID != "" {
-			metricsJSON, _ := json.Marshal(embeddingJobMetrics(out))
-			ejStatus := out.Outcome
-			if ejStatus == "" {
-				ejStatus = "done"
-			}
-			if ejErr := s.embeddingJobs.UpdateEmbeddingJobOutcome(
-				ctx, out.JobID, ejStatus, out.Triplets, metricsJSON, out.Config, out.ArtifactURI, out.Outcome == "promoted",
-			); ejErr != nil {
-				s.logger.WarnContext(ctx, "UpdateEmbeddingJobOutcome failed (non-fatal)",
-					"task_id", storeResult.TaskID,
-					"finetune_job_id", out.JobID,
-					"error", ejErr,
-				)
-			}
 		}
 	}
 
@@ -235,7 +216,7 @@ func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest)
 		var phasePayload struct {
 			Phase string `json:"phase"`
 		}
-		if jsonErr := json.Unmarshal(req.GetState(), &phasePayload); jsonErr == nil && phasePayload.Phase != "" {
+		if jsonErr := json.Unmarshal(req.GetState(), &phasePayload); jsonErr == nil && checkpointPhases[phasePayload.Phase] {
 			if phErr := s.embeddingJobs.UpdateEmbeddingJobPhase(ctx, req.GetTaskId(), phasePayload.Phase); phErr != nil {
 				s.logger.WarnContext(ctx, "UpdateEmbeddingJobPhase failed (non-fatal)",
 					"task_id", req.GetTaskId(),

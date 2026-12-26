@@ -1,0 +1,25 @@
+# Values for the helm-kind CI job (.github/workflows/helm-lint.yml).
+# Only the datastores, the MinIO provisioning hook and the NetworkPolicies are installed.
+# Adding the app pods means dropping the three `enabled: false` lines, pointing the image tags
+# at the build under test and giving the workers a data PVC (worker.data.existingClaim).
+orchestrator:
+  enabled: false
+collector:
+  enabled: false
+worker:
+  enabled: false
+
+postgresql:
+  storage: 1Gi
+nats:
+  storage: 1Gi
+clickhouse:
+  storage: 2Gi
+minio:
+  storage: 1Gi
+qdrant:
+  storage: 1Gi
+
+# A test value. ":" and "@" have a meaning in URLs, and the MinIO setup Job must still log in.
+secrets:
+  minioRootPassword: "kind:root@password"

@@ -18,6 +18,7 @@ import (
 	collectorv1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 
 	ch "github.com/tomiwaaluko/helix/internal/clickhouse"
+	"github.com/tomiwaaluko/helix/internal/metrics"
 	otlpserver "github.com/tomiwaaluko/helix/internal/otlp"
 )
 
@@ -43,7 +44,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer conn.Close() //nolint:errcheck
-	log.Info("clickhouse connected", "url", clickhouseURL)
+	log.Info("clickhouse connected")
 
 	// 2. Run DDL (idempotent — CREATE TABLE IF NOT EXISTS).
 	if err := ch.RunDDL(ctx, conn); err != nil {
@@ -61,6 +62,21 @@ func main() {
 
 	lcw := ch.NewLlmCallWriter(conn, log)
 	lcw.Start(ctx)
+
+	reg := metrics.NewRegistry()
+	metrics.RegisterWriters(reg, map[string]metrics.WriterStatsSource{
+		"spans":      writer,
+		"retrievals": rw,
+		"llm_calls":  lcw,
+	})
+	metricsDone := make(chan struct{})
+	go func() {
+		defer close(metricsDone)
+		addr := envOrDefault("HELIX_METRICS_ADDR", "127.0.0.1:9465")
+		if err := metrics.Serve(ctx, addr, reg, log); err != nil {
+			log.Error("metrics server error", "err", err)
+		}
+	}()
 
 	// 4. Register the OTLP TraceService on a gRPC server.
 	grpcAddr := net.JoinHostPort(envOrDefault("BIND_ADDR", "127.0.0.1"), strconv.Itoa(otlpPort))
@@ -91,6 +107,7 @@ func main() {
 	writer.Stop()
 	rw.Stop()
 	lcw.Stop()
+	<-metricsDone
 	log.Info("collector stopped")
 }
 

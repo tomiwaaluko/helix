@@ -23,6 +23,772 @@
 
 ---
 
+## Local sandbox
+
+### The hourly canary has no answer for a pack deployment (open: needs a decision)
+
+- **Date / session:** 2026-12-25, Claude Code (follow-ups to PR #36)
+- **Symptom:** `live --phases canary` fails on a pack stack, and the timer's unit now refuses to start the worker there.
+- **Root cause:** by design. A restored pack must stay exactly as restored, and the canary adds a run, a task and a `workers` row. SBX-06 does not say whether the deployment is a pack stack or a smoke stack; if it serves the demo pack, it has no hourly check.
+- **Fix:** none yet. Options:
+  - (a) Let a pack deployment take canary writes. `/runs` then shows labelled canary runs beside the demo data, the row counts stop matching the restore evidence, and the pack checks need to tell the two apart.
+  - (b) Run a second, smoke stack for the canary. Needs a second run lock and about twice the memory on a 12 GB VM, and it proves a different stack from the one the public sees.
+  - (c) Deploy the public side as a smoke stack. No demo pack.
+  - (d) No canary on a pack deployment: a read-only check instead (edge `GET /api/runs` and `/runs`). No writes, but it does not prove dispatch.
+- **Guard:** `test_a_pack_run_never_starts_the_canary_worker` keeps the current behaviour until one is chosen.
+- **Watch for:** a failed `helix-canary@<run id>` unit with "a pack run never starts the canary worker".
+
+### The hourly canary unit could never have passed, and every canary stop was a SIGKILL
+
+- **Date / session:** 2026-12-25, Claude Code (follow-ups to PR #36)
+- **Symptom:** the unit ran the verifier with no canary worker, so its run could not finish; nothing installed the unit. Separately, `docker stop` on the canary ended in exit 137.
+- **Root cause:** the worker is profile-gated and the unit never started it. PID 1 ignores SIGTERM without a handler, so the nak-on-shutdown path never ran. `ocisbx.py` also cut CLI errors at 400 characters, which can drop the "Out of host capacity" message the availability-domain retry matches on.
+- **Fix:** the unit starts the worker (`--no-deps`), checks and stops it; a local-images `up` may name only `canary`; cloud-init installs the units, disabled, and creates `/opt/helix`; `canary.py` takes the Ctrl-C path on SIGTERM; errors are no longer truncated.
+- **Guard:** `test_the_hourly_unit_starts_the_worker_checks_and_stops_it`, `test_sigterm_stops_the_worker_cleanly`, `test_cloud_init_installs_the_canary_units_without_enabling_them`, `test_runner_keeps_the_whole_error`. No CI job runs the unit under systemd.
+- **Watch for:** any new long-running container whose Python entrypoint has no SIGTERM handler.
+
+### New base compose services broke the sandbox overlay without a git conflict
+
+- **Date / session:** 2026-12-25, Claude Code (merging master into PR #28)
+- **Symptom:** `service "minio-init" depends on undefined service "minio": invalid compose project`.
+- **Root cause:** #37 added `minio-permissions` and `minio-init` to the base compose file; the sandbox overlay profile-gates `minio` but knew neither.
+- **Fix:** the overlay profile-gates and labels both; `audit.ALL_SERVICES` and the local-images overlay list them.
+- **Guard:** `test_the_expected_service_map_is_every_service_of_both_compose_files`, which now matches hyphenated names, and the `sandbox-rehearsal` job.
+- **Watch for:** any service added to `infra/compose/docker-compose.yml` needs a matching entry in `compose.sandbox.yml`.
+
+### A squash merge would orphan the pinned demo pack
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. Restores pass on the PR, and would be refused on master after a squash
+  merge with `is not an ancestor of HEAD`.
+- **Root cause:** `packtrust.reviewed_tree` requires `PACK_COMMIT` to be an ancestor of HEAD, and
+  the pin is a commit on the PR branch. Squash and rebase merges do not keep branch commits.
+  `sandbox-rehearsal.yml` also does not run on master pushes, so nothing would have said so.
+- **Fix:** merge with a merge commit. The trust check is unchanged.
+- **Guard:** `infra/sandbox/test_pack_pin.py`, run by the `sandbox-pin` job in `ci.yml`.
+- **Watch for:** any change to the pack moves the pin, with the same merge requirement.
+
+### A new default listener in the orchestrator broke the sandbox's port audit
+
+- **Date / session:** 2026-12-24, Claude Code (merging master into PR #28)
+- **Symptom:** caught by reading before a rehearsal: master (#35) serves Prometheus on
+  `127.0.0.1:9464` by default, and the sandbox requires exactly five listeners in the namespace.
+- **Root cause:** a default-on service added on one branch, an exact allowlist on another.
+- **Fix:** `HELIX_METRICS_ADDR: "off"` in `compose.sandbox.yml`.
+- **Guard:** `verify.py static` checks the setting; the rehearsal checks the listeners.
+
+### The OCI CLI could act outside the validated region
+
+- **Date / session:** 2026-12-24, Claude Code (PR #28 review)
+- **Symptom:** none yet. A CLI profile or `OCI_CLI_REGION` naming another region would have been
+  used for every call, while the free-only guard checked `OCI_REGION` from the sandbox config.
+- **Root cause:** the region was validated but never passed to the CLI. `--region` alone is not
+  enough either: `OCI_CLI_ENDPOINT` replaces the URL the region implies.
+- **Fix:** `--region` on every call and `OCI_CLI_ENDPOINT` removed from the CLI's environment.
+  An `endpoint` in `~/.oci/oci_cli_rc` still overrides; the README says not to set one.
+- **Guard:** `infra/oci/test_ocisbx.py` fails any call without the region prefix.
+
+### A pack restore that only Docker Desktop could read: 0700 staging vs a capability-less verifier
+
+- **Date / session:** 2026-12-24, Devin (SBX-03 hosted-runner rehearsal)
+- **Symptom:** on Linux runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, Docker 28.0.4) both demo
+  restores failed the first seed check with `/sandbox/seed: cannot list (PermissionError)`; the
+  smoke rehearsal passed. Cleanup still left no labelled resources.
+- **Root cause:** `stage_pack` wrote the run's copy as a 0700 directory with 0400 files owned by
+  the operator. The verifier runs as container root with `cap_drop: [ALL]`, so it has no
+  `CAP_DAC_OVERRIDE` and cannot read files it does not own. Docker Desktop's file sharing ignores
+  those modes, which is why it never showed up on Windows.
+- **Fix:** stage as a 0755 directory with 0444 files (`infra/sandbox/packtrust.py`). The pack is
+  public synthetic data from a reviewed commit; the run's secrets stay in the 0600 env file.
+- **Guard:** `test_stage_copy_is_read_only_container_readable_and_digest_bound` pins the modes;
+  the `sandbox-rehearsal` workflow restores the pack twice on Linux amd64 and arm64.
+- **Watch for:** any new bind mount into the verifier, edge or app containers that is created with
+  owner-only modes on the host.
+- **Also seen on the runners:** compose 2.38 renders `create_host_path: false` as `bind: {}` (the
+  render tests accept both), and `minio/minio` no longer exists on Docker Hub (pull denied, Hub
+  API 404); the lean sandbox does not start MinIO.
+
+### A guard that audits nothing passes: failed or empty render, and an unbound marker path
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 guard fixes)
+- **Symptom:** `effective_local_images_errors` ignored the compose exit code and the audit looped
+  over `cfg.get("services", {})`, so a failed render with parseable stdout, or a successful render
+  of `{}`, produced no violations and authorised `up`/`run`. Separately the seed marker was
+  created beside whatever env file was supplied, with only an adjacent `owner.json` checked, so
+  a copy of the run's files elsewhere got its own seed.
+- **Root cause:** both guards failed open on missing evidence: no service map counted as no
+  violations, and an unbound path counted as the run.
+- **Fix:** require exit 0, a non-empty `services` mapping and the complete expected set
+  (`audit.ALL_SERVICES`, `IMAGE_CHECK_SERVICES` for `image-check`); `runstate.bind_run_dir` ties
+  the env path, `SANDBOX_RUN_ID`, the lock and the active ownership record to one canonical run
+  directory before `claim_seed` creates anything.
+- **Guard:** `test_compose_shapes.py` (exit codes, ten malformed renders, every missing service,
+  an intruder, copies and symlinks, lock and owner mismatches) plus 16 killed mutants.
+- **Watch for:** an audit loop whose empty input is indistinguishable from a clean pass.
+
+### The mounted manifest decided whether the pack was verified at all
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review fixes)
+- **Symptom:** `seed` and `live` read the mounted `manifest.json` and entered the pack path only
+  if it said `pack_format: 2`. A missing, malformed or format-1 manifest in a pack run therefore
+  fell through to the smoke seed (or to a pack phase reported as `n/a`).
+- **Root cause:** the artifact being verified chose whether to be verified.
+- **Fix:** `verify.run_mode` takes the run's mode and digest from the environment the host
+  wrote (`SANDBOX_PACK_MODE`, `SANDBOX_PACK_DIGEST`); a pack run verifies the mount first and
+  parses only the verified bytes; a smoke run refuses a pack manifest; `phase_pack` fails when
+  a pack run has no restore expectation.
+- **Guard:** `test_fail_closed.py` (eight bad manifests through `cmd_seed` and `cmd_live`, the
+  smoke path spied on, the env contract).
+- **Watch for:** any decision about trust that is read from the thing being trusted.
+
+### ClickHouse schema verification depended on tuple serialisation
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review fixes)
+- **Symptom:** the schema query aggregated `tuple(name, type)` and unpacked each element
+  positionally; a server that returns named tuples as objects makes Python read the keys.
+- **Fix:** the query selects flat `table, position, name, type` rows and `ch_actual_schema`
+  groups them by position (positions may be ints or strings; a missing field or a repeated
+  position is an error).
+- **Guard:** `test_restore_gate.py` flat-row tests, including reversed arrival order.
+- **Watch for:** relying on how any server renders compound values over JSON.
+
+### `/sys/class/net` inside `unshare --net` still lists the host's interfaces
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** The first isolation check in the generator ran in a fresh network namespace
+  and still reported `interface eth0 is present`.
+- **Root cause:** sysfs shows the network namespace it was mounted in, not the reader's.
+  `/proc/net/*` follows the reading process (`/proc/self/net`), so it is the right witness.
+- **Fix:** `packenv.netless_problems` reads `/proc/net/dev`, `route` and `ipv6_route`; no
+  packet is ever sent to test isolation (a misconfigured namespace would otherwise be where
+  the probe leaks).
+- **Guard:** `test_packenv.py` (fake proc trees) and the real `netless.sh` run
+  (`packgen.py netcheck`: `NETLESS ok` inside, refusal outside).
+- **Watch for:** any new isolation check based on `/sys/class/net`.
+
+### `retrieval_recall@10` read 0.5 for every question: top_k=10 per subquery truncates the union
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** The first generated eval had `retrieval_recall@10 = 0.5` on all 21 questions.
+- **Root cause:** `deep_research` retrieves `top_k=10` per subquery and the scorer takes the
+  first 10 ids of the union. With two subqueries the second hop's documents always fall
+  beyond position 10, so the metric is capped by construction.
+- **Fix:** the pack uses `top_k=5` per subquery (union of at most 10), so the scorer sees every
+  retrieved document and recall reflects retrieval (0.5 or 1.0). The app is unchanged.
+- **Guard:** `test_pack_committed.py` checks result lengths (at most 5) and the real harness
+  scores (`test_eval_harness_faithful`); replay recomputes every score.
+- **Watch for:** a new workflow with fan-out whose union is longer than the scorer's k.
+
+### Windows `scandir` entries carry no hard-link count
+
+- **Date / session:** 2026-12-19, Devin (SBX-03)
+- **Symptom:** every pack file was reported as having 0 hard links on Windows.
+- **Root cause:** `DirEntry.stat()` on Windows fills `st_nlink` with 0; only `os.lstat` does
+  not.
+- **Fix:** `packtrust.check_entries` calls `os.lstat(entry.path)` (still without following
+  links) for the link count and size.
+- **Guard:** `test_pack_trust.py` (`test_stage_rejects_hardlink` and the happy path run on
+  Windows and Linux).
+- **Watch for:** any `st_nlink` check built on `scandir` stats.
+
+### Container names use hyphens, volume and network names underscores
+
+- **Date / session:** 2026-12-19, Devin (SBX-03 review)
+- **Symptom:** a freshness gate that matched `helix-sbx-<run>_` would never see a container,
+  because Compose names containers `<project>-<service>-<n>`.
+- **Fix:** `fresh_target_errors` matches containers by `<project>-`, volumes and networks by
+  `<project>_`, and by both ownership labels, and also looks for containers mounting a project
+  volume.
+- **Guard:** `test_restore_gate.py` (`test_fresh_target_names_containers_with_a_hyphen...`).
+- **Watch for:** reusing `runstate._named` (volumes and networks only) for containers.
+### nats-server intermittently failed to start: a digit-first token parsed as a number
+
+- **Date / session:** 2026-12-19, Devin (SBX-02)
+- **Symptom:** Live run 23affeadf6ca: nats-server exited because it could not parse the value of
+  `$NATS_TOKEN` at `nats.conf` line 4. A retry (a2bfe5683618) passed 102+4. About one run in
+  fourteen.
+- **Root cause:** nats-server does not treat the value of a `$VAR` reference as a plain string. It
+  parses it as a config value, so a token starting with digits can be read as a number or
+  exponent. `audit.py` generated bare hex, which starts with a digit 10 times in 16. Measured
+  with the real parser (nats-server v2.10.29 `conf`, 300000 synthetic random 48-hex tokens):
+  20743 failed to parse, every one digit-first (mostly `12e5...` and `7eb9...` shapes, plus
+  all-digit tokens), and none of the letter-first tokens failed. Not every digit-first token
+  fails (`1abc...` parses), which is why it looked random. A further 300000 letter-first
+  alphanumeric tokens (length 32 to 71, mixed case) all parsed.
+- **Fix:** `audit.new_secret` generates `[a-f][0-9a-f]{47}` for every secret (47 hex characters
+  of entropy kept). `validate_env` refuses a `HELIX_NATS_TOKEN` that does not start with a
+  letter, naming the reason, so a hand-edited env file fails before compose. `nats.conf`
+  documents the rule. `infra/sandbox/tools/natsconf` reproduces the measurement.
+- **Guard:** `infra/sandbox/test_natstoken.py`: the observed failing shapes are rejected, the
+  generator is letter-first even when the RNG returns digit-first hex, and a run acquired under
+  such an RNG still validates. Five mutants (generator, rule, config quoting) were caught.
+- **Watch for:** nats-server exiting at startup with "variable reference ... could not be
+  parsed", or any new config value fed to nats-server through `$VAR`.
+
+### A compose overlay inherited every dev port, and shell variables beat `--env-file`
+
+- **Date / session:** 2026-12-19, Devin (SBX-02)
+- **Symptom:** Rendering the dev compose file plus the overlay still published the inherited
+  `127.0.0.1` ports of qdrant, redis and minio after a first attempt that shared one anchor.
+  A stale `HELIX_PG_PASSWORD` in the shell would also have replaced the generated one (not
+  observed, but it is documented Compose precedence and is guarded below).
+- **Root cause:** Compose merges `ports` lists, so an overlay cannot remove inherited
+  publications without `ports: !reset []`. Compose also gives shell environment variables
+  precedence over `--env-file` values. A YAML anchor shared by several services did not keep
+  the `!reset` tag on the aliased copies (Compose 5.1.3): qdrant, redis and minio kept their
+  ports until each service got its own `ports: !reset []`.
+- **Fix:** `infra/sandbox/compose.sandbox.yml` resets `ports` per service and profile-gates the
+  unused ones. `verify.py compose` is the only way the scripts call compose: it fixes the
+  project, files and env file and scrubs `COMPOSE_*`, `SANDBOX_*` and secret variables.
+- **Guard:** `verify.py static` renders the config with every profile enabled and fails on any
+  `ports` entry, dev default, non-`service:ns` edge or non-internal datastore network. Unit
+  tests render the base compose alone and assert the same audit fails on it, and that scripts
+  calling `docker compose` directly are rejected.
+- **Watch for:** a new service added to the overlay or base file; the static audit covers it,
+  but only if it runs against a compose version that supports `!reset` and `!override` (>= 2.24.4; the first draft said 2.24).
+
+### One fixed project name let a second run or `--down` delete the first run's stack
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** (design review, not observed) `rehearse.sh --down` and the exit trap ran `compose
+  down -v` on the fixed project `helix-sandbox`, with `|| true` hiding failures, so a second
+  invocation or a stale trap could remove a live run's volumes and cleanup failures were silent.
+- **Root cause:** ownership was implied by a shared project name instead of being held and proven.
+- **Fix:** `runstate.py`: exclusive `O_EXCL` lock, per-run env file, unique project
+  `helix-sbx-<run id>`, `io.helix.sandbox.run` labels, token-gated cleanup that refuses foreign
+  resources, verifies nothing is left and keeps the lock on failure. The Docker endpoint is
+  resolved once, required to be local, and pinned for every later call.
+- **Guard:** `test_runstate.py` (concurrent acquire, wrong token, foreign resources, failed down,
+  leftovers, retry, endpoint precedence and rejection before any daemon call) and the
+  `rehearse.sh` audit in `verify.py static`.
+- **Watch for:** any new script that calls docker or compose directly instead of through
+  `verify.py compose` and `run-cleanup`.
+
+### `compose down -v` deletes volumes by name, a pid above 2**32 wraps, and Link targets and DSNs were read loosely
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 final review, live 101+4)
+- **Symptom:** (review, not observed live) `down -v` removes any volume at a name the project
+  declares, even one with neither ownership label; an owner pid such as 4294967407 would wrap to
+  111 in a Windows DWORD and name a live process; a `Link` target ending in `)` or containing a
+  nested parenthesis was cut by the general regex; the error-path label claimed it checked for a
+  DSN but only looked for secrets and stack traces, so `nats://nats:4222` would pass.
+- **Fix:** `run-cleanup` takes the project down without `-v` and deletes volumes itself, one by one,
+  only after listings by run label and by project label both contain them; it refuses to run next
+  to a volume or network at a configured name lacking either label and reports one that appears
+  later. `valid_pid` and `probe_process` bound the pid to 1..0xFFFFFFFF before anything probes it.
+  `link_targets` cuts exact `<...>` targets (quoted parameters respected) before the fragment is
+  removed. `find_dsns` detects datastore schemes and internal host:port endpoints with or without
+  credentials and is used by the disclosure and error-path phases; labels say what they check.
+- **Guard:** `test_runstate.py` (an unlabelled volume at a configured name is never deleted, also
+  when it appears during cleanup; the fake daemon asserts `-v` is never passed),
+  `test_links_dsn.py` (Link targets, DSN table, error-path and disclosure wiring, oversized pids),
+  and the script audit now rejects `down -v` and `volume rm|prune` outside the cleanup code.
+
+### First live rehearsal: foreign Host got 404, and cleanup left the `tls_ca` volume
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 live-run fix)
+- **Symptom:** after a valid TLS handshake, `Host: evil.example`, `evil.example:8443`,
+  `<name>.evil.example`, `127.0.0.1:8443` and `localhost` returned 404 instead of 421 (96 other
+  main checks passed); after cleanup exactly one volume, `tls_ca`, remained.
+- **Root cause:** nginx chooses each request's server from the Host header, not from the SNI,
+  so those requests went to the HTTPS `default_server`, whose only content was
+  `ssl_reject_handshake on` and so served nginx's default 404. Separately, `compose down -v`
+  only removes volumes of services in the active profiles, and `tls_ca` is referenced only by
+  the profile-gated `tlsgen` and `verifier`.
+- **Fix:** the default server now also has `return 421`; `ssl_reject_handshake on` stays for
+  unknown or missing SNI. `run-cleanup` runs `compose --profile '*' down -v` and then removes any
+  volume or network that still carries both this run's label and its project label, by exact
+  id, before the leftover check. Anything with only one of the labels is never removed, and
+  the pre-`down` foreign-resource guard is unchanged.
+- **Guard:** `audit_template` parses the server blocks and requires the `ssl default_server`
+  block to keep `ssl_reject_handshake`, return 421 and never proxy; `test_runstate.py` uses a
+  stateful fake daemon for owned, project-only, run-only and unremovable leftovers; a compose
+  render test pins the set of profile-only volumes.
+
+### Parentheses ended quoted asset URLs, and a failed winpid lookup fell back to the MSYS pid
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 final review)
+- **Symptom:** (review, not observed live) `main.js?v=(blue)` was fetched as `main.js?v=` because
+  `)` was outside the query character set; `rehearse.sh` used `cat /proc/$$/winpid || echo $$`,
+  so an unreadable file on Git Bash silently recorded a pid Windows cannot look up; and recovery
+  coerced a matching non-string `owner_start` (for example the number 100) with `str()`.
+- **Fix:** quoted URLs are taken whole up to the closing quote (so even unbalanced parentheses
+  survive) and masked before the unquoted pass, which keeps balanced parentheses and ends at an
+  unbalanced `)`; CSS `url('...')` and `url("...")` take everything inside the quotes.
+  `ownerpid.sh` maps the pid or fails closed (rehearse.sh exits 5), `--pid-kind` is required and
+  Python rejects a kind that does not fit the OS; each owner record is validated alone (positive
+  int pid, short printable string start token) before records are compared.
+- **Guard:** `test_audit.py` (parentheses in markup, CSS, JSON-escaped quotes, exact fetched URL),
+  `test_ownerpid.py` (real bash with fake uname and winpid files), `test_runstate.py` (malformed
+  pid and token tables, matching records, one-sided records).
+
+### The verifier container could not import the modules `verify.py` had grown to need
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** (found by a new offline test, before any live run) the compose overlay mounted
+  only `verify.py`, `audit.py` and `wire.py` into the verifier, but the previous round added
+  `import runstate` and `import ignore` to `verify.py`, so `verify.py seed` and `live` would have
+  died with `ModuleNotFoundError` inside the container.
+- **Fix:** mount `ignore.py`, `runstate.py` and `procinfo.py` too.
+- **Guard:** `test_every_module_verify_py_needs_is_mounted_into_the_verifier_container` walks the
+  transitive local imports of `verify.py` and requires a mount for each; it fails on the
+  previous compose file.
+
+### An endpoint "allow-list" by string prefix accepted a pipe on another machine
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** `startswith("npipe://")` would have accepted `npipe://server/pipe/docker_engine`
+  and `unix://` on Windows, and a pipe name with `..`.
+- **Fix:** `runstate.validate_endpoint` parses the URL: on Windows only
+  `npipe:////./pipe/<name>` (empty netloc, no query or fragment, name without separators);
+  elsewhere only an absolute `unix:///path`. `pinned_env` and `acquire` validate again, and
+  `DOCKER_HOST` is validated before any command. Precedence was re-verified against Docker CLI
+  29.4.3: `DOCKER_HOST` > `DOCKER_CONTEXT` > configured current context
+  (`docker context show` prints `default` when `DOCKER_HOST` is set).
+- **Guard:** `test_runstate.py` (accept and reject tables for both platforms, no-call-before-
+  validation, and a test that compares resolution with the installed CLI's own answers).
+
+### Owner liveness was asserted by the shell, with the wrong pid, and `os.kill(pid, 0)` kills on Windows
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** `--down` trusted `kill -0 "$pid"` in bash. On Git Bash `$$` is an MSYS pid that is
+  not the Windows pid (observed: bash `$$` 1071, winpid 30524, Python's parent pid something
+  else again), and a Python port using `os.kill(pid, 0)` would call `TerminateProcess` on Windows.
+- **Fix:** `procinfo.probe_process` (Windows `OpenProcess`/`GetExitCodeProcess`/`GetProcessTimes`
+  through ctypes, POSIX `/proc` or `ps`) returns missing, present with a start token, or unknown.
+  `run-acquire` records pid plus start time (rehearse.sh passes `/proc/$$/winpid`) and refuses an
+  owner it cannot identify. `cleanup_run(recover=True)` proceeds only on a definitive "dead"
+  (missing, or same pid with a different start time) and refuses alive, unknown, tampered or
+  disagreeing records. Token cleanup never consults liveness. All cleanups share one OS file lock.
+- **Guard:** `test_runstate.py` (liveness table, racing recoveries run `compose down` once,
+  cross-process lock) and `test_procinfo.py` (real local processes).
+
+### Asset discovery missed `.otf` and dropped query strings
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 second review)
+- **Symptom:** the extractor listed a fixed set of extensions without `.otf` and, for stylesheet
+  references, fetched `path` instead of `path?query`, so a versioned asset could be skipped or
+  fetched as a different URL.
+- **Fix:** one regex for markup, bare flight-data paths, `Link` headers and CSS `url()` and
+  `@import`; wider extension list; entities and JSON escapes decoded first; the exact query is
+  fetched and only the fragment is removed.
+- **Guard:** per-extension tests, query and fragment tests, and a fake-edge test of
+  `phase_disclosure`.
+
+### An allow-listed build context still shipped untracked dotenv files
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** `Dockerfile.dockerignore` re-included all of `web/`, so an untracked `web/.env.local`
+  or `.npmrc` would have been sent to the daemon and copied into the dashboard build stage.
+- **Fix:** explicit denials for `.env*`, `.npmrc`, keys, certificates and credential names, plus
+  `ignore.context_leaks`, which fails `static` and `preflight` if any untracked path would still
+  enter the context.
+- **Guard:** `test_context.py` models the ignore rules and builds a throwaway git repo with stray
+  files; the rules are an offline model of Docker's matcher, not Docker itself.
+
+### Aggregate lint opens the holdout file
+
+- **Date / session:** 2026-12-19, Devin (SBX-02 review round)
+- **Symptom:** while verifying sandbox work I ran `scripts/check_holdout_integrity.py` (the
+  holdout step of `make lint`), which reads and hashes the sequestered holdout file, against an
+  explicit no-holdout brief.
+- **Root cause:** `make lint` bundles the holdout checksum with unrelated linters, so "run lint"
+  is not safe under a no-holdout constraint.
+- **Fix:** none needed in code. Sandbox work is checked with `pytest`, `ruff` and `mypy` on
+  `infra/sandbox` only; nothing in `infra/sandbox` reads or hashes the holdout (it only refuses
+  `HELIX_HOLDOUT_UNLOCK` and rejects packs that mention it).
+- **Watch for:** do not run `make lint`, `make eval-final` or the holdout checker when a task
+  forbids opening the holdout; run the component linters directly.
+## Helm chart
+
+### Finetune training failed on the read-only root filesystem
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** `OSError: [Errno 30] Read-only file system: 'checkpoints'` from `model.fit`; `finetune_job` is at-most-once, so it is not retried.
+- **Root cause:** `sentence-transformers` creates a relative `checkpoints/`, and the image's `WORKDIR` is read-only under `readOnlyRootFilesystem`.
+- **Fix:** `workingDir: /tmp` on the `worker-finetune` container.
+- **Guard:** the `helm-lint` job checks the rendered `workingDir`. No job trains inside the chart.
+- **Watch for:** the kind jobs disable the app pods, so a green run says nothing about what the workers can write.
+
+### The chart's default image tags did not exist
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** a default `helm install` leaves the orchestrator, collector and workers in
+  `ImagePullBackOff`: `ghcr.io/tomiwaaluko/helix-*:0.2.0` returns `manifest unknown`.
+- **Root cause:** `images.yml` and `worker-image.yml` publish version tags only for a pushed
+  `v*` git tag, and none has been pushed. A `master` push publishes `master` and `sha-*`.
+  Kind CI never pulled them, because it disables the three Deployments.
+- **Fix:** the chart defaults to the `sha-*` tags of one `master` commit. A release (`vX.Y.Z`
+  git tag) is still missing.
+- **Guard:** the helm-lint `lint` job resolves every default `ghcr.io/tomiwaaluko` image with no
+  registry login.
+- **Watch for:** `sha-*` tags do not move on their own, so the default app images age until a
+  release or a manual bump.
+
+### REST runs go to a pool the chart's worker does not listen on
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from the independent review of PR #37
+- **Symptom:** a `deep_research` run created over REST stays pending.
+- **Root cause:** `internal/api/handler.go` publishes to a pool named after the workflow (`deep_research`); the chart and `make worker` run pool `research`. It predates this chart.
+- **Fix:** 2026-12-25, the default pool is now `deep_research` (see "Runs never reach a
+  `make worker` worker" under Worker).
+
+### A ":" in the MinIO root password broke the setup Job
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from a Codex review of PR #37
+- **Symptom:** the `minio-setup` hook times out waiting for MinIO, so install or upgrade fails, although the server accepted the password.
+- **Root cause:** the Job built `MC_HOST_helix=http://user:password@host`. `mc` reads a third `:` field as a session token.
+- **Fix:** pass the root keys to `mc alias set` on stdin (`minio-setup-job.yaml`), which also keeps them out of the process arguments.
+- **Guard:** `infra/helm/ci/values-kind.yaml` installs with a root password containing `:` and `@` (`helm-kind` job).
+- **Watch for:** credentials pasted into a URL. The compose `minio-init` uses `MC_HOST_` with a fixed password.
+
+### NATS allow-list refused the pull consumer, and CI did not see it
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** with the hardened chart or compose stack, a current worker cannot fetch tasks: the pull times out and the server logs a permissions violation on `$JS.API.CONSUMER.MSG.NEXT`.
+- **Root cause:** the permissions were written for the push consumer while PR #34 moved the worker to a pull consumer on `master`. The two merged cleanly. The kind jobs disable the app pods, and `smoke_clients.py` imitated the old push subscription instead of calling worker code.
+- **Fix:** grant `CONSUMER.MSG.NEXT` and deletion of the two legacy consumers in `_helpers.tpl` and `infra/compose/nats.conf`.
+- **Guard:** `smoke_clients.py` now creates and pulls the consumer through `RemoteEngine` (`helm-kind` job). It does not check `infra/compose/nats.conf`.
+- **Watch for:** a test that imitates a client's calls keeps passing after the client changes.
+
+### Upgrading to non-root pods crash-looped NATS, Qdrant and MinIO
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** After `helm upgrade` from the old chart: MinIO `Unable to write to the backend`,
+  NATS `Can't start JetStream: storage directory is not writable`, Qdrant panic with `Wal error`.
+  In compose, with the old `minio_data` volume, `minio-init` hung until the job timed out: `mc
+  ready` did not return, so the script's 60-try limit never ended it.
+- **Root cause:** those three ran as root and wrote root-owned files. `fsGroup` changes only the
+  group, and hostPath-style volumes (kind's local-path) ignore it. Postgres, Redis and ClickHouse
+  were unaffected: their entrypoints already dropped to the uid the new chart uses. A fresh
+  install never shows this, so the first kind smoke test passed.
+- **Fix:** `helix.fixOwnership` root init container (`templates/_helpers.tpl`), compose
+  `minio-permissions` service. That service first failed in CI with `find:
+  /data/.minio.sys/tmp-old: No such file or directory`: `docker compose up minio-init` runs it a
+  second time beside a live server, so it now checks for leftovers instead of trusting `find`'s
+  exit status.
+- **Guard:** CI `helm-kind-upgrade` (`infra/helm/ci/kind-upgrade.sh`) and the seeded root-owned
+  volume in `compose-auth`; the upgrade job failed and the compose job hung on `2f5886b`, before
+  the fix.
+- **Watch for:** any change to `runAsUser` or an image's default uid. Under the `restricted` Pod
+  Security level a root init container is rejected: set `fixVolumeOwnership: false` and chown by
+  hand.
+
+### A production render accepted the public dev credentials
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code)
+- **Symptom:** `helm template -f values-prod.yaml` rendered `dev-token`, `dev-grpc-token`,
+  Postgres `helix` and MinIO `helixhelix`. The README upgrade command set only the two tokens, so
+  it also reset changed database passwords in the Secret to the defaults.
+- **Root cause:** `values.yaml` carries working dev defaults and `values-prod.yaml` overrode none.
+- **Fix:** `secrets.rejectDevDefaults` (on in `values-prod.yaml`); upgrade command reads the live
+  Secret.
+- **Guard:** helm-lint "Assert production values refuse dev credentials". `helm lint` ignores
+  `fail`, so only `helm template` can test this.
+- **Watch for:** a new secret with a default must be added to `helix.rejectDevSecrets`.
+
+### Open: ClickHouse and Qdrant have no authentication
+
+- **Date / session:** 2026-12-25, Claude Code (T3 Code), from review of the hardening change
+- **Symptom:** the ClickHouse admin user has an empty password by default
+  (`secrets.clickhousePassword: ""`) and Qdrant has no API key.
+- **Root cause:** the hardening covered NATS, Redis and MinIO; these two predate it.
+- **Fix:** not fixed. Follow-up: set a ClickHouse password and a Qdrant API key, and pass both to
+  their clients.
+- **Guard:** none. Only the NetworkPolicies restrict who can reach them, and they do nothing on a
+  CNI that does not enforce them.
+- **Watch for:** any install with `networkPolicy.enabled: false`, or a port exposed outside the
+  cluster.
+
+### Worker spans could not be written on a read-only root filesystem
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** With `readOnlyRootFilesystem: true`, closing any retrieval or LLM span in a worker pod would raise and fail the task.
+- **Root cause:** `SpanLogger` appends to the relative path `data/spans.jsonl`; neither worker deployment mounts anything writable there. The kind smoke test does not run worker pods, so it could not show this.
+- **Fix:** `HELIX_SPANS_PATH` overrides the default; the chart sets it to `/tmp/spans.jsonl` in both pools.
+- **Guard:** `worker/tests/test_logging.py::test_spans_path_env_overrides_default`.
+- **Watch for:** any other worker write under a relative path (the LLM disk cache is off when `HELIX_ENV=production`).
+
+## Worker
+
+### A run cancelled while queued still executes (open)
+
+- **Date / session:** 2026-12-25, Claude Code (T3 sub-agent), from the independent review of PR #39
+- **Symptom:** `POST /api/v1/runs/{run_id}/cancel` marks a queued run `cancelled`, yet the worker
+  later runs its workflow and pays for the LLM calls.
+- **Root cause:** cancel only writes Postgres. The task message stays in `HELIX_TASKS`, and the
+  worker never asks for the run's status: the gRPC service has no call for it and the heartbeat
+  response carries only `drain`. `CompleteTask` then discards the result as superseded. It
+  predates PR #39, but renaming the pool exposes every run cancelled while nothing consumed it.
+- **Fix:** none yet; it needs a proto or dispatch change, so a plan first. For the upgrade
+  backlog, "Upgrading from the `research` worker pool" in `infra/helm/README.md` skips the queue.
+- **Guard:** none.
+- **Watch for:** `llm_calls` rows for a `cancelled` run.
+
+### The NATS users cannot purge the stream or delete the pull consumers (rollback open)
+
+- **Date / session:** 2026-12-25, Claude Code (T3 sub-agent), from the independent review of PR #39
+- **Symptom:** `nats stream purge` and `nats consumer rm` end in "Permissions Violation" and a
+  timeout, for both the `orchestrator` and the `worker` user; the messages stay.
+- **Root cause:** neither role may publish to `$JS.API.STREAM.PURGE`, and `worker` may delete only
+  the old push consumers `worker-<pool>`. No admin user exists. The commands in
+  `infra/helm/README.md` were written without running them as either user.
+- **Fix:** the pool-rename note now creates `worker-deep_research-pull` with `--deliver new`
+  instead, which the `worker` user may do (tested with `nats` 0.5.1 on nats-server 2.10.29 and
+  2.15.4, with `infra/compose/nats.conf`). **Open:** steps 4 and 5 of "Rolling back the workers"
+  still need purge and delete rights that nobody has.
+- **Guard:** none.
+- **Watch for:** any documented `nats` command that changes the stream: run it as a chart user.
+
+### A graceful restart redelivered the shutdown nak to the exiting worker
+
+- **Date / session:** 2026-12-25, Claude Code (review of PR 34)
+- **Symptom:** with a free slot at SIGTERM, each graceful restart used two deliveries and the task
+  waited `ack_wait` (30s). With `max_deliver` 5, three restarts used deliveries 1, 3 and 5 and the
+  task was never delivered again.
+- **Root cause:** cancelling `fetch` does not withdraw its pull request from the server. `asyncio.run`
+  cancels the deliveries and `run()` together, so a delivery sent `-NAK` while the request's inbox
+  was still subscribed (`UNSUB` only came from `nc.drain()`). The server redelivered to that
+  request, and nothing read the message.
+- **Fix:** `RemoteEngine._stop_pulling` drops the pull subscription before the nak: at the top of
+  `run()`'s `finally`, and from a delivery that was itself cancelled. The second is needed because
+  a delivery can nak before `run()` reaches its `finally`. Do not test `run()`'s task for this:
+  Python 3.12's `wait_for` cancels that task on every fetch timeout, so its `cancelling()` is
+  briefly non-zero on an idle worker.
+- **Guard:** `test_graceful_restart_with_a_free_slot_redelivers_at_once` (real NATS and SIGTERM, so
+  Linux only), `test_a_shutdown_nak_follows_the_unsubscribe_even_if_run_is_slow_to_cancel` and
+  `test_a_fetch_timing_out_as_a_handler_raises_cancelled_does_not_stop_pulling`.
+- **Watch for:** `consumer_info` showing two new deliveries per worker restart, or a task idle for
+  `ack_wait` after a rollout. Not covered, from reading the code only: SIGTERM landing inside a
+  handler's synchronous code naks with an `ack_wait` delay, and a message delivered in the same
+  instant as the SIGTERM still waits out `ack_wait`.
+
+### A stalled Redis stopped the NATS keepalive
+
+- **Date / session:** 2026-12-24, Claude Code (Codex P1 on PR 34)
+- **Symptom:** with Redis hanging (not refusing), a running task's `in_progress` stops, so NATS
+  redelivers it while it still runs and the claim has expired too: two concurrent runs.
+- **Root cause:** the keepalive awaited the claim refresh before the next `in_progress`, and the
+  client is built without a socket timeout. A hung `claim` also held a slot before the handler
+  started, and a hung `release`/`complete` ran after the keepalive had stopped.
+- **Fix:** an `ack_wait/6` `asyncio.timeout` around every Redis call for a delivery
+  (`remote_engine.py`). The rate limiter and `exactly_once` run inside the handler while the
+  keepalive continues, so a hang there stalls the task but cannot duplicate it; left unbounded.
+- **Guard:** the `*_hung_claim_*` and `*_hangs` tests in `worker/tests/test_remote_engine_ack.py`.
+- **Watch for:** any new await on the delivery path between two `in_progress` calls.
+
+### A short Postgres outage discarded a finished result
+
+- **Date / session:** 2026-12-24, Claude Code (review of PR 34)
+- **Symptom:** a database outage longer than about 7.5s at report time ended with the message
+  terminated and the task unfinished, or a successful task recorded as `failed`.
+- **Root cause:** `CompleteTask` answered `INTERNAL` for every store error, so the worker capped
+  `INTERNAL` at 5 tries to get rid of unstorable results, and treated an outage the same way.
+- **Fix:** `completeTaskCode` (`internal/grpc/validate.go`) returns `NOT_FOUND`,
+  `INVALID_ARGUMENT` (SQLSTATE class 22) or `UNAVAILABLE`; the worker sends the `failed` fallback
+  only for a rejected result and otherwise retries for as long as the outage lasts.
+- **Guard:** `TestCompleteTask_StoreError_StatusSaysWhetherARetryCanSucceed`,
+  `test_a_long_outage_is_retried_until_the_good_result_is_stored`.
+- **Watch for:** a slot held for good with "reporting task ... failed with UNAVAILABLE" every 30s:
+  a deterministic store error outside class 22, which should be added to `completeTaskCode`.
+
+### Ack-before-execute lost tasks on worker crash
+
+- **Date / session:** 2026-12-24, Devin
+- **Symptom:** killing a worker mid-task left the task unfinished for good; heartbeats also
+  always reported `in_flight=0`.
+- **Root cause:** `remote_engine.py` acked the NATS message before running the handler, so
+  JetStream had nothing to redeliver.
+- **Fix:** pull consumer with ack after `CompleteTask`, `in_progress` while running, and a
+  short refreshed Redis claim (`worker/helix/runtime/remote_engine.py`, `idempotency.py`).
+  `finetune_job` is at-most-once (acked before running), because a re-run overwrites the artifact
+  a promoted collection points at. Report failures retry the report only, by gRPC code. A lost
+  at-most-once result is logged as `UNREPORTED` to reconcile by hand (durable recovery is S5.2).
+- **Rollback warning:** a pre-S5.1 worker (rollback, or an old pod restarting mid-rollout)
+  recreates the push consumer `worker-{pool}` and replays the pool's whole history. Drain, stop and
+  purge the pool's subject first (`infra/helm/README.md`). The Helm worker Deployments use `Recreate`.
+- **Open limit:** deleting `worker-{pool}-pull` on a live stream re-creates it with
+  `DeliverPolicy.ALL` and replays the pool's history, `finetune_job` included (the "done" claim
+  lasts 10 minutes). A fix needs orchestrator-side state or different stream retention
+  (WorkQueue cannot be applied to an existing stream).
+- **Guard:** `worker/tests/test_remote_engine_ack.py`; `tests/integration/test_redelivery.py`
+  (CI job `worker-nats-integration`).
+- **Watch for:** a task stuck `running`: `max_deliver` used up, an abandoned `finetune_job`
+  ("abandoned" in the log, nothing after a hard crash) or a permanent report error; or repeat
+  runs from a handler blocking the event loop. Restarting an old worker after the upgrade
+  recreates the legacy consumer, which the next new worker deletes again.
+  On Windows, a NATS bound to IPv4 only needs `NATS_URL=nats://127.0.0.1:4222`: trying
+  `localhost` can exceed the client's 2s connect timeout.
+## Worker image
+
+### A strict checkpoint load kept the base model's input limit, so long inputs embedded differently
+
+- **Date / session:** 2026-12-24, Claude Code (Codex P2 on PR #31)
+- **Symptom:** the same checkpoint gave different vectors in host and image modes for inputs over
+  512 tokens. Short inputs matched, so the image round trip passed.
+- **Root cause:** the trainer lowers `max_seq_length` to 512 before saving. Sentence Transformers
+  persists that only as `model_max_length` in `tokenizer_config.json`. `apply_embedder_checkpoint`
+  loaded tensors into the baked model and nothing else, so the baked 8192 limit survived.
+- **Fix:** the applier reads `model_max_length` from the validated `tokenizer_config.json` bytes and
+  sets it on the baked model. It must be an integer from 1 to the baked limit, otherwise the
+  checkpoint is refused before any weight is loaded.
+- **Guard:** `test_a_long_input_embeds_the_same_in_host_and_image_modes` (tiny local BERT, no
+  download) and the over-512-token probe in `infra/worker/ci/checkpoint_roundtrip.py`.
+- **Watch for:** any other load setting the trainer starts changing. Weights are not the whole model.
+
+### pip ignored the PyTorch CPU index for a locked `torch==X+cpu`
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the image build failed with `No matching distribution found for torch==2.16.0+cpu`;
+  the listed versions were PyPI's only.
+- **Root cause:** the lock file started with `--index-url https://pypi.org/simple` (uv
+  `--emit-index-url`), and pip let it replace the indexes from the command line, so
+  `--extra-index-url https://download.pytorch.org/whl/cpu` was never consulted.
+- **Fix:** the lock no longer carries index lines; the Dockerfile passes both indexes explicitly.
+  Every file is still checked by `--require-hashes`.
+- **Guard:** the worker-image workflow builds the image on every PR touching `worker/` or `infra/worker/`.
+- **Watch for:** regenerating the lock with `--emit-index-url`.
+
+### Every trainer checkpoint contains executable model code
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the captured checkpoint of a real `train_embedding` run holds
+  `configuration_hf_nomic_bert.py` and `modeling_hf_nomic_bert.py`, and `modules.json` is a
+  top-level JSON array (the strict JSON kind only described objects).
+- **Root cause:** `save_pretrained` copies a remote-code model's modules into every save.
+- **Fix:** `FileSpec.sha256` pins those files to the reviewed baked bytes (they are read as data
+  and never run: the model is always constructed from the baked path), and `FileSpec.equals_json`
+  pins `modules.json` as an exact document.
+- **Guard:** `infra/worker/ci/checkpoint_roundtrip.py` re-runs the trainer in the image and fails if
+  its output differs from `GOLDEN_CHECKPOINT_SCHEMA`; unit tests check the pins against the lock.
+- **Watch for:** a dependency bump changing the saved files or keys: regenerate the schema from a
+  new capture (the workflow uploads it as the `checkpoint-report` artifact), never by hand.
+
+---
+
+## Container images
+
+### `infra/docker/Dockerfile.go` was parsed as Go source
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** Root `go build ./...`, `go vet ./...`, `go test ./...` and golangci-lint failed on `infra/docker/Dockerfile.go`; CI's go job runs the first two and the linter.
+- **Root cause:** Go tooling treats any `*.go` file in the module as source, whatever its content.
+- **Fix:** Renamed to `infra/docker/Dockerfile.golang` (and its `.dockerignore`); updated Makefile, scripts, README and tests.
+- **Guard:** `test_no_go_suffixed_files_in_infra_docker` in `infra/docker/test_dockerfiles.py`; CI `go build ./...`.
+- **Watch for:** any new helper file under the module tree ending in `.go`.
+
+### Redaction missed credentials in NATS server lists
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `NATS_URL=nats://u:PW@h1:1,nats://u:PW@h2:notaport` produced `parse "nats://u:PW@h2:notaport": invalid port` with the password intact.
+- **Root cause:** `redact.URLError` masked the whole value and one userinfo found by the last `@`, but nats.go quotes the single list entry that failed to parse.
+- **Fix:** `internal/redact` now masks each comma-separated entry, the userinfo within the authority only, raw and percent-decoded passwords, and credential-like query values. `minio.FromEnv` also redacts `S3_ENDPOINT` from client-init errors.
+- **Guard:** `internal/redact/redact_test.go`, `internal/dispatch/redaction_test.go`, `internal/minio/redaction_test.go`.
+- **Watch for:** new error paths that wrap a connection string without `redact.URLError`.
+
+### Go services log ClickHouse URL credentials at startup
+
+- **Date / session:** 2026-12-20, Devin and Codex (T3 Code)
+- **Symptom:** A dummy ClickHouse password appeared once in each service's Docker logs.
+- **Root cause:** Collector and orchestrator pass the ClickHouse connection URL directly to startup logging.
+- **Fix:** Fixed locally in 2040496. Removed startup URL fields and verified zero dummy marker hits in the rebuilt images.
+- **Guard:** The connected startup rehearsal reproduced the issue using only dummy credentials.
+
+### Git Bash image smoke received 403 but could not read the response body
+
+- **Date / session:** 2026-12-20, Codex (T3 Code)
+- **Symptom:** The dashboard returned HTTP 403 for an untrusted Host, but the smoke script could not find the expected Host-guard message in its temporary output file.
+- **Root cause:** The split capture depended on passing a shell-created temporary path to curl. The status reached stdout while the Bash-side file lacked the required response. The exact path translation was not isolated.
+- **Fix:** Capture the response body and three-digit HTTP status through one stdout stream. The script still asserts both the rejection status and the response message.
+- **Guard:** Daemon-free curl fixture plus a loopback Docker smoke run under Git Bash.
+
+### Untracked files could reach an image build (context guard not wired in; then working-tree reads)
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first version passed the live checkout to BuildKit, and the directory allow-lists in
+  `Dockerfile.*.dockerignore` admit untracked files under allowed paths. The second version took pathnames from the
+  git index but read bytes from the working tree, so a tracked file replaced by a directory (or reached through a
+  symlinked parent) pulled untracked files into the snapshot.
+- **Root cause:** a `.dockerignore` filters a directory; it cannot know what git tracks, and index paths do not
+  describe working-tree bytes. The legacy builder also ignores `<Dockerfile>.dockerignore` entirely.
+  `core.autocrlf=true` (the Windows default) also makes `git archive` emit CRLF, which no longer matches the blobs.
+- **Fix:** `make image-*` call `scripts/image_build.sh`, which resolves HEAD once and builds from
+  `git archive <commit> -- <paths>` (roots plus the Dockerfile and its ignore file) with `DOCKER_BUILDKIT=1`
+  and `core.autocrlf=false`. Before docker runs it requires every tree entry to be a regular blob (symlinks and
+  submodules refused), every archive member to be a regular file or directory with a safe name, the extracted
+  directories to be exactly the parents of the commit's files, and the extracted files to match the commit's blob
+  IDs. Uncommitted edits are not built; the script says so.
+- **Guard:** `infra/docker/test_build.py` runs the real wrapper against a fake `docker` in throwaway repos and on
+  this checkout: no untracked or ignored files, a tracked path replaced by a directory, a symlinked parent,
+  staged-only and working-tree edits, `core.autocrlf=true`, symlink and submodule entries in the commit, and forged
+  archives (extra member, symlink, hardlink, traversal names, altered bytes, extra or empty directories) injected through a `GIT` shim, all
+  refused before docker is called. `test_dockerfiles.py` asserts the Makefile never calls `docker build` directly.
+- **Watch for:** a direct `docker build` on the checkout, a Makefile target that bypasses the wrapper, or a
+  wrapper edit that reads the working tree again.
+
+### Smoke containers could outlive the run
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in two reviews of S1.7
+- **Symptom:** (design trap) the first `scripts/image_smoke.sh` ran Go containers unbounded without `timeout`, sent only
+  TERM when it existed, and removed the web container by name. The second version bounded calls and removed
+  recorded IDs, but a failed or timed-out `rm` dropped the ID so the exit trap could not retry; a `create` that timed
+  out after the daemon made the container left an ID the client never saw; `SMOKE_TIMEOUT=0` or `KILL_GRACE=0`
+  silently disabled GNU timeout's deadline or kill.
+- **Root cause:** killing the `docker run` client does not stop the container, a name is not an identity, and
+  forgetting an ID is not the same as removing the container.
+- **Fix:** GNU `timeout -k` is required and bounds every docker call; the four timing overrides must be positive
+  integers. Each run labels its containers `io.helix.image-smoke=<random id>`; a removal first checks the label
+  (a mismatch is refused, never removed), a failed removal keeps the ID for 3 bounded rounds at exit, a lost
+  `create` reply is recovered by listing the run label, and any survivor is printed as `UNRECOVERED` with a
+  non-zero exit even when every check passed. Recovery used to suppress listing failures and scan once, so a
+  transient daemon error or a late-visible container left a container behind unreported; discovery now shares
+  the 3-round cleanup budget (failed listings are counted and retried, an ambiguous create keeps polling until
+  the container appears) and anything unconfirmed is printed as `UNCONFIRMED` with the run-label `docker ps`
+  command and a non-zero exit.
+- **Guard:** `infra/docker/test_smoke.py` (fake docker): hung container deadline, failed-then-succeeding removal,
+  permanently failing removal (reported, bounded, non-zero), label mismatch (no `rm`), ambiguous create recovered,
+  transient, persistent and delayed-visibility listing failures, zero and malformed deadlines rejected before any
+  docker call, ownership check precedes every removal, a
+  non-GNU `timeout` stops the run, and no `build`, `pull`, `push`, `login`, `run` or name-based `rm` is issued.
+- **Watch for:** a `docker run`, a `--name`, or a bare `rm -f` in the script.
+
+### Test fixtures inherited `DOCKER` and `CURL` from the caller; bare `bash` is the WSL shim on Windows
+
+- **Date / session:** 2026-12-20, Devin (T3 Code), found in reviews of S1.7
+- **Symptom:** (design trap) the smoke test put fakes first on `PATH` but the script honours `DOCKER` and `CURL`, so a
+  caller with either set would run the real tools from the "offline" test; a proxy variable or `~/.curlrc` could
+  redirect the real loopback check. Separately, on Windows `bash` resolved to `C:\Windows\System32\bash.exe` (the
+  WSL launcher), which cannot run the scripts or the tests that spawn them. A `git` shim on `PATH` is also not
+  found first from Git Bash, which prepends its own directories, so a fake `timeout` on `PATH` was never
+  selected (one test failed on the captain's Git Bash run) until the script gained `TIMEOUT_CMD`.
+- **Root cause:** overrides were not pinned in the fixture, curl ran with its ambient configuration, and the harness
+  trusted a bare executable name.
+- **Fix:** the fixture sets `DOCKER`, `CURL`, `TIMEOUT_CMD` and (for the build wrapper) `GIT` to the fakes explicitly; the script
+  calls `curl -q -s --noproxy '*'` against `127.0.0.1` only and creates containers with `--pull never`.
+  `infra/docker/gitbash.py` selects Git Bash for the harness (`HELIX_GIT_BASH`, the `bash` next to `git`, standard
+  install paths; each probed with `uname -s`) and never the WSL launcher; the Makefile uses `$(IMAGE_BASH)`
+  (default `bash`; pass `IMAGE_BASH="C:/Program Files/Git/bin/bash.exe"`). No global setting changes.
+- **Guard:** `test_ambient_docker_and_curl_variables_cannot_replace_the_fakes`, a test that every curl call starts
+  with `-q`, carries `--noproxy *`, targets loopback and sends only a `Host` header, and `test_gitbash.py`.
+- **Watch for:** new fixtures that rely on `PATH` alone, or a skipped test suite on Windows (the skip reason names
+  `HELIX_GIT_BASH`).
+
+### A published port cannot reach `next start -H 127.0.0.1`
+
+- **Date / session:** 2026-12-20, Devin (T3 Code)
+- **Symptom:** (design trap) `web/package.json` `start` binds `127.0.0.1`; inside a container that is the
+  container's own loopback, so `docker run -p ...` yields a connection reset.
+- **Root cause:** Docker forwards published ports to the container interface, not its loopback.
+- **Fix:** the web image's entrypoint runs `next start -H 0.0.0.0 -p 3000` directly (no app change); exposure is
+  limited on the host side with `-p 127.0.0.1:3000:3000`, with the Host-header guard in `web/middleware.ts` as
+  the second line. The Go services keep their `127.0.0.1` default and need `BIND_ADDR=0.0.0.0` in a container
+  (as Helm already sets).
+- **Guard:** `infra/docker/test_dockerfiles.py` pins the entrypoint flags; `scripts/image_smoke.sh` (run by the
+  captain, needs a daemon) checks `docker port` is loopback only and that untrusted `Host` values get 403.
+- **Watch for:** `-p 3000:3000` (all interfaces) in docs or compose files, or `--network host`.
+
+---
+
 ## Dashboard
 
 ### A request header skipped the whole Next.js middleware
@@ -84,9 +850,10 @@
   intended: the operator curates a new canary split. Jobs that never finalize (a cancelled run, a
   failed dispatch, a dead worker) stay `pending` and keep counting. The CLI counts only jobs that
   recorded a `canary_sha256`, so its count starts at 1 on an existing `--db`.
-- **Where the count runs low:** a `failed` job counts only when its linked embedding job's last
-  phase was `evaluating` (a failed task leaves the phase in place), so a failure after the gate
-  (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
+- **Where the count runs low:** a `failed` job counts only when its linked embedding job had
+  reached `evaluating`: still `evaluating` (the shape a failure left before S1.5) or `failed` with
+  `metrics.reached_evaluating = true` (written by `FinalizeFinetuneJob` since S1.5), so a failure
+  after the gate (e.g. `set_alias` raising) still counts. It is missed when no embedding job was linked (that
   creation is best-effort). A redelivered task that judges twice counts once. (Earlier, two jobs
   created at the same instant could share a count; S1.4 follow-up serialized creation per eval
   split with `pg_advisory_xact_lock`, see "Before deploying S1.4".)
@@ -285,6 +1052,109 @@
 
 ## Environment & tooling
 
+### MinIO images are gone from Docker Hub
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** `docker compose up` and the kind install fail with `pull access denied for
+  minio/minio, repository does not exist`. The chart's `minio/minio:latest` and compose's pinned
+  `minio/minio:RELEASE.2024-06-13T22-53-53Z` both stopped pulling. `minio/mc` is gone too.
+- **Root cause:** MinIO no longer publishes community images on Docker Hub. Anonymous pulls from
+  quay.io also failed when probed.
+- **Fix:** chart and compose use `cgr.dev/chainguard/minio` and
+  `cgr.dev/chainguard/minio-client:latest-dev`, pinned by index digest. The `-dev` variant has a
+  shell, which the setup scripts need. Chainguard's free tier only has moving tags. The plain
+  image has no `mc` either, so compose dropped the MinIO healthcheck: `minio-init` waits with
+  `mc ready` instead. Whether to keep Chainguard is still an owner decision.
+- **Follow-up (2026-12-25):** both digests are now mirrored unchanged into
+  `ghcr.io/tomiwaaluko/helix-minio` and `helix-minio-client` (`.github/workflows/mirror-images.yml`,
+  notice in `infra/mirror/NOTICE.md`), and chart, compose and rehearsal point there.
+- **Guard:** the helm-lint `lint` job requires the chart and compose refs to match, carry a
+  digest and be one the mirror workflow copies; `compose-auth` and `helm-kind` pull both images.
+- **Watch for:** changed behaviour after a bump (e.g. `mc admin` syntax). A new digest must be
+  mirrored before anything points at it (`infra/mirror/NOTICE.md`).
+
+### `kubectl port-forward` exits when the server resets a connection
+
+- **Date / session:** 2026-12-24, Claude Code (T3 Code)
+- **Symptom:** the `helm-kind` client checks failed with `nats checks raised TimeoutError` right
+  after the Go wrong-password test, while Redis and MinIO passed. The port-forward log ended in
+  `connection reset by peer` and `error: lost connection to pod`.
+- **Root cause:** nats-server resets a connection it refuses, which makes `kubectl port-forward`
+  exit, so later checks dialled a closed port. nats-py keeps retrying a closed port for about
+  120s even with `allow_reconnect=False`, which hid the cause behind a timeout.
+- **Fix:** `infra/helm/ci/kind-smoke.sh` restarts each forward when it exits. The refusal checks
+  retry transport errors and pass only on the server's authorization error (`NoServersError`
+  used to count as a refusal).
+- **Guard:** the `helm-kind` job. A negative test must tell "refused" apart from "unreachable".
+
+### `mc admin user info | grep <policy>` always matches
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** the scoped MinIO user existed but every call returned `AccessDenied`, even
+  ListBuckets.
+- **Root cause:** the setup scripts attached the policy only when `mc admin user info` did not
+  mention `helix-app`. The user is also named `helix-app`, so the grep always matched and the
+  attach never ran.
+- **Fix:** always run `mc admin policy attach`. It fails when the policy is already attached, so
+  that case falls back to checking `"policyName": "helix-app"` in the `--json` output.
+- **Guard:** `infra/helm/ci/smoke_clients.py` (helm-kind) and `mc ls app/helix-blobs`
+  (compose-auth).
+
+### `! cmd` never fails a GitHub Actions step
+
+- **Date / session:** 2026-12-24, Devin (T3 Code)
+- **Symptom:** a negative check written as `! cmd` passed even when `cmd` succeeded.
+- **Root cause:** `bash -e` does not exit on a pipeline negated with `!`, so only a final `! cmd`
+  can fail the step.
+- **Fix:** CI uses `must_fail() { if "$@"; then exit 1; fi; }`, or `if ...; then exit 1; fi` for
+  pipelines.
+- **Watch for:** any new `! ...` line in workflow `run:` blocks.
+
+### Host machine with a group-writable `/opt`: the image marker probe must not turn absence into an error
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A review)
+- **Symptom:** `read_image_marker` (first version, 1f8c776) raised `ModelPolicyError: 'opt' is writable by
+  group or others` on any developer machine whose `/opt` (or `/opt/helix`) was group-writable, even though
+  `/opt/helix/policy/strict` does not exist. Every `Embedder`/`Reranker` load on that host would have failed
+  instead of keeping host behavior.
+- **Root cause:** the ownership and mode checks ran on each directory while descending, before the marker was
+  known to exist.
+- **Fix:** `worker/helix/tools/model_policy.py` walks down with no-follow opens only; a missing component
+  (`ENOENT`) returns host straight away, whatever the ancestors' mode or owner. The directory checks run once
+  the marker file is open. Present but unsafe (owner, mode, links, type, content, running as the owner) or
+  uninspectable (`EACCES`, `ELOOP`, `ENOTDIR`, dangling symlink) still raises, never host.
+- **Guard:** `test_a_confirmed_absent_marker_under_a_writable_ancestor_is_host` (0775 and 0777 at every level,
+  also with the tree cut short), `..._under_foreign_owned_ancestors_is_host`,
+  `test_a_present_marker_under_a_writable_ancestor_is_still_rejected`,
+  `test_an_uninspectable_marker_path_fails_closed`, `test_a_marker_directory_that_cannot_be_searched_fails_closed`
+  (POSIX only; run on Linux).
+- **Watch for:** a trusted-looking ancestor check added back above the open of the marker; or a broad
+  `except OSError` that returns host (an unreadable path is not confirmed absence).
+
+### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
+
+- **Date / session:** 2026-12-20, Devin (S1.7 phase A)
+- **Symptom:** on a Windows checkout `pytest tests --ignore=tests/integration` fails 4 tests before any
+  change: `test_cli_finetune_full_loop` (canary file hash differs: CRLF vs LF),
+  `test_main_reads_orchestrator_and_nats_from_env` and `test_main_resolves_models_dir_to_absolute`
+  (`Path("/models")` resolves to `C:/models`), `test_normalize_nomic_checkpoint_dedoubles_prefix`
+  (safetensors os error 1224, file still mapped). `mypy --strict helix/` also reports 2 errors on this
+  host's library versions (`rate_limit.py:84`, `train.py` `safe_open`), unrelated to the model policy.
+  `os.open(..., dir_fd=)` and `O_NOFOLLOW` do not exist on Windows.
+- **Root cause:** the suite and CI target Linux; this host has Python 3.14 and newer library versions.
+- **Fix:** none needed for the failures. `model_policy.read_checkpoint` refuses on a platform without
+  `O_NOFOLLOW`/`O_DIRECTORY` and dir-fd opens (`PLATFORM_SUPPORTED`), so strict mode cannot degrade to
+  path-based opens. Its traversal tests skip on Windows; run them on Linux, e.g. through WSL with a
+  stub `helix`/`helix.tools` package (the module imports only the standard library).
+- **Guard:** `test_reading_is_refused_on_platforms_without_nofollow_dir_fd` (runs everywhere).
+- **2026-12-25 follow-up (Codex):** native Windows Make also rejects the POSIX `PYTHONPATH=worker`
+  assignment in `make lint`; `make test` requires pytest installed under the specific
+  `python3.12` executable. The integrity check passes with `PYTHONPATH` set in PowerShell.
+  The Linux CI jobs are the reference for the full lint and test run.
+- **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
+  run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
+  while WSL tests ran in parallel; it is timing-sensitive and passes alone.
+
 ### Windows host: `go test` binaries are intermittently blocked, and golang-migrate rejects `file://C:\...`
 
 - **Date / session:** 2026-12-19, Devin (S1.4)
@@ -297,10 +1167,19 @@
   Windows path (`file://C:\...`), which is not a valid URL.
 - **Fix:** the store test helper uses the relative source `file://../../migrations` (the same
   form `cmd/orchestrator/main.go` uses), which works on every OS. For the policy block: retry the
-  package until it runs. `go build` and `go vet` were not blocked in this session.
+  package until it runs. `go build` and `go vet` were not blocked in this session. In S1.5 the
+  store package's test binary was blocked on 15+ consecutive plain retries of the same source
+  (PowerShell hit the same block, and the Postgres-tagged binary was blocked every time), while
+  other packages ran. That is evidence, not a fix: do not work around the policy (no rebuilding
+  to change the executable, no moving it). Treat a package whose tests will not run here as
+  unverified and verify it on the approved Linux runner: the CI `go` job (`go test ./cmd/...
+  ./internal/...`) and the `store` job (`make test-store` against a Postgres 15 service), both in
+  `.github/workflows/ci.yml`. `go build` and `go vet` (with and without `-tags integration`)
+  are not blocked and still type-check the tagged tests locally.
 - **Guard:** none; the relative URL is covered by every store integration test.
-- **Watch for:** a test run that fails with `Application Control` is not a test failure. Rerun it
-  before reading anything into it.
+- **Watch for:** a test run that fails with `Application Control` is not a test failure, and a
+  plain rerun sometimes passes. If it keeps failing, say so in the handoff and leave verification
+  of that package to the approved Linux runner.
 
 ### `git ls-remote` on an annotated tag gives the tag object SHA, not the commit
 
@@ -464,6 +1343,78 @@
 
 ## Pipeline / design traps
 
+### Queue metrics and the NATS allow list broke each other with no merge conflict
+
+- **Date / session:** 2026-12-24, Claude Code (PR #37)
+- **Symptom:** with the S4.2 NATS users and the S5.6 queue gauges together, the server logs
+  `Publish Violation - User "orchestrator", Subject "$JS.API.CONSUMER.LIST.HELIX_TASKS"` on every
+  scrape, `TaskQueueStats` times out after 2s and `helix_tasks_queue_scrape_ok` stays 0.
+- **Root cause:** S5.6 added `ListConsumers` while the allow list, written on another branch,
+  covered only the calls that existed then. Each branch passed CI on its own.
+- **Fix:** allow that subject for the orchestrator in `infra/helm/helix/templates/_helpers.tpl`
+  and `infra/compose/nats.conf`.
+- **Guard:** `TestKind_OrchestratorReadsQueueStats` (`internal/dispatch/nats_kind_test.go`).
+- **Watch for:** any new NATS or JetStream call in `internal/dispatch` or the worker needs its
+  subject in both allow lists; a denied request shows up as a timeout, not as an auth error.
+
+### A finished finetune task was matched to its embedding job by a worker-supplied ID and could half-apply
+
+- **Date / session:** 2026-12-19, Devin (S1.5)
+- **Symptom:** `CompleteTask` finalized the finetune job through the task's run, but the embedding
+  job through `output_json.job_id`, a value the worker writes. An output naming another job (or
+  none) updated the wrong embedding row or none, and the two updates were separate statements, so
+  a failure between them left a finalized finetune job with an in-flight embedding job. An
+  outcome the `embedding_job_status` enum does not have failed the cast and was only logged,
+  stranding the embedding job in flight, and an empty outcome was finalized as `done`. A failed
+  task left the embedding job in its last phase, and the canary count relied on that phase being
+  `evaluating`.
+- **Root cause:** finalization read its target from the payload instead of the stored linkage,
+  and wrote the two rows in two independent statements outside any transaction.
+- **Fix:** `internal/store/finalize.go`, `finetune.go`, `internal/grpc/server.go`.
+  `FinalizeFinetuneJob` runs once after an accepted completion and does everything in one short
+  transaction: lock run, task, finetune job, embedding job (the S1.4 order), find both jobs through
+  task -> run -> `finetune_jobs.run_id` -> `embedding_jobs.finetune_job_id`, then write them.
+  Valid outcomes keep their finetune status and raw `outcome`; the embedding job is `promoted` for
+  `promoted` and `archived` for `archived`, `no_failures` and `no_triplets`, with the worker's
+  metrics plus the raw `outcome`. Treatment of incomplete or unrecognized returns (no new
+  statuses): an accepted `succeeded` result that is not a usable outcome fails both jobs, so none is
+  left pending. The embedding job's `metrics.reason` is `missing_output` (no bytes or JSON
+  `null`), `malformed_output` (valid JSON that is not an object, a field of the wrong type, or a
+  `failures` or `triplets` outside 0..2147483647, the range of the Postgres `INTEGER` columns, so
+  the projection cannot fail on range after the completion was accepted),
+  `missing_outcome` (absent, null or empty) or `unsupported_outcome` (anything but the four
+  outcomes, including `done`); the finetune job's `error` is `incomplete result: <code>`. The
+  outcome is decoded once, from the exact `outcome` key (Go's decoder is case-insensitive, so a
+  `Outcome` key used to be able to set the status and promotion while another value was stored as
+  the raw outcome); case-variant keys are ignored. The raw outcome is kept wherever it can be read
+  (`finetune_jobs.outcome`, `metrics.outcome`), worker numbers and metrics are kept only when the
+  whole output parsed, and a worker `reason` moves to `metrics.worker_reason`. `config`, `gate`,
+  `paired` and `deltas` are opaque by design: any valid JSON is stored as sent, and a wrong-shaped
+  one is not a malformed output. Invalid JSON and whitespace-only bytes never reach the finalizer
+  through a completion: `tasks.output` is JSONB, so `CompleteTask` fails before accepting, the
+  worker gets an error and may retry, and nothing is written (the finalizer still handles such
+  bytes if a caller passes them directly). A failed task, or a failed embedding job from an
+  incomplete result, records `metrics.reached_evaluating` from the embedding job's stored phase
+  before the write. The canary count counts that marker alongside the legacy `evaluating` shape.
+  The gRPC server no longer parses the output or writes embedding outcomes itself.
+  `UpdateEmbeddingJobOutcome` stays on the store but is no longer called by the server.
+- **Guard:** `internal/store/finalize_test.go` (planning, enum mapping, count range, exact-key
+  outcome, opaque metrics; no database) and `internal/store/finalize_integration_test.go` (linkage,
+  every outcome, unusable results through the real completion path including out-of-range counts and
+  case-variant keys, invalid JSON rejected before acceptance, failed-task marker, canary counts,
+  transaction rollback, duplicate and concurrent completion, cancel, unlinked tasks, lock order
+  against cancel and phase updates), plus the server tests in `internal/grpc`.
+- **Watch for:** the write is still a second transaction after `CompleteTask` commits. If it
+  fails (logged as `FinalizeFinetuneJob failed (non-fatal)`) the task is complete and its jobs stay
+  in flight; nothing retries it. A superseded or duplicate completion never finalizes. Durable
+  reconciliation (lease, sweeper, outbox) is S5.2. A status other than `succeeded` or `failed`
+  (a task still running) is not a completion and changes no job. Canary accounting for an
+  incomplete result follows the failed-job rule (it counts only if the embedding job had reached
+  `evaluating`), where the former `done` always counted. Finalization writes a finetune job only
+  while its status is `pending`, `mining`, `training` or `promoting`, so every status it writes
+  is final. Rows written before S1.5 can still hold `done` or an unrecognised status, and embedding
+  rows `no_failures`, `no_triplets` or `done`.
+
 ### Before deploying S1.4 (cancel correctness): rollout checklist
 
 - **Date / session:** 2026-12-19, Devin (S1.4)
@@ -625,9 +1576,14 @@
 - **Root cause:** `createRun` publishes to `helix.tasks.dispatch.<workflow_name>`
   (`deep_research`), but `make worker`, the worker's `--pool` default and the chart all use
   `research`.
-- **Fix:** none yet (needs a choice: map workflows to pools in the orchestrator, or rename the
-  pool). Workaround: run the worker with `--pool deep_research`.
-- **Watch for:** the symptom above; `curl localhost:8222/jsz?consumers=true` shows which
+- **Fix:** 2026-12-25, the pool was renamed: the worker's `--pool` default, `make worker`, the
+  chart's `worker.pool` and the compose NATS delete permission say `deep_research`. No API, proto
+  or message change. The stream has no age limit, so the renamed worker also runs every REST run
+  left queued, cancelled ones included; "Upgrading from the `research` worker pool" in
+  `infra/helm/README.md` says how to skip them.
+- **Guard:** `worker/tests/test_pool_routing.py`.
+- **Watch for:** a second workflow with a REST entry point needs a worker on a pool of its name.
+  The symptom above; `curl localhost:8222/jsz?consumers=true` shows which
   subjects have consumers.
 
 ### Collector dropped every retrieval and LLM-call row; the integration tests hid it

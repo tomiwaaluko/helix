@@ -18,7 +18,7 @@ The central thesis: systematically mining retrieval failures from production tra
                                        │ NATS JetStream (task dispatch)
                ┌───────────────────────┼───────────────────────┐
                ▼                       ▼                       ▼
-        Worker: research        Worker: finetune_job    Worker: indexer
+        Worker: deep_research   Worker: finetune_job    Worker: indexer
         (Python)                (Python)                (Python)
                │                       │
                └───────────┬───────────┘
@@ -144,6 +144,10 @@ Opens the Next.js dashboard at `http://localhost:3000`. Pages: runs, traces, eva
 > user-facing auth, so non-local exposure is unsupported even with a trusted
 > name; OIDC and ingress basic auth are deferred until remote user access is
 > needed.
+>
+> A local-only rehearsal of a read-only demo edge (TLS, `GET`/`HEAD` only, Host and
+> rate limits, no published ports) lives in [`infra/sandbox/`](infra/sandbox/README.md).
+> It is a rehearsal, not a supported way to expose Helix.
 
 ---
 
@@ -244,11 +248,12 @@ helm install helix infra/helm/helix \
   -n helix --create-namespace \
   --set secrets.apiToken=<your-token>
 
-# Production
+# Production: values-prod.yaml refuses to render without all four
 helm install helix infra/helm/helix \
   -n helix --create-namespace \
   -f infra/helm/helix/values-prod.yaml \
   --set secrets.apiToken=<your-token> \
+  --set secrets.grpcToken=<strong-token> \
   --set secrets.postgresPassword=<password> \
   --set secrets.minioRootPassword=<password>
 ```

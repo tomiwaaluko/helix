@@ -1,0 +1,86 @@
+#cloud-config
+# Helix sandbox VM (SBX-05). Ubuntu 24.04 aarch64 on VM.Standard.A1.Flex (Always Free).
+# Key-only SSH for the default `ubuntu` user, host firewall matching the VCN security list,
+# Docker Engine and Compose v2 from the Ubuntu archive, automatic security updates.
+# No Helix service is started here: the operator runs the sandbox over SSH (SBX-04/06). The
+# hourly canary units are installed but not enabled.
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - python3.12
+  - git
+  - unattended-upgrades
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-helix-sandbox.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      PubkeyAuthentication yes
+      AllowUsers ubuntu
+      MaxAuthTries 3
+      X11Forwarding no
+      AllowAgentForwarding no
+      # The operator path (SBX-04) needs local forwards to the sandbox namespace only.
+      AllowTcpForwarding local
+      GatewayPorts no
+  # Host firewall, a second layer behind the VCN security list. Not UFW: Oracle warns that
+  # editing rules with it on an Ubuntu platform image can stop the instance booting
+  # (https://docs.oracle.com/en-us/iaas/Content/Compute/References/bestpracticescompute.htm).
+  # This puts one chain in front of INPUT and leaves the image's own rules, including the
+  # OUTPUT rules that protect the iSCSI boot volume, as they are. Ports that Docker publishes
+  # do not pass INPUT; the sandbox publishes none.
+  - path: /usr/local/sbin/helix-firewall
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      set -eu
+      iptables -N HELIX-INPUT 2>/dev/null || iptables -F HELIX-INPUT
+      iptables -A HELIX-INPUT -i lo -j ACCEPT
+      iptables -A HELIX-INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+      iptables -A HELIX-INPUT -p icmp -j ACCEPT
+      iptables -A HELIX-INPUT -p udp --sport 67 --dport 68 -j ACCEPT
+      iptables -A HELIX-INPUT -p tcp -s __OPERATOR_CIDR__ --dport 22 -j ACCEPT
+      if [ "__PUBLIC_WEB__" = 1 ]; then
+        iptables -A HELIX-INPUT -p tcp --dport 80 -j ACCEPT
+        iptables -A HELIX-INPUT -p tcp --dport 443 -j ACCEPT
+      fi
+      iptables -A HELIX-INPUT -j DROP
+      iptables -C INPUT -j HELIX-INPUT 2>/dev/null || iptables -I INPUT 1 -j HELIX-INPUT
+  - path: /etc/systemd/system/helix-firewall.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Helix sandbox host firewall (SSH from the operator only)
+      After=netfilter-persistent.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/helix-firewall
+      [Install]
+      WantedBy=multi-user.target
+  # infra/oci/systemd/, filled in by ocisbx.py.
+  - path: /etc/systemd/system/helix-canary@.service
+    permissions: "0644"
+    encoding: b64
+    content: __CANARY_SERVICE_B64__
+  - path: /etc/systemd/system/helix-canary@.timer
+    permissions: "0644"
+    encoding: b64
+    content: __CANARY_TIMER_B64__
+  - path: /etc/docker/daemon.json
+    permissions: "0644"
+    content: |
+      {"log-driver": "local", "log-opts": {"max-size": "20m", "max-file": "3"}, "live-restore": true}
+runcmd:
+  # Where the units expect the checkout; ubuntu cannot create it under /opt.
+  - [install, -d, -o, ubuntu, -g, ubuntu, /opt/helix]
+  - [systemctl, restart, ssh]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, helix-firewall]
+  - [usermod, -aG, docker, ubuntu]
+  - [systemctl, enable, --now, docker]
+  - [systemctl, enable, --now, unattended-upgrades]

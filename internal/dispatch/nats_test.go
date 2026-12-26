@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -15,5 +16,15 @@ func TestConnectOptions_ReconnectForever(t *testing.T) {
 	}
 	if o.MaxReconnect != -1 {
 		t.Fatalf("MaxReconnect = %d, want -1 (reconnect forever)", o.MaxReconnect)
+	}
+}
+
+func TestNewClient_ErrorRedactsPassword(t *testing.T) {
+	_, err := NewClient("nats://worker:s3cret@127.0.0.1:1")
+	if err == nil {
+		t.Fatal("NewClient to a closed port succeeded")
+	}
+	if strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("error leaks the password: %v", err)
 	}
 }

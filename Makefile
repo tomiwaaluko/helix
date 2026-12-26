@@ -1,6 +1,8 @@
 .PHONY: seed eval eval-full eval-final finetune test test-eval-smoke lint fmt dev dev-down \
         seed-bright check-bright proto build orchestrator collector worker test-integration test-store \
-        web web-install web-build web-lint web-test web-gate
+        web web-install web-build web-lint web-test web-gate \
+        sandbox-check sandbox-pack sandbox-pack-check sandbox-replay-check sandbox-rehearse sandbox-down \
+        images image-orchestrator image-collector image-web image-check image-smoke
 
 # Boot Qdrant + Postgres + NATS (M1 stack)
 dev:
@@ -73,7 +75,7 @@ build:
 # Run orchestrator against local dev stack
 orchestrator: build
 	DATABASE_URL=postgres://helix:helix@localhost:5432/helix?sslmode=disable \
-	NATS_URL=nats://localhost:4222 \
+	NATS_URL=nats://orchestrator:orchestrator-dev@localhost:4222 \
 	HELIX_API_TOKEN=dev-token \
 	CLICKHOUSE_URL=clickhouse://helix:helix@localhost:9000/default \
 	./bin/orchestrator
@@ -94,8 +96,8 @@ worker: data/datasets
 	cd worker && OTEL_EXPORTER_OTLP_ENDPOINT=$${OTEL_EXPORTER_OTLP_ENDPOINT-localhost:4317} \
 	  python3.12 -m helix.worker \
 	  --orchestrator grpc://localhost:50051 \
-	  --nats nats://localhost:4222 \
-	  --pool research
+	  --nats nats://worker:worker-dev@localhost:4222 \
+	  --pool deep_research
 
 test: web-test
 	cd worker && python3.12 -m pytest tests/ -x -q --ignore=tests/integration
@@ -103,11 +105,12 @@ test: web-test
 
 # End-to-end integration test (requires make dev running).
 # Set CLICKHOUSE_URL, DATABASE_URL, REDIS_URL, S3_ENDPOINT, and HELIX_INTEGRATION=1
-# (the Go Postgres tests read HELIX_TEST_DATABASE_URL instead). S3 credentials default
-# to the compose MinIO's local development values.
+# (the Go Postgres tests read HELIX_TEST_DATABASE_URL instead). Redis and S3 credentials
+# default to the compose dev values (requirepass, the scoped MinIO app user).
 test-integration:
 	cd worker && HELIX_INTEGRATION=1 \
-	  S3_ACCESS_KEY=$${S3_ACCESS_KEY:-helix} S3_SECRET_KEY=$${S3_SECRET_KEY:-helixhelix} \
+	  REDIS_URL=$${REDIS_URL:-redis://:helix@localhost:6379/0} \
+	  S3_ACCESS_KEY=$${S3_ACCESS_KEY:-helix-app} S3_SECRET_KEY=$${S3_SECRET_KEY:-helix-app-dev} \
 	  CLICKHOUSE_HTTP_URL=$${CLICKHOUSE_HTTP_URL:-http://helix:helix@localhost:8123} \
 	  python3.12 -m pytest tests/integration/ -x -q -v
 	CLICKHOUSE_URL=$${CLICKHOUSE_URL:-clickhouse://helix:helix@localhost:9000/default} \
@@ -120,6 +123,35 @@ test-integration:
 test-store:
 	HELIX_TEST_DATABASE_URL=$${HELIX_TEST_DATABASE_URL:-postgres://helix:helix@localhost:5432/helix?sslmode=disable} \
 	  go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 120s -v
+
+# ── Local sandbox rehearsal (SBX-02/SBX-03; see infra/sandbox/README.md) ────────
+# sandbox-check is daemon-free: it needs Python (pytest) and the docker CLI (compose config
+# renders only), never a Docker daemon. The worker-dependent generator tests skip there.
+# sandbox-pack, sandbox-pack-check and sandbox-replay-check run in a network-denied process
+# (Linux or WSL, see netless.sh) with the staged worker environment and never touch Docker.
+# sandbox-rehearse starts Docker containers: run it only with operator approval.
+#   make sandbox-rehearse                                   smoke rehearsal (SBX-02)
+#   make sandbox-rehearse LOCAL_IMAGES=1                    ... with no build and no pull
+#   make sandbox-rehearse PACK=demo-v1 PACK_COMMIT=<sha>    restore the reviewed demo pack
+sandbox-check:
+	python3.12 -m pytest infra/sandbox -q
+	python3.12 infra/sandbox/verify.py static
+
+sandbox-pack:
+	bash infra/sandbox/netless.sh packgen.py generate --out infra/sandbox/packs/demo-v1
+
+sandbox-pack-check:
+	HELIX_PACKGEN_REQUIRED=1 bash infra/sandbox/netless.sh pytest infra/sandbox/test_packgen.py infra/sandbox/test_replay.py -q
+	bash infra/sandbox/netless.sh packgen.py check --pack infra/sandbox/packs/demo-v1
+
+sandbox-replay-check:
+	bash infra/sandbox/netless.sh packgen.py replay --pack infra/sandbox/packs/demo-v1
+
+sandbox-rehearse:
+	bash infra/sandbox/rehearse.sh $(if $(LOCAL_IMAGES),--local-images) $(if $(PACK),--pack $(PACK) --pack-commit $(PACK_COMMIT))
+
+sandbox-down:
+	bash infra/sandbox/rehearse.sh --down
 
 # ── Dashboard (web/) ──────────────────────────────────────────────────────────
 # Kept out of the node-free `make test`/`make lint` gate; run `make web-gate`
@@ -142,6 +174,37 @@ web-test: web-install
 
 # Full dashboard gate: types, lint, typecheck, unit tests, production build.
 web-gate: web-lint web-test web-build
+
+# ── Container images (infra/docker/; see infra/docker/README.md) ──────────────
+# Local tags only (helix-<name>:$(IMAGE_TAG)); nothing here logs in or pushes. Builds go
+# through scripts/image_build.sh, which builds from the git objects of the resolved HEAD commit
+# (a verified snapshot of the files each image needs; uncommitted and untracked files cannot
+# reach a build) and forces BuildKit; do not run `docker build` on the checkout directly. They
+# need a Docker daemon. image-check is static: Python and pytest only, no daemon.
+IMAGE_TAG ?= local
+# POSIX bash for the image scripts. On Windows a bare `bash` can be the WSL launcher in
+# C:\Windows\System32, which cannot run them: run make from Git Bash, or pass
+# IMAGE_BASH="C:/Program Files/Git/bin/bash.exe". Nothing global needs to change.
+IMAGE_BASH ?= bash
+GO_IMAGE_ROOTS = go.mod go.sum cmd internal gen migrations
+
+images: image-orchestrator image-collector image-web
+
+image-orchestrator:
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.golang orchestrator helix-orchestrator:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+
+image-collector:
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.golang collector helix-collector:$(IMAGE_TAG) $(GO_IMAGE_ROOTS)
+
+image-web:
+	"$(IMAGE_BASH)" scripts/image_build.sh infra/docker/Dockerfile.web web helix-web:$(IMAGE_TAG) web
+
+image-check:
+	python3.12 -m pytest infra/docker -q
+
+# Runs the built images (needs a daemon and `make images`); needs no external services.
+image-smoke:
+	IMAGE_TAG=$(IMAGE_TAG) "$(IMAGE_BASH)" scripts/image_smoke.sh
 
 # BRIGHT biology mini-experiment
 # Downloads BRIGHT, builds corpus (~10.5k docs) and BM25 index, indexes into Qdrant.

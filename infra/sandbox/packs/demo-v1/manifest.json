@@ -1,0 +1,887 @@
+{
+  "authored_jobs": [
+    "2b7b1bf8-8350-57ea-ab6b-518ddfaec130",
+    "a7aed368-8b6c-54a3-9abe-3b1d491f6b0e"
+  ],
+  "embedding_job_ids": [
+    "a7aed368-8b6c-54a3-9abe-3b1d491f6b0e"
+  ],
+  "eval_ids": [
+    "sbx03-baseline-v1"
+  ],
+  "expect": {
+    "clickhouse_counts": {
+      "eval_events": 63,
+      "llm_calls": 44,
+      "retrievals": 45,
+      "spans": 201
+    },
+    "clickhouse_llm_call_row": {
+      "completion_tokens": 4,
+      "cost_usd": 0,
+      "duration_ms": 1856,
+      "prompt_tokens": 973,
+      "status": "ok",
+      "total_tokens": 977
+    },
+    "clickhouse_llm_call_types": {
+      "completion_tokens": "UInt32",
+      "cost_usd": "Decimal(10, 6)",
+      "duration_ms": "UInt32",
+      "prompt_tokens": "UInt32",
+      "start_time": "DateTime64(9, 'UTC')",
+      "status": "LowCardinality(String)",
+      "total_tokens": "UInt32"
+    },
+    "embedding_job": {
+      "base_model": "synthetic-hash16",
+      "config": {
+        "epochs": 1,
+        "provenance": "authored",
+        "synthetic": true
+      },
+      "finetune_job_id": "2b7b1bf8-8350-57ea-ab6b-518ddfaec130",
+      "id": "a7aed368-8b6c-54a3-9abe-3b1d491f6b0e",
+      "metrics": {
+        "recall_at_10": 0.9673,
+        "recall_before": 0.9047619047619048
+      },
+      "status": "promoted",
+      "triplets_count": 12
+    },
+    "eval_events": [
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-001",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-001",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-001",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-002",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-002",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-002",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-003",
+        "passed": false,
+        "score": 0.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":1,\"n_citations\":1,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-003",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":1,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-003",
+        "passed": false,
+        "score": 0.5,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-004",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-004",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-004",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-005",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-005",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-005",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-006",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-006",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-006",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-007",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-007",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-007",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-008",
+        "passed": false,
+        "score": 0.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":1,\"n_citations\":1,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-008",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":1,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-008",
+        "passed": false,
+        "score": 0.5,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-009",
+        "passed": false,
+        "score": 0.25,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-009",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-009",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-010",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-010",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-010",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-011",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-011",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-011",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-012",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-012",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-012",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-013",
+        "passed": false,
+        "score": 0.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":1,\"n_citations\":1,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-013",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":1,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-013",
+        "passed": false,
+        "score": 0.5,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-014",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-014",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-014",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-015",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-015",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-015",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-016",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-016",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-016",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-017",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-017",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-017",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-018",
+        "passed": false,
+        "score": 0.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":1,\"n_citations\":1,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-018",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":1,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-018",
+        "passed": false,
+        "score": 0.5,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-019",
+        "passed": false,
+        "score": 0.2857142857142857,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-019",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-019",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-020",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-020",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-020",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      },
+      {
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-021",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "answer_f1"
+      },
+      {
+        "details": "{\"matched\":2,\"n_citations\":2,\"vacuous\":false}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-021",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "citation_precision"
+      },
+      {
+        "details": "{\"found\":2,\"k\":10,\"n_gold\":2}",
+        "eval_id": "sbx03-baseline-v1",
+        "example_id": "sbx03-q-021",
+        "passed": true,
+        "score": 1.0,
+        "scorer": "retrieval_recall@10"
+      }
+    ],
+    "eval_summary": {
+      "eval_id": "sbx03-baseline-v1",
+      "examples": 63,
+      "scorers": [
+        {
+          "mean": 0.5017006802721088,
+          "n": 21,
+          "scorer": "answer_f1"
+        },
+        {
+          "mean": 1.0,
+          "n": 21,
+          "scorer": "citation_precision"
+        },
+        {
+          "mean": 0.9047619047619048,
+          "n": 21,
+          "scorer": "retrieval_recall@10"
+        }
+      ]
+    },
+    "finetune_job": {
+      "after_recall": 0.9673,
+      "before_recall": 0.9047619047619048,
+      "corpus_alias": "corpus.active",
+      "eval_split": "sbx03_eval",
+      "failures": 4,
+      "id": "2b7b1bf8-8350-57ea-ab6b-518ddfaec130",
+      "outcome": "promoted",
+      "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+      "status": "done",
+      "train_split": "sbx03_train",
+      "triplets": 12
+    },
+    "llm_calls": [
+      {
+        "completion_tokens": 4,
+        "cost_usd": 0,
+        "duration_ms": 1856,
+        "model": "helix-sandbox/synthetic-v1",
+        "prompt_tokens": 973,
+        "provider": "synthetic",
+        "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+        "span_id": "d4d980fd208106e4",
+        "status": "ok",
+        "total_tokens": 977,
+        "trace_id": "a072f45cab61744a9ed991ba8a9b432c"
+      },
+      {
+        "completion_tokens": 11,
+        "cost_usd": 0,
+        "duration_ms": 1487,
+        "model": "helix-sandbox/synthetic-v1",
+        "prompt_tokens": 100,
+        "provider": "synthetic",
+        "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+        "span_id": "54eb79cff2356194",
+        "status": "ok",
+        "total_tokens": 111,
+        "trace_id": "a072f45cab61744a9ed991ba8a9b432c"
+      }
+    ],
+    "mutation_run_detail": {
+      "id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
+      "status": "running",
+      "task_ids": [
+        "7bdecb6b-a788-5aeb-9bd6-fc86c357c39c"
+      ],
+      "tasks": [
+        {
+          "attempts": 0,
+          "id": "7bdecb6b-a788-5aeb-9bd6-fc86c357c39c",
+          "node_id": "root",
+          "run_id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
+          "status": "ready"
+        }
+      ],
+      "trace_id": "04b0566fe03efbb638c2e4cfc194642d",
+      "workflow_id": "6c0daf9f-27dd-5dc5-9166-9899610ffa0f"
+    },
+    "postgres_counts": {
+      "embedding_jobs": 1,
+      "finetune_jobs": 1,
+      "runs": 24,
+      "task_attempts": 22,
+      "tasks": 24,
+      "workflows": 1
+    },
+    "retrievals": [
+      {
+        "duration_ms": 258,
+        "query": "When was Weldhaildtothwick founded?",
+        "recall_at_k": 0,
+        "retriever": "hybrid+reranked",
+        "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+        "span_id": "aee03a2bf34b7de0",
+        "top_k": 5,
+        "trace_id": "a072f45cab61744a9ed991ba8a9b432c"
+      },
+      {
+        "duration_ms": 323,
+        "query": "Which town lies beside the Boumstim River?",
+        "recall_at_k": 0,
+        "retriever": "hybrid+reranked",
+        "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+        "span_id": "97d970edcbe5fd94",
+        "top_k": 5,
+        "trace_id": "a072f45cab61744a9ed991ba8a9b432c"
+      }
+    ],
+    "run_detail": {
+      "id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+      "status": "succeeded",
+      "task_ids": [
+        "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+      ],
+      "tasks": [
+        {
+          "attempts": 1,
+          "id": "923e2542-afe8-518d-a62a-d2f1d3bd1325",
+          "node_id": "root",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "status": "succeeded"
+        }
+      ],
+      "trace_id": "a072f45cab61744a9ed991ba8a9b432c",
+      "workflow_id": "6c0daf9f-27dd-5dc5-9166-9899610ffa0f"
+    },
+    "run_output": {
+      "result": "Answer(text='1904', citations=[Citation(doc_id='doc-0071', passage='The town of Weldhaildtothwick was founded in 1904 by a group of boat builders. The weather in Weldhaildtothwick is usually busy, which suits the weaving trade and the summer fair. Travellers note that Weldhaildtothwick has 64 lanterns on its bridge, lit by hand at dusk. Travellers note that Weldhaildtothwick has 148 lanterns on its bridge, lit by hand at dusk. Weldhaildtothwick is known for its hilly markets and a boat festival held every autumn.', relevance=0.75), Citation(doc_id='doc-0089', passage='The Boumstim River flows slowly past the town of Weldhaildtothwick before reaching the sea. Travellers note that Weldhaildtothwick has 27 lanterns on its bridge, lit by hand at dusk. Scholars at Weldhaildtothwick keep a catalogue of 211 maps, many drawn by hand in the spring months. The oldest hall in Weldhaildtothwick is foggy, rebuilt after a flood, now used for chess sales. A chalk quarry outside Weldhaildtothwick supplied stone for about 130 houses in the old quarter. Records show that 146 families in Weldhaildtothwick have made cheese for more than four generations.', relevance=0.5714285714285714)], metadata={'retrieved_doc_ids': ['doc-0050', 'doc-0104', 'doc-0089', 'doc-0316', 'doc-0191', 'doc-0071', 'doc-0038', 'doc-0373', 'doc-0297', 'doc-0067']})"
+    },
+    "runs": {
+      "0647b969-0ec0-5e18-b871-1cf70bb86a05": {
+        "id": "0647b969-0ec0-5e18-b871-1cf70bb86a05",
+        "status": "failed",
+        "submitted_by": "sbx03-seed",
+        "trace_id": "d4355819121cac983b6cda6c25a07c82",
+        "workflow_id": "6c0daf9f-27dd-5dc5-9166-9899610ffa0f"
+      },
+      "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825": {
+        "id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
+        "status": "running",
+        "submitted_by": "sbx03-seed",
+        "trace_id": "04b0566fe03efbb638c2e4cfc194642d",
+        "workflow_id": "6c0daf9f-27dd-5dc5-9166-9899610ffa0f"
+      },
+      "9e3ec07e-5028-51e8-b1fc-2b699cb4cdcb": {
+        "id": "9e3ec07e-5028-51e8-b1fc-2b699cb4cdcb",
+        "status": "cancelled",
+        "submitted_by": "sbx03-seed",
+        "trace_id": "0845bcb3b53af98bb5a0fb940ba013f0",
+        "workflow_id": "6c0daf9f-27dd-5dc5-9166-9899610ffa0f"
+      },
+      "bc216e2f-3b87-5499-8853-1e45dc7ba529": {
+        "id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+        "status": "succeeded",
+        "submitted_by": "sbx03-seed",
+        "trace_id": "a072f45cab61744a9ed991ba8a9b432c",
+        "workflow_id": "6c0daf9f-27dd-5dc5-9166-9899610ffa0f"
+      }
+    },
+    "trace": {
+      "spans": [
+        {
+          "attempt_number": 1,
+          "duration_ms": 3717,
+          "kind": "workflow",
+          "name": "deep_research",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "46537ee63aa89575",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 1497,
+          "kind": "task",
+          "name": "decompose#0",
+          "parent_span_id": "46537ee63aa89575",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "1c3e01282e60eb46",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 1487,
+          "kind": "llm",
+          "name": "llm_call",
+          "parent_span_id": "1c3e01282e60eb46",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "54eb79cff2356194",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 332,
+          "kind": "task",
+          "name": "retrieve#1",
+          "parent_span_id": "46537ee63aa89575",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "15526931d9493fc4",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 323,
+          "kind": "retrieval",
+          "name": "retrieve",
+          "parent_span_id": "15526931d9493fc4",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "97d970edcbe5fd94",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 267,
+          "kind": "task",
+          "name": "retrieve#2",
+          "parent_span_id": "46537ee63aa89575",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "5ff9089bdec51d30",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 258,
+          "kind": "retrieval",
+          "name": "retrieve",
+          "parent_span_id": "5ff9089bdec51d30",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "aee03a2bf34b7de0",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 1868,
+          "kind": "task",
+          "name": "synthesize#3",
+          "parent_span_id": "46537ee63aa89575",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "0a2180702d81a9fe",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        },
+        {
+          "attempt_number": 1,
+          "duration_ms": 1856,
+          "kind": "llm",
+          "name": "llm_call",
+          "parent_span_id": "0a2180702d81a9fe",
+          "run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+          "service_name": "sbx03-seed",
+          "span_id": "d4d980fd208106e4",
+          "status": "ok",
+          "task_id": "923e2542-afe8-518d-a62a-d2f1d3bd1325"
+        }
+      ],
+      "trace_id": "a072f45cab61744a9ed991ba8a9b432c"
+    }
+  },
+  "finetune_job_ids": [
+    "2b7b1bf8-8350-57ea-ab6b-518ddfaec130"
+  ],
+  "model": "helix-sandbox/synthetic-v1",
+  "mutation_run_id": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825",
+  "pack": "demo-v1",
+  "pack_format": 2,
+  "retrieval_profile": "sbx03-hash16-bm25-overlap-v1",
+  "run_ids": [
+    "f6c14621-9ec0-57b1-9bc4-225269a52696",
+    "aad3542a-5dce-5b1a-b961-c903d746b4a4",
+    "264313a9-c17f-59ba-baf0-54f3a119512a",
+    "0797a360-895f-54d6-8057-5634f41a925d",
+    "99a48c69-facf-5082-b125-65e27b0bcacd",
+    "0d0473dc-46fd-501b-9c5b-afd2d614d026",
+    "89875ab8-20ad-54c6-afeb-17c2d187b496",
+    "3a311819-3627-5955-9df6-89c40cd9352f",
+    "97c68a78-7d99-52c3-8995-1ee8a504f421",
+    "563a805c-779e-5a12-a321-8b29bd4893c7",
+    "175f016b-9231-5c27-8bdc-974342c848c1",
+    "86909fee-192f-5054-897f-30c45df7bb2c",
+    "ce2d7e47-a6b7-5079-8ef7-ac43058a2a9c",
+    "6255c1da-f6f4-5337-9a1b-4fb35d5edd7e",
+    "b52a1960-cf87-52f7-a93c-a565db0f002d",
+    "6e866117-e2c5-5dc3-b9dd-62b2a7497d5a",
+    "f5567cc6-77c6-5b73-b9e9-e817efa12556",
+    "ee700bc6-1dfb-5619-a3ac-d7f41200dc5a",
+    "8c978946-47b0-5833-b21b-61395b18fe23",
+    "60593533-53ad-5174-b1f5-08a6ea71b6ae",
+    "bc216e2f-3b87-5499-8853-1e45dc7ba529",
+    "0647b969-0ec0-5e18-b871-1cf70bb86a05",
+    "9e3ec07e-5028-51e8-b1fc-2b699cb4cdcb",
+    "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825"
+  ],
+  "runs_meta": {
+    "authored": {
+      "cancelled": "9e3ec07e-5028-51e8-b1fc-2b699cb4cdcb",
+      "failed": "0647b969-0ec0-5e18-b871-1cf70bb86a05",
+      "running": "1e39e646-a0ae-5a40-8fb6-5c01e1dd3825"
+    },
+    "replayed": [
+      "f6c14621-9ec0-57b1-9bc4-225269a52696",
+      "aad3542a-5dce-5b1a-b961-c903d746b4a4",
+      "264313a9-c17f-59ba-baf0-54f3a119512a",
+      "0797a360-895f-54d6-8057-5634f41a925d",
+      "99a48c69-facf-5082-b125-65e27b0bcacd",
+      "0d0473dc-46fd-501b-9c5b-afd2d614d026",
+      "89875ab8-20ad-54c6-afeb-17c2d187b496",
+      "3a311819-3627-5955-9df6-89c40cd9352f",
+      "97c68a78-7d99-52c3-8995-1ee8a504f421",
+      "563a805c-779e-5a12-a321-8b29bd4893c7",
+      "175f016b-9231-5c27-8bdc-974342c848c1",
+      "86909fee-192f-5054-897f-30c45df7bb2c",
+      "ce2d7e47-a6b7-5079-8ef7-ac43058a2a9c",
+      "6255c1da-f6f4-5337-9a1b-4fb35d5edd7e",
+      "b52a1960-cf87-52f7-a93c-a565db0f002d",
+      "6e866117-e2c5-5dc3-b9dd-62b2a7497d5a",
+      "f5567cc6-77c6-5b73-b9e9-e817efa12556",
+      "ee700bc6-1dfb-5619-a3ac-d7f41200dc5a",
+      "8c978946-47b0-5833-b21b-61395b18fe23",
+      "60593533-53ad-5174-b1f5-08a6ea71b6ae",
+      "bc216e2f-3b87-5499-8853-1e45dc7ba529"
+    ]
+  },
+  "schema": {
+    "ch_tables": [
+      "spans",
+      "llm_calls",
+      "retrievals",
+      "eval_events"
+    ],
+    "pg_version": 202612150001
+  },
+  "seed": 3,
+  "synthetic": true,
+  "trace_run_id": "bc216e2f-3b87-5499-8853-1e45dc7ba529"
+}

@@ -1,14 +1,24 @@
 # Default values for helix.
 # Override with --set or a values file.
 
+# Run a root init container on NATS, Qdrant and MinIO that hands their volume to the non-root
+# uid (needed when upgrading a release whose datastores ran as root, or after a rollback). It
+# scans the volume on every pod start. false drops it, which a namespace enforcing the
+# "restricted" Pod Security Standard requires; chown existing volumes yourself first.
+fixVolumeOwnership: true
+
 # ---------------------------------------------------------------------------
 # Orchestrator (Go control plane: REST + gRPC)
 # ---------------------------------------------------------------------------
+# Keep the three application image tags on the same release. Helm CI checks that they can be
+# pulled anonymously.
 orchestrator:
   image:
     repository: ghcr.io/tomiwaaluko/helix-orchestrator
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  # false skips the Deployment, HPA and PDB (the kind CI job does).
+  enabled: true
   replicaCount: 1
   port: 8080
   grpcPort: 50051
@@ -30,6 +40,20 @@ orchestrator:
   pdb:
     enabled: false
     minAvailable: 1
+  # Pod/container security context (S4.4). The app images are expected to run as an
+  # unprivileged numeric user; 65532 is forced so a root-default image still runs non-root.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # Collector (Go OTel ingestion: OTLP/gRPC → ClickHouse)
@@ -39,9 +63,24 @@ collector:
     repository: ghcr.io/tomiwaaluko/helix-collector
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  enabled: true
   replicaCount: 1
   port: 4317
   resources: {}
+  # Pod/container security context (S4.4). The app images are expected to run as an
+  # unprivileged numeric user; 65532 is forced so a root-default image still runs non-root.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # Worker (Python: deep_research pool)
@@ -49,17 +88,70 @@ collector:
 worker:
   image:
     repository: ghcr.io/tomiwaaluko/helix-worker
+    # linux/amd64 only.
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  # false skips both worker pools.
+  enabled: true
   replicaCount: 1
-  pool: research
+  # REST runs are dispatched to the pool named after their workflow.
+  pool: deep_research
   resources: {}
+  # Pod/container security context (S4.4). The app images are expected to run as an
+  # unprivileged numeric user; 65532 is forced so a root-default image still runs non-root.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  # HOME points at the /tmp emptyDir so library caches have somewhere to write.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+
+  # Worker data (S1.6): an existing PVC holding the BM25 index, corpus.jsonl and
+  # datasets/<split>.jsonl. Mounted at mountPath in both pools, with HELIX_DATA_DIR set to it.
+  # Without it the workers have no data and fail at startup (BM25 index not found).
+  # Several pods mount it: use a ReadOnlyMany or ReadWriteMany claim, or pin the pods to one node.
+  data:
+    existingClaim: ""
+    mountPath: /data
+    subPath: ""
+    readOnly: true
+
+  # Cap on each worker pod's /tmp emptyDir (both pools). It holds the span log and, as HOME is
+  # /tmp, downloaded model caches; a pod over the cap is evicted and replaced. "" = no cap.
+  tmpSizeLimit: 10Gi
+
+  # Research pool models dir (HELIX_MODELS_DIR): extracted serving checkpoints, a cache that
+  # is re-downloaded from MinIO, so an emptyDir by default.
+  models:
+    mountPath: /models
+    sizeLimit: ""
 
   # Finetune-job worker pool (separate deployment)
   finetune:
     replicaCount: 1
     pool: finetune_job
     resources: {}
+    # Writable HELIX_MODELS_DIR for training output and serving checkpoints (S1.6).
+    # existingClaim wins; else persistence.enabled creates a PVC; else an emptyDir (the
+    # pre-S1.6 behaviour: each checkpoint is uploaded to MinIO before the job completes).
+    # More than one replica on a ReadWriteOnce claim needs all pods on one node.
+    models:
+      mountPath: /models
+      existingClaim: ""
+      persistence:
+        enabled: false
+        size: 50Gi
+        storageClassName: ""
+        accessModes:
+          - ReadWriteOnce
+      sizeLimit: ""
 
 # ---------------------------------------------------------------------------
 # PostgreSQL 15
@@ -72,6 +164,23 @@ postgresql:
   user: helix
   storage: 10Gi
   storageClassName: ""
+  # Postgres runs as the image's postgres user (999). PGDATA lives in a subdirectory of the
+  # volume because initdb cannot chmod a mount root it does not own. A release whose data sits
+  # at the volume root (installed before S4.4) must set pgdataSubdir: "" (see infra/helm/README.md).
+  pgdataSubdir: pgdata
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    fsGroup: 999
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # NATS 2 (JetStream)
@@ -83,6 +192,24 @@ nats:
   monitorPort: 8222
   storage: 5Gi
   storageClassName: ""
+  # Client auth (S4.2): one user per role, passwords in secrets.nats*Password. Anonymous
+  # connections are refused. Permissions are allow-lists over the subjects each role uses.
+  users:
+    orchestrator: orchestrator
+    worker: worker
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # ClickHouse 24
@@ -96,6 +223,20 @@ clickhouse:
   user: default
   storage: 20Gi
   storageClassName: ""
+  # The entrypoint writes users.d/ under /etc at startup, so the root filesystem stays writable.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # Redis 7
@@ -105,12 +246,31 @@ redis:
   pullPolicy: IfNotPresent
   port: 6379
   resources: {}
+  # requirepass (S4.3): the password is secrets.redisPassword; REDIS_URL carries it.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    fsGroup: 999
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # MinIO
 # ---------------------------------------------------------------------------
 minio:
-  image: "minio/minio:latest"
+  # MinIO no longer publishes images to Docker Hub (minio/minio and minio/mc are gone), so the
+  # chart uses Chainguard's free builds, mirrored unchanged into this project's GHCR by the
+  # mirror-images workflow (AGPLv3, see infra/mirror/NOTICE.md) and pinned by digest; the tag is
+  # informational. `image` and `mcImage` must match infra/compose/docker-compose.yml and the
+  # workflow's digests; helm-lint checks this. To bump them, mirror first (NOTICE.md).
+  image: "ghcr.io/tomiwaaluko/helix-minio:RELEASE.2026-12-21T00-09-29Z@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7"
   pullPolicy: IfNotPresent
   apiPort: 9100
   consolePort: 9101
@@ -119,6 +279,30 @@ minio:
   bucket: helix-blobs
   rootUser: helix
   # rootPassword set via secrets.minioRootPassword
+  # Scoped application user (S4.5b): clients get these credentials, never root. A post-install
+  # and post-upgrade hook Job creates the buckets, the policy and the user with the mc client.
+  # The policy allows object read/write and listing on `buckets` only, plus ListAllMyBuckets
+  # (the worker lists buckets at startup). Password: secrets.minioAppPassword.
+  appUser: helix-app
+  buckets:
+    - helix-blobs
+    - helix-datasets
+    - helix-evals
+  # mc client for the provisioning Job; the -dev variant ships the shell the Job script needs.
+  mcImage: "ghcr.io/tomiwaaluko/helix-minio-client:RELEASE.2025-08-13T08-35-41Z@sha256:683c16c80ccf9d4dfc137a6746edf533eafcc38e82145d69410cc153c47dfd0a"
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # Qdrant
@@ -131,6 +315,19 @@ qdrant:
   grpcPort: 6334
   storage: 10Gi
   storageClassName: ""
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
 # ---------------------------------------------------------------------------
 # Ingress (optional; routes external traffic to the orchestrator REST API).
@@ -149,12 +346,42 @@ ingress:
   #      - helix.local
 
 # ---------------------------------------------------------------------------
+# NetworkPolicies (S4.4). Every chart pod denies ingress except from the chart components
+# that use it; datastores also lose egress except DNS. Needs a CNI that enforces policy.
+# ---------------------------------------------------------------------------
+networkPolicy:
+  enabled: true
+  # Who may reach the orchestrator REST port. Default: any pod in the release namespace.
+  # Add your ingress controller here when ingress.enabled, e.g.
+  #   - namespaceSelector:
+  #       matchLabels:
+  #         kubernetes.io/metadata.name: ingress-nginx
+  orchestratorHttpFrom:
+    - podSelector: {}
+  # Datastore pods may only resolve DNS (no other egress).
+  restrictDatastoreEgress: true
+  dnsNamespace: kube-system
+
+# ---------------------------------------------------------------------------
 # Secrets
 # All values here end up in a Kubernetes Secret. Override in real installs
 # with --set or a sealed-secret; never commit real values.
 # ---------------------------------------------------------------------------
 secrets:
+  # true (values-prod.yaml) fails the render while apiToken, grpcToken, postgresPassword or
+  # minioRootPassword is empty or still the public default below.
+  rejectDevDefaults: false
   apiToken: "dev-token"
+  # Override in production; the orchestrator refuses to start on 0.0.0.0 without it.
+  grpcToken: "dev-grpc-token"
   postgresPassword: "helix"
   minioRootPassword: "helixhelix"
   clickhousePassword: ""
+  # Datastore client passwords (S4.2/S4.3/S4.5b). Empty means: reuse the value already in the
+  # release Secret, else generate 32 random characters. Set them explicitly for GitOps tools
+  # that render with `helm template` (no lookup), or each render rotates them.
+  # Allowed characters: A-Z a-z 0-9 . _ ~ - (they are embedded in NATS_URL / REDIS_URL).
+  natsOrchestratorPassword: ""
+  natsWorkerPassword: ""
+  redisPassword: ""
+  minioAppPassword: ""

@@ -24,6 +24,7 @@ from os import PathLike
 from pathlib import Path
 
 from helix.rag.trainer.triplets import Triplet
+from helix.tools.model_policy import load_model
 
 DEFAULT_BASE_MODEL = "nomic-ai/nomic-embed-text-v1.5"
 
@@ -136,7 +137,12 @@ def _default_train_fn(
 
     _seed_everything(config.seed)
 
-    model = SentenceTransformer(base_model, trust_remote_code=True)
+    model = load_model(
+        base_model,
+        "embedder",
+        constructor=SentenceTransformer,
+        host_kwargs={"trust_remote_code": True},
+    )
     # Nomic defaults max_seq_length to 8192. MultipleNegativesRankingLoss retains
     # backprop activations for every text in the batch (anchor + positive + N
     # negatives), so peak memory scales with batch_size * texts * seq_len * layers.
