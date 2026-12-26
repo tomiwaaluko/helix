@@ -2,6 +2,7 @@ package grpcserver
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,8 +13,8 @@ import (
 	"github.com/tomiwaaluko/helix/internal/store"
 )
 
-// WithTaskLeases enables claims and lease renewals. Completion fencing and the
-// sweeper are controlled separately so older workers can finish during rollout.
+// WithTaskLeases enables claims and lease renewals. The store fences completions and
+// checkpoints in every mode; only the sweeper is controlled separately.
 func (s *Server) WithTaskLeases(enabled bool) *Server {
 	s.taskLeases = enabled
 	return s
@@ -33,6 +34,9 @@ func (s *Server) ClaimTask(ctx context.Context, req *helixv1.ClaimTaskRequest) (
 		return nil, err
 	}
 	disposition, err := s.store.ClaimTask(ctx, workerID.String(), ref)
+	if errors.Is(err, store.ErrWorkerNotRegistered) {
+		return nil, workerError(err, "claim task")
+	}
 	if err != nil {
 		s.logger.WarnContext(ctx, "ClaimTask failed", "task_id", ref.TaskID, "error", err)
 		return nil, status.Error(codes.Unavailable, "task claim failed")

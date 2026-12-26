@@ -24,7 +24,7 @@ type MockStore struct {
 	RenewTaskLeasesFn  func(ctx context.Context, workerID string, tasks []store.TaskRef) error
 	IsWorkerDrainingFn func(ctx context.Context, workerID string) (bool, error)
 	CompleteTaskFn     func(ctx context.Context, result store.TaskResult) (string, error)
-	UpsertCheckpointFn func(ctx context.Context, taskID string, attempt int, state []byte) error
+	UpsertCheckpointFn func(ctx context.Context, taskID string, attempt int, workerID string, state []byte) error
 	PingFn             func(ctx context.Context) error
 }
 
@@ -130,9 +130,9 @@ func (m *MockStore) CompleteTask(ctx context.Context, result store.TaskResult) (
 	return "accepted", nil
 }
 
-func (m *MockStore) UpsertCheckpoint(ctx context.Context, taskID string, attempt int, state []byte) error {
+func (m *MockStore) UpsertCheckpoint(ctx context.Context, taskID string, attempt int, workerID string, state []byte) error {
 	if m.UpsertCheckpointFn != nil {
-		return m.UpsertCheckpointFn(ctx, taskID, attempt, state)
+		return m.UpsertCheckpointFn(ctx, taskID, attempt, workerID, state)
 	}
 	return nil
 }

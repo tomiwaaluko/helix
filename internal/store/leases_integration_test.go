@@ -107,7 +107,10 @@ func TestTaskLeaseRenewalAndMixedMode(t *testing.T) {
 	if e.taskStatus(id) != "running" || e.count(`SELECT count(*) FROM task_outbox`) != 1 {
 		t.Fatal("claim mode reaped an expired lease")
 	}
-	requireCompletion(e, s, id, 2, other, "accepted")
+	// Claim mode fences too: only the owner of the current attempt can finish it.
+	requireCompletion(e, s, id, 2, other, "superseded")
+	requireCompletion(e, s, id, 1, other, "superseded")
+	requireCompletion(e, s, id, 1, owner, "accepted")
 }
 
 func TestTaskLeaseReclaimsOnlyOnceAndFencesLateResults(t *testing.T) {

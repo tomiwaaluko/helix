@@ -28,6 +28,7 @@ message HeartbeatRequest {
   int32  capacity   = 3;
   repeated TaskRef in_flight_tasks = 4;
 }
+// Field 2 is planned for cancel_tasks (S5.3, docs/s5-plan.md).
 message HeartbeatResponse {
   bool drain = 1;
 }
@@ -43,6 +44,7 @@ message CheckpointRequest {
   string task_id        = 1;
   int32  attempt_number = 2;
   bytes  state          = 3;
+  optional string worker_id = 4; // sender; a claimed task takes checkpoints only from its owner
 }
 message CheckpointResponse {}
 

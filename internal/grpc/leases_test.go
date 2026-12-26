@@ -3,6 +3,7 @@ package grpcserver_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -34,6 +35,10 @@ func TestClaimTask(t *testing.T) {
 		{name: "superseded", enabled: true, attempt: 2, disposition: "superseded"},
 		{name: "invalid", enabled: true, wantCode: codes.InvalidArgument},
 		{name: "store unavailable", enabled: true, attempt: 2, storeErr: errors.New("down"), wantCode: codes.Unavailable},
+		{
+			name: "unregistered worker", enabled: true, attempt: 2,
+			storeErr: fmt.Errorf("claim: %w", store.ErrWorkerNotRegistered), wantCode: codes.FailedPrecondition,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			type claim struct {
@@ -117,5 +122,51 @@ func TestHeartbeatRenewsOnlyWithLeasesEnabled(t *testing.T) {
 				t.Error("off mode renewed leases")
 			}
 		})
+	}
+}
+
+// A pruned worker must hear that it has to register again, in every lease mode.
+func TestHeartbeatFromUnregisteredWorkerIsFailedPrecondition(t *testing.T) {
+	unregistered := fmt.Errorf("heartbeat: %w", store.ErrWorkerNotRegistered)
+	for _, tc := range []struct {
+		name  string
+		store *testutil.MockStore
+	}{
+		{"heartbeat update", &testutil.MockStore{
+			UpdateHeartbeatFn: func(context.Context, string) error { return unregistered },
+		}},
+		{"drain check", &testutil.MockStore{
+			IsWorkerDrainingFn: func(context.Context, string) (bool, error) { return false, unregistered },
+		}},
+	} {
+		for _, enabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/leases=%t", tc.name, enabled), func(t *testing.T) {
+				stream, err := startServerWithLeases(t, tc.store, enabled).Heartbeat(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := stream.Send(&helixv1.HeartbeatRequest{WorkerId: leaseWorkerID}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stream.Recv(); status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("Recv: %v, want FailedPrecondition", err)
+				}
+			})
+		}
+	}
+}
+
+func TestHeartbeatStoreFailureStaysInternal(t *testing.T) {
+	stream, err := startServerWithLeases(t, &testutil.MockStore{
+		UpdateHeartbeatFn: func(context.Context, string) error { return errors.New("down") },
+	}, true).Heartbeat(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&helixv1.HeartbeatRequest{WorkerId: leaseWorkerID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.Internal {
+		t.Fatalf("Recv: %v, want Internal", err)
 	}
 }

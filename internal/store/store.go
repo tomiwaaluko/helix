@@ -127,25 +127,31 @@ type Store interface {
 	RegisterWorker(ctx context.Context, pool string, capabilities []string, maxConcurrency int) (Worker, error)
 
 	// UpdateHeartbeat refreshes the last_heartbeat timestamp for a worker.
+	// An unknown worker wraps ErrWorkerNotRegistered.
 	UpdateHeartbeat(ctx context.Context, workerID string) error
 
 	// ClaimTask takes or renews the lease for a dispatched attempt.
+	// An unknown worker wraps ErrWorkerNotRegistered and claims nothing.
 	ClaimTask(ctx context.Context, workerID string, task TaskRef) (string, error)
 
 	// RenewTaskLeases extends the worker's still-live leases for the supplied attempts.
 	RenewTaskLeases(ctx context.Context, workerID string, tasks []TaskRef) error
 
 	// IsWorkerDraining returns true if the worker's status is "draining".
+	// An unknown worker wraps ErrWorkerNotRegistered.
 	IsWorkerDraining(ctx context.Context, workerID string) (bool, error)
 
 	// CompleteTask records a task attempt result and advances run/task status.
 	// Returns "accepted", or "superseded" (nothing written) when the task is already
-	// succeeded/failed/cancelled/dead, its run is already terminal, or enforcement rejects the attempt.
+	// succeeded/failed/cancelled/dead, its run is already terminal, the result is for an attempt
+	// other than the current one, or the task is claimed by another worker. The attempt and
+	// owner checks apply in every lease mode.
 	CompleteTask(ctx context.Context, result TaskResult) (disposition string, err error)
 
 	// UpsertCheckpoint stores a task's checkpoint state and linked job progress atomically.
-	// A checkpoint for a terminal task or run is acknowledged and ignored.
-	UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, state []byte) error
+	// It acknowledges and ignores a checkpoint that CompleteTask would supersede: a terminal
+	// task or run, another attempt, or a claimed task from a worker that does not own it.
+	UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, workerID string, state []byte) error
 
 	// Close releases underlying resources (e.g. connection pool).
 	Close()

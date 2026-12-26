@@ -664,7 +664,7 @@ func TestLateCheckpoint_QueuedBehindACancelCannotOverwriteIt(t *testing.T) {
 
 	commit := e.beginCancel(sub.Run.ID) // mid-flight: holds the run and everything below it
 	late := async(e, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, e.s.UpsertCheckpoint(ctx, sub.Task.ID, 1, []byte(`{"phase":"evaluating"}`))
+		return struct{}{}, e.s.UpsertCheckpoint(ctx, sub.Task.ID, 1, "", []byte(`{"phase":"evaluating"}`))
 	})
 	e.waitBlocked(1)
 	commit()
@@ -687,7 +687,7 @@ func TestLateCheckpoint_AfterCancelIsANoOp(t *testing.T) {
 	}
 	before := e.snapshot(sub.Run.ID)
 	for _, phase := range []string{"mining", "training", "evaluating"} {
-		if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(fmt.Sprintf(`{"phase":%q}`, phase))); err != nil {
+		if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, "", []byte(fmt.Sprintf(`{"phase":%q}`, phase))); err != nil {
 			t.Fatalf("UpsertCheckpoint(%q): %v", phase, err)
 		}
 	}
@@ -700,7 +700,7 @@ func TestLateCheckpoint_DoesNotRewindATerminalEmbeddingJob(t *testing.T) {
 	e := newEnv(t)
 	sub := e.submit(true)
 	e.exec(`UPDATE embedding_jobs SET status = 'archived' WHERE finetune_job_id = $1`, sub.Job.ID)
-	if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(`{"phase":"training","config":{"batch_size":4}}`)); err != nil {
+	if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, "", []byte(`{"phase":"training","config":{"batch_size":4}}`)); err != nil {
 		t.Fatalf("UpsertCheckpoint: %v", err)
 	}
 	if got := e.ejStatus(sub.Job.ID); got != "archived" {
@@ -739,7 +739,7 @@ func TestUpsertCheckpoint_LiveTaskReplacesTheState(t *testing.T) {
 	e := newEnv(t)
 	_, task := e.newRun()
 	for _, state := range []string{"first", "second"} {
-		if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 1, []byte(state)); err != nil {
+		if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 1, "", []byte(state)); err != nil {
 			t.Fatalf("UpsertCheckpoint(%q): %v", state, err)
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -752,7 +752,7 @@ func TestUpsertCheckpoint_LiveTaskReplacesTheState(t *testing.T) {
 func TestUpsertCheckpoint_UnknownTaskIsNotFound(t *testing.T) {
 	e := newEnv(t)
 	for _, id := range []string{"00000000-0000-0000-0000-000000000000", "not-a-uuid"} {
-		if err := e.s.UpsertCheckpoint(e.ctx, id, 1, []byte("x")); !errors.Is(err, store.ErrNotFound) {
+		if err := e.s.UpsertCheckpoint(e.ctx, id, 1, "", []byte("x")); !errors.Is(err, store.ErrNotFound) {
 			t.Errorf("UpsertCheckpoint(%q) err = %v, want ErrNotFound", id, err)
 		}
 	}
@@ -793,7 +793,7 @@ func TestUpsertCheckpoint_TerminalTaskOrRunIsIgnored(t *testing.T) {
 			e := newEnv(t)
 			run, task := e.newRun()
 			if tc.priorRow {
-				if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 1, []byte("before")); err != nil {
+				if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 1, "", []byte("before")); err != nil {
 					t.Fatalf("UpsertCheckpoint: %v", err)
 				}
 			}
@@ -801,7 +801,7 @@ func TestUpsertCheckpoint_TerminalTaskOrRunIsIgnored(t *testing.T) {
 			want := e.checkpoint(task.ID)
 			time.Sleep(5 * time.Millisecond)
 
-			if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 2, []byte("late")); err != nil {
+			if err := e.s.UpsertCheckpoint(e.ctx, task.ID, 2, "", []byte("late")); err != nil {
 				t.Fatalf("late UpsertCheckpoint: %v (a superseded checkpoint is acknowledged, not an error)", err)
 			}
 			if got := e.checkpoint(task.ID); got != want {
@@ -849,7 +849,7 @@ func TestCheckpointRPC_QueuedBehindACancelChangesNothing(t *testing.T) {
 	e := newEnv(t)
 	sub := e.submit(true)
 	e.exec(`UPDATE embedding_jobs SET status = 'training', metrics = '{"before":{"mean":0.25}}' WHERE finetune_job_id = $1`, sub.Job.ID)
-	if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(`{"phase":"training"}`)); err != nil {
+	if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, "", []byte(`{"phase":"training"}`)); err != nil {
 		t.Fatalf("UpsertCheckpoint: %v", err)
 	}
 	before := e.checkpoint(sub.Task.ID)

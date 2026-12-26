@@ -481,7 +481,7 @@ func TestFinetuneCheckpoint_BackfillsAnExistingPhaseWithoutRegression(t *testing
 		{"training", "training"},
 		{"failed", "training"},
 	} {
-		if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(fmt.Sprintf(`{"phase":%q}`, step.phase))); err != nil {
+		if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, "", []byte(fmt.Sprintf(`{"phase":%q}`, step.phase))); err != nil {
 			t.Fatalf("UpsertCheckpoint(%q): %v", step.phase, err)
 		}
 		if fj, ej := e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID); fj != step.finetune || ej != "training" {
@@ -503,7 +503,7 @@ func TestFinalize_TrainingConfigSurvivesUnlessCompletionSuppliesIt(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
 			srv, w, sub := e.server(), e.worker(), e.submit(true)
-			if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(`{"phase":"training","config":{"batch_size":4}}`)); err != nil {
+			if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, "", []byte(`{"phase":"training","config":{"batch_size":4}}`)); err != nil {
 				t.Fatalf("UpsertCheckpoint: %v", err)
 			}
 			if tc.status == "cancelled" {
@@ -881,7 +881,7 @@ func TestFinalize_LockOrderAgreesWithCancelAndPhaseUpdates(t *testing.T) {
 	cancel := cancelAsync(e, sub.Run.ID)
 	e.waitBlocked(2)
 	phase := async(e, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, e.s.UpsertCheckpoint(ctx, sub.Task.ID, 1, []byte(`{"phase":"evaluating"}`))
+		return struct{}{}, e.s.UpsertCheckpoint(ctx, sub.Task.ID, 1, "", []byte(`{"phase":"evaluating"}`))
 	})
 	e.waitBlocked(3)
 	release()

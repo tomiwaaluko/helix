@@ -201,6 +201,7 @@ func (x *HeartbeatRequest) GetInFlightTasks() []*TaskRef {
 	return nil
 }
 
+// Field 2 is planned for cancel_tasks (S5.3, docs/s5-plan.md).
 type HeartbeatResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Drain         bool                   `protobuf:"varint,1,opt,name=drain,proto3" json:"drain,omitempty"`
@@ -338,6 +339,7 @@ type CheckpointRequest struct {
 	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
 	AttemptNumber int32                  `protobuf:"varint,2,opt,name=attempt_number,json=attemptNumber,proto3" json:"attempt_number,omitempty"`
 	State         []byte                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
+	WorkerId      *string                `protobuf:"bytes,4,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"` // sender; a claimed task takes checkpoints only from its owner
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -391,6 +393,13 @@ func (x *CheckpointRequest) GetState() []byte {
 		return x.State
 	}
 	return nil
+}
+
+func (x *CheckpointRequest) GetWorkerId() string {
+	if x != nil && x.WorkerId != nil {
+		return *x.WorkerId
+	}
+	return ""
 }
 
 type CheckpointResponse struct {
@@ -563,11 +572,14 @@ const file_helix_v1_orchestrator_proto_rawDesc = "" +
 	"\x13CompleteTaskRequest\x12,\n" +
 	"\x06result\x18\x01 \x01(\v2\x14.helix.v1.TaskResultR\x06result\"8\n" +
 	"\x14CompleteTaskResponse\x12 \n" +
-	"\vdisposition\x18\x01 \x01(\tR\vdisposition\"i\n" +
+	"\vdisposition\x18\x01 \x01(\tR\vdisposition\"\x99\x01\n" +
 	"\x11CheckpointRequest\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
 	"\x0eattempt_number\x18\x02 \x01(\x05R\rattemptNumber\x12\x14\n" +
-	"\x05state\x18\x03 \x01(\fR\x05state\"\x14\n" +
+	"\x05state\x18\x03 \x01(\fR\x05state\x12 \n" +
+	"\tworker_id\x18\x04 \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
+	"\n" +
+	"_worker_id\"\x14\n" +
 	"\x12CheckpointResponse\"o\n" +
 	"\x10ClaimTaskRequest\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
@@ -637,6 +649,7 @@ func file_helix_v1_orchestrator_proto_init() {
 		return
 	}
 	file_helix_v1_types_proto_init()
+	file_helix_v1_orchestrator_proto_msgTypes[6].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const TaskLeaseSeconds = 30
@@ -19,6 +21,16 @@ func (s *postgresStore) ClaimTask(ctx context.Context, workerID string, task Tas
 		return "", fmt.Errorf("store: begin task claim: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize with worker deletion. The FK keeps the owner registered after commit.
+	var workerExists int
+	err = tx.QueryRow(ctx, `SELECT 1 FROM workers WHERE id = $1 FOR KEY SHARE`, workerID).Scan(&workerExists)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrWorkerNotRegistered
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: lock claim worker: %w", err)
+	}
 
 	_, live, err := lockRunAndTask(ctx, tx, task.TaskID)
 	if errors.Is(err, ErrNotFound) || (err == nil && !live) {
