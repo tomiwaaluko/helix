@@ -143,11 +143,13 @@ message ClaimTaskResponse { string disposition = 1; /* granted|held|superseded *
 message HeartbeatRequest  { /* 1-3 unchanged */ repeated TaskRef in_flight_tasks = 4; }
 ```
 
-- **Claim** (worker, before running the handler): under `lockRunAndTask` (`pg.go:276-303`). Not
-  live, or a stale attempt → `superseded` (worker acks and drops). Another worker's unexpired lease
-  → `held` (worker naks with delay). Else `status='running'`, `claimed_by`, `lease_expires_at =
-  now() + 30 s`, insert the `task_attempts` row with `started_at` (`initial_schema.up.sql:58-69`).
-  Re-claim by the same owner and attempt renews.
+- **Claim** (worker, before running the handler): under `lockRunAndTask`. A non-live run or a
+  stale attempt returns `superseded` (ack and drop). Only a `ready` task can take a new owner.
+  Set `status='running'`, `claimed_by`, and a 30 s lease, and insert the attempt row with
+  `started_at`. The current owner can renew a live lease for the same attempt. Other claims
+  against a running task return `held` (nak with delay), including when its lease is expired.
+  Only the sweeper can recover an expired attempt. It advances the attempt before a new
+  worker can claim; a claim cannot transfer or revive the expired lease.
 - **Renew**: each heartbeat (10 s) runs one `UPDATE tasks SET lease_expires_at = now()+30s WHERE
   claimed_by = $worker AND (id, attempt) IN (…) AND status = 'running'`.
 - **CompleteTask** accepts only `result.attempt_number = tasks.attempt`; older attempts are
@@ -167,7 +169,8 @@ message HeartbeatRequest  { /* 1-3 unchanged */ repeated TaskRef in_flight_tasks
 1. Apply both migrations (additive; old code ignores the columns and table). The orchestrator
    runs migrations at start (`cmd/orchestrator/main.go:58-61`).
 2. Roll orchestrators in `claim` mode: outbox, relay, `ClaimTask`, renewals live; the sweeper does
-   not reclaim and `CompleteTask` does not check attempts. Old replicas still publish inline and
+   not reclaim and `CompleteTask` does not check attempts. Keep this rollout stage bounded:
+   an orphaned claim waits for enforcement to recover it. Old replicas still publish inline and
    ignore the outbox. That is safe, only less durable.
 3. Roll workers: claim before running, report in-flight refs. A new worker against an old
    orchestrator gets `UNIMPLEMENTED` from `ClaimTask` and runs as today; the old server drops the
@@ -177,7 +180,9 @@ message HeartbeatRequest  { /* 1-3 unchanged */ repeated TaskRef in_flight_tasks
 5. Rollback: set `off` first, and let the relay drain the unpublished outbox rows before
    downgrading, or tasks created by the new code with a failed inline publish are never sent.
 
-Tests: worker killed mid-task → lease expires → attempt 2 dispatched and completed, attempt 1's
+Tests: an expired lease claimed before the sweeper returns `held`; after the sweeper advances
+the attempt, a new worker can claim it and the former owner's late result is `superseded`.
+Worker killed mid-task → lease expires → attempt 2 dispatched and completed, attempt 1's
 late result superseded; `max_attempts` → `dead` + DLQ + run failed + jobs failed; claim on a
 cancelled task → `superseded`; two sweepers, one reclaim; mixed mode (`claim`) never reclaims;
 Python: claim `held`/`superseded`/`UNIMPLEMENTED` paths, heartbeat carries the in-flight set.
