@@ -269,35 +269,6 @@ func TestFinalize_InvalidJSONIsRejectedBeforeTheCompletionIsAccepted(t *testing.
 	}
 }
 
-// The finalizer is also defensive on its own, for callers that hand it bytes JSONB would have
-// rejected (it is a public store method). The completion commits with no output; the raw bytes
-// then go to the finalizer. No accepted completion can produce this through the server.
-func TestFinalize_DirectCallsWithInvalidJSONAlsoFailBothJobs(t *testing.T) {
-	for _, tc := range []struct{ name, output, reason string }{
-		{"truncated object", `{"outcome":`, "malformed_output"},
-		{"whitespace only", " \n", "missing_output"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t)
-			sub := e.submit(true)
-			e.setEmbedding(sub.Job.ID, "evaluating", "")
-			if d, err := e.s.CompleteTask(e.ctx, store.TaskResult{
-				TaskID: sub.Task.ID, AttemptNumber: 1, WorkerID: e.worker(), Status: "succeeded",
-			}); err != nil || d != "accepted" {
-				t.Fatalf("CompleteTask = %q, %v", d, err)
-			}
-			if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(tc.output), "succeeded"); err != nil {
-				t.Fatalf("FinalizeFinetuneJob: %v", err)
-			}
-			if e.fjStatus(sub.Job.ID) != "failed" || e.ejStatus(sub.Job.ID) != "failed" ||
-				e.ejField(sub.Job.ID, `metrics->>'reason'`) != tc.reason || e.ejField(sub.Job.ID, `metrics->>'reached_evaluating'`) != "true" {
-				t.Errorf("finetune=%s embedding=%s metrics=%s; want failed/failed with reason %s",
-					e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID), e.ejMetrics(sub.Job.ID), tc.reason)
-			}
-		})
-	}
-}
-
 func TestFinalize_CountsAtTheIntegerColumnMaximumAreStored(t *testing.T) {
 	e := newEnv(t)
 	srv, w := e.server(), e.worker()
@@ -508,7 +479,7 @@ func TestFinalize_RollsBackBothJobsWhenTheEmbeddingWriteFails(t *testing.T) {
 			before := e.snapshot(sub.Run.ID)
 			e.failOn("UPDATE")
 
-			err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, out, tc.status)
+			err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID)
 			if err == nil {
 				t.Fatal("FinalizeFinetuneJob err = nil, want the forced failure")
 			}
@@ -522,9 +493,8 @@ func TestFinalize_RollsBackBothJobsWhenTheEmbeddingWriteFails(t *testing.T) {
 	}
 }
 
-// The gRPC path: the completion is committed first, so a failing job write is logged and the
-// worker still sees accepted. The jobs stay in flight for S5.2 to reconcile.
-func TestFinalize_AFailingJobWriteDoesNotUndoTheAcceptedCompletion(t *testing.T) {
+// A failing inline job write leaves the accepted completion available for replay.
+func TestReconcile_RepairsFailedInlineFinalizationAfterGracePeriod(t *testing.T) {
 	e := newEnv(t)
 	srv, w := e.server(), e.worker()
 	sub := e.submit(true)
@@ -539,6 +509,24 @@ func TestFinalize_AFailingJobWriteDoesNotUndoTheAcceptedCompletion(t *testing.T)
 	}
 	if e.fjStatus(sub.Job.ID) != "pending" || e.ejStatus(sub.Job.ID) != "evaluating" {
 		t.Errorf("finetune=%s embedding=%s, want pending/evaluating (nothing partially written)", e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID))
+	}
+
+	e.exec(`DROP TRIGGER itest_fail ON embedding_jobs`)
+	reconciler := store.NewFinetuneReconciler(e.fjs)
+	recent := e.snapshot(sub.Run.ID)
+	if err := reconciler.Reconcile(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.snapshot(sub.Run.ID); got != recent {
+		t.Fatal("reconciliation changed a job before the grace period elapsed")
+	}
+
+	e.exec(`UPDATE runs SET finished_at = now() - interval '2 minutes' WHERE id = $1`, sub.Run.ID)
+	if err := reconciler.Reconcile(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if e.fjStatus(sub.Job.ID) != "promoted" || e.ejStatus(sub.Job.ID) != "promoted" {
+		t.Errorf("finetune=%s embedding=%s, want promoted/promoted", e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID))
 	}
 }
 
@@ -565,10 +553,8 @@ func TestFinalize_DuplicateCompletionChangesNothing(t *testing.T) {
 	}
 
 	// The store call is also idempotent on its own: a finalized job is terminal.
-	for _, redo := range []struct{ output, status string }{{finetuneOutput(sub.Job.ID, "promoted"), "succeeded"}, {"", "failed"}} {
-		if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(redo.output), redo.status); err != nil {
-			t.Fatalf("FinalizeFinetuneJob(%s): %v", redo.status, err)
-		}
+	if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID); err != nil {
+		t.Fatalf("FinalizeFinetuneJob: %v", err)
 	}
 	if after := e.snapshot(sub.Run.ID); after != first {
 		t.Fatalf("a repeated finalization changed state\nbefore: %s\nafter:  %s", first, after)
@@ -676,7 +662,7 @@ func TestFinalize_UnlinkedAndUnknownTasksAreNoOps(t *testing.T) {
 		t.Errorf("run status = %q, want succeeded", e.runStatus(run.ID))
 	}
 	for _, taskID := range []string{"00000000-0000-0000-0000-000000000000", "not-a-uuid", ""} {
-		if err := e.fjs.FinalizeFinetuneJob(e.ctx, taskID, []byte(`{"outcome":"promoted"}`), "succeeded"); err != nil {
+		if err := e.fjs.FinalizeFinetuneJob(e.ctx, taskID); err != nil {
 			t.Errorf("FinalizeFinetuneJob(%q) = %v, want nil", taskID, err)
 		}
 	}
@@ -705,10 +691,8 @@ func TestFinalize_ANonCompletionStatusLeavesTheJobsInFlight(t *testing.T) {
 	e := newEnv(t)
 	sub := e.submit(true)
 	before := e.snapshot(sub.Run.ID)
-	for _, status := range []string{"running", "cancelled", ""} {
-		if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(`{"outcome":"promoted"}`), status); err != nil {
-			t.Fatalf("FinalizeFinetuneJob(%q): %v", status, err)
-		}
+	if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID); err != nil {
+		t.Fatalf("FinalizeFinetuneJob: %v", err)
 	}
 	if after := e.snapshot(sub.Run.ID); after != before {
 		t.Fatalf("state changed\nbefore: %s\nafter:  %s", before, after)
@@ -729,7 +713,7 @@ func TestFinalize_LockOrderAgreesWithCancelAndPhaseUpdates(t *testing.T) {
 
 	release := e.lockRun(sub.Run.ID)
 	finalize := async(e, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, e.fjs.FinalizeFinetuneJob(ctx, sub.Task.ID, out, "succeeded")
+		return struct{}{}, e.fjs.FinalizeFinetuneJob(ctx, sub.Task.ID)
 	})
 	e.waitBlocked(1)
 	cancel := cancelAsync(e, sub.Run.ID)

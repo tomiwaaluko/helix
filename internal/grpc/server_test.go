@@ -227,17 +227,12 @@ func TestCheckpoint_StoreError_ReturnsInternal(t *testing.T) {
 
 // recordingJobs records every finalization the server asks for.
 type recordingJobs struct {
-	calls []finalizeCall
+	calls []string
 	err   error
 }
 
-type finalizeCall struct {
-	taskID, status string
-	output         []byte
-}
-
-func (r *recordingJobs) FinalizeFinetuneJob(_ context.Context, taskID string, output []byte, status string) error {
-	r.calls = append(r.calls, finalizeCall{taskID, status, output})
+func (r *recordingJobs) FinalizeFinetuneJob(_ context.Context, taskID string) error {
+	r.calls = append(r.calls, taskID)
 	return r.err
 }
 
@@ -265,9 +260,8 @@ func disposing(disposition string) *testutil.MockStore {
 }
 
 // The linked finetune and embedding jobs are resolved from the task, through its run, by the
-// store. The server passes the task ID and the worker's raw output and status through unchanged,
-// and never reads job_id out of the output.
-func TestCompleteTask_Accepted_FinalizesFromTheTaskAndPassesTheRawOutput(t *testing.T) {
+// store. The server passes only the task ID.
+func TestCompleteTask_Accepted_FinalizesFromTheTask(t *testing.T) {
 	jobs, phases := &recordingJobs{}, &phaseOnlyJobs{}
 	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs).WithEmbeddingJobs(phases)
 	const output = `{"job_id":"some-other-job","outcome":"mystery","triplets":4}`
@@ -276,7 +270,7 @@ func TestCompleteTask_Accepted_FinalizesFromTheTaskAndPassesTheRawOutput(t *test
 	if err != nil || resp.GetDisposition() != "accepted" {
 		t.Fatalf("CompleteTask = %v, %v; want accepted", resp, err)
 	}
-	want := []finalizeCall{{"task-1", "succeeded", []byte(output)}}
+	want := []string{"task-1"}
 	if !reflect.DeepEqual(jobs.calls, want) {
 		t.Errorf("finalizations = %+v, want %+v", jobs.calls, want)
 	}
@@ -285,13 +279,13 @@ func TestCompleteTask_Accepted_FinalizesFromTheTaskAndPassesTheRawOutput(t *test
 	}
 }
 
-func TestCompleteTask_FailedTask_IsFinalizedAsFailed(t *testing.T) {
+func TestCompleteTask_AcceptedFailure_InvokesFinalizer(t *testing.T) {
 	jobs := &recordingJobs{}
 	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs)
 	if _, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "failed", "")); err != nil {
 		t.Fatalf("CompleteTask: %v", err)
 	}
-	if want := []finalizeCall{{"task-1", "failed", nil}}; len(jobs.calls) != 1 || jobs.calls[0].taskID != "task-1" || jobs.calls[0].status != "failed" {
+	if want := []string{"task-1"}; !reflect.DeepEqual(jobs.calls, want) {
 		t.Errorf("finalizations = %+v, want %+v", jobs.calls, want)
 	}
 }
@@ -341,7 +335,7 @@ func TestCompleteTask_DuplicateDelivery_FinalizesOnce(t *testing.T) {
 
 // The task result is already committed when the linked-job write runs, so a failing write must
 // not turn an accepted completion into an RPC error (the worker would retry a task that is
-// done). Durable reconciliation of the job rows is S5.2.
+// done). The reconciler can retry the linked-job write.
 func TestCompleteTask_FinalizerFailure_StillAcceptsTheCompletion(t *testing.T) {
 	jobs := &recordingJobs{err: fmt.Errorf("db blip")}
 	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs)
@@ -383,7 +377,7 @@ type cancelAwareJobs struct {
 	deadline bool
 }
 
-func (c *cancelAwareJobs) FinalizeFinetuneJob(ctx context.Context, _ string, _ []byte, _ string) error {
+func (c *cancelAwareJobs) FinalizeFinetuneJob(ctx context.Context, _ string) error {
 	c.ran, c.ctxErr = true, ctx.Err()
 	_, c.deadline = ctx.Deadline()
 	return nil

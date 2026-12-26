@@ -190,6 +190,12 @@ func main() {
 		}
 	}()
 
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		reconcileFinetuneJobs(ctx, store.NewFinetuneReconciler(fjs), log)
+	}()
+
 	<-ctx.Done()
 	log.Info("shutting down")
 
@@ -201,6 +207,23 @@ func main() {
 	}
 	grpcSrv.GracefulStop()
 	<-metricsDone
+	<-reconcileDone
+}
+
+func reconcileFinetuneJobs(ctx context.Context, reconciler *store.FinetuneReconciler, log *slog.Logger) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := reconciler.Reconcile(ctx); err != nil && ctx.Err() == nil {
+				log.WarnContext(ctx, "finetune job reconciliation failed", "err", err)
+			}
+		}
+	}
 }
 
 func runMigrations(databaseURL string) error {

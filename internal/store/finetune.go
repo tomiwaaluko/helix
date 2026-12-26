@@ -79,7 +79,7 @@ type FinetuneJobStore interface {
 	// job in one transaction. Both are found via the task -> run -> finetune_jobs.run_id ->
 	// embedding_jobs.finetune_job_id linkage, never through the output. No-op when no matching
 	// job exists (safe to call for non-finetune tasks) or the job is cancelled.
-	FinalizeFinetuneJob(ctx context.Context, taskID string, outputJSON []byte, taskStatus string) error
+	FinalizeFinetuneJob(ctx context.Context, taskID string) error
 }
 
 // PostgresFinetuneJobStore implements FinetuneJobStore against Postgres.

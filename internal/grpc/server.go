@@ -21,7 +21,7 @@ import (
 // FinalizeFinetuneJob finds the finetune job and its embedding job from the task's run and writes
 // both in one transaction.
 type finetuneJobCompleter interface {
-	FinalizeFinetuneJob(ctx context.Context, taskID string, outputJSON []byte, taskStatus string) error
+	FinalizeFinetuneJob(ctx context.Context, taskID string) error
 }
 
 // embeddingJobFinalizer is a narrow interface for the embedding_jobs phase a checkpoint reports.
@@ -172,14 +172,13 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 
 	// Linked finetune and embedding jobs are finalized in one short transaction after the accepted
 	// completion committed (no-op for non-finetune tasks). A superseded completion never reaches
-	// it. If it fails the task stays complete and the jobs stay in flight: logged, not retried
-	// here; durable reconciliation is S5.2.
+	// it. If it fails, the reconciler can retry from the same committed result.
 	if s.finetuneJobs != nil && disposition == "accepted" {
 		// The completion is committed and a retry would be superseded, so a worker that
 		// disconnects or times out now must not cancel the finalization.
 		finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
 		defer cancel()
-		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(finalizeCtx, storeResult.TaskID, storeResult.OutputJSON, storeResult.Status); fjErr != nil {
+		if fjErr := s.finetuneJobs.FinalizeFinetuneJob(finalizeCtx, storeResult.TaskID); fjErr != nil {
 			s.logger.WarnContext(ctx, "FinalizeFinetuneJob failed (non-fatal)",
 				"task_id", storeResult.TaskID,
 				"error", fjErr,

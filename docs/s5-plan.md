@@ -47,16 +47,19 @@ Three sub-slices, shippable in this order.
 
 ### S5.2a — reconcile job projections (no schema, no proto)
 
+Implemented by the orchestrator using `internal/store/reconcile.go` and the shared finalizer.
+
 An orchestrator loop (every 30 s) re-runs PR26's finalizer from what `CompleteTask` already
 committed in the same transaction as the task status (`pg.go:477-480` stores status and output):
 
 ```sql
-SELECT t.id, t.status, t.output
+SELECT t.id, fj.id, fj.created_at
 FROM   finetune_jobs fj
 JOIN   runs r ON r.id = fj.run_id
 JOIN   tasks t ON t.run_id = r.id AND t.node_id = 'root'
 WHERE  fj.status IN ('pending','mining','training','promoting')
   AND  t.status IN ('succeeded','failed','dead')
+  AND  r.status <> 'cancelled'
   AND  r.finished_at < now() - interval '1 minute'
 ORDER  BY fj.created_at, fj.id
 LIMIT  50;
@@ -64,7 +67,9 @@ LIMIT  50;
 
 Treat the query as a candidate scan. Advance a cursor over `(fj.created_at, fj.id)` between
 batches and wrap at the end so repeated failures cannot block later jobs. Close the result set
-before calling the finalizer. Inline completion and reconciliation use the same committed
+before calling the finalizer. Each pass has a 20-second deadline, with up to two seconds per
+candidate, and the orchestrator cancels and joins the loop before closing the store.
+Inline completion and reconciliation use the same committed
 `tasks.output` JSONB and task status, with `dead` mapped to `failed`. PostgreSQL may normalize
 numeric spellings in JSONB, so both paths validate the stored representation. Existing terminal
 projections are left alone.

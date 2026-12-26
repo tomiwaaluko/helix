@@ -170,8 +170,9 @@ only a `null` or absent `config` becomes `{}`.
 What can reach the finalizer: `tasks.output` is JSONB, so invalid JSON (and whitespace-only
 bytes) makes `CompleteTask` fail before it accepts anything. The worker gets an error, nothing is
 written, and the jobs stay in flight; it can retry with valid output. Only a missing output (no
-bytes, which stores a null output) and values representable as Postgres `jsonb` are accepted and then
-finalized as above. The finalizer also handles invalid bytes if called directly with them.
+bytes, which stores a null output) and values representable as Postgres `jsonb` are accepted.
+Inline finalization and periodic recovery both validate the stored JSONB representation, including
+any normalization PostgreSQL applied to number spellings and duplicate keys.
 
 For an incomplete result whose object is still well-typed (`missing_outcome`,
 `unsupported_outcome`), its metrics, counts, config and artifact are still recorded, and a `reason`
@@ -180,10 +181,10 @@ the worker sent moves to `metrics.worker_reason`. A valid result keeps the worke
 without reading the output. Every `failed` embedding job from these paths records
 `metrics.reached_evaluating`, true when its stored status before the write was `evaluating`.
 A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`.
-A status other than `succeeded` or `failed` is not a completion and changes no job. A superseded
-completion, a cancelled job and a job already finalized are left unchanged. That write follows the
-completion's commit, so if it fails the task is complete and the jobs stay in flight (logged);
-recovery is S5.2.
+A superseded completion, a cancelled job and a job already finalized are left unchanged. If the
+write after the completion's commit fails, the task is complete and the jobs stay in flight.
+The orchestrator retries from committed task state every 30 seconds once the run has been
+finished for a minute. Recovery treats a `dead` task as failed.
 
 Failure and rollout notes:
 

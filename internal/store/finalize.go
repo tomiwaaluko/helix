@@ -26,7 +26,7 @@ const (
 )
 
 // finalization is what a completed finetune task writes to its linked finetune and embedding jobs.
-// It is built from the worker's raw result alone; which jobs it applies to is decided by the
+// It is built from the committed task result; which jobs it applies to is decided by the
 // stored task -> run -> finetune_jobs.run_id -> embedding_jobs.finetune_job_id linkage, never by
 // anything inside the output.
 type finalization struct {
@@ -223,10 +223,11 @@ func embeddingOutcomeMetrics(out FinetuneTaskOutput) map[string]any {
 }
 
 // FinalizeFinetuneJob writes the outcome of a completed finetune task to its finetune job and
-// embedding job in one short transaction. Call it only after CompleteTask returned "accepted".
+// embedding job in one transaction. It reads the committed task status and output for both the
+// inline call after CompleteTask and periodic reconciliation.
 //
 // Both jobs are found through the stored linkage: the task's run, finetune_jobs.run_id, then
-// embedding_jobs.finetune_job_id. Nothing in outputJSON selects a row, so a worker cannot finalize
+// embedding_jobs.finetune_job_id. Nothing in the output selects a row, so a worker cannot finalize
 // another job by naming it. The locks follow the order every state-changing transaction uses (run,
 // task, finetune job, embedding job). The finetune job is written only while it is in flight (a
 // cancelled or already finalized job is left alone) and the embedding job only while it is still
@@ -238,24 +239,13 @@ func embeddingOutcomeMetrics(out FinetuneTaskOutput) map[string]any {
 // and promoted_at. A succeeded task whose result is not usable (no output, malformed output, or a
 // missing or unsupported outcome) fails both jobs: the finetune job gets status failed and an
 // error naming the reason, the embedding job gets status failed with metrics.reason set to that
-// store-owned reason and whatever worker metrics and raw outcome could be read. A failed task
+// store-owned reason and whatever worker metrics and raw outcome could be read. A failed or dead task
 // fails both jobs too. Every failed embedding job records metrics.reached_evaluating, true when
 // its stored status before this write was evaluating; the canary count uses it. A status other
-// than succeeded or failed writes nothing. A task with no linked finetune job is a no-op.
+// than succeeded, failed or dead writes nothing. A task with no linked finetune job is a no-op.
 //
-// The write is separate from CompleteTask's commit, so if it fails the task is complete and the
-// jobs are not. The caller logs that and moves on; durable reconciliation is S5.2.
-func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(
-	ctx context.Context,
-	taskID string,
-	outputJSON []byte,
-	taskStatus string,
-) error {
-	plan, ok, err := planFinalization(outputJSON, taskStatus)
-	if err != nil || !ok {
-		return err
-	}
-
+// The write is separate from CompleteTask's commit so the reconciler can retry it.
+func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(ctx context.Context, taskID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("finetune store: begin finalize tx: %w", err)
@@ -270,6 +260,33 @@ func (s *PostgresFinetuneJobStore) FinalizeFinetuneJob(
 	}
 	if err != nil {
 		return fmt.Errorf("finetune store: finalize: %w", err)
+	}
+
+	var taskStatus string
+	var outputJSON []byte
+	err = tx.QueryRow(ctx, `
+		SELECT t.status, CASE WHEN t.status = 'succeeded' THEN t.output END
+		FROM tasks t
+		JOIN runs r ON r.id = t.run_id
+		WHERE t.id = $1
+		  AND t.status IN ('succeeded','failed','dead')
+		  AND r.status <> 'cancelled'
+		  AND EXISTS (
+		      SELECT 1 FROM finetune_jobs fj
+		      WHERE fj.run_id = t.run_id AND fj.status IN `+finetuneJobInFlight+`
+		  )`, taskID).Scan(&taskStatus, &outputJSON)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("finetune store: read committed task result: %w", err)
+	}
+	if taskStatus == string(TaskStatusDead) {
+		taskStatus = string(TaskStatusFailed)
+	}
+	plan, ok, err := planFinalization(outputJSON, taskStatus)
+	if err != nil || !ok {
+		return err
 	}
 
 	var linked bool

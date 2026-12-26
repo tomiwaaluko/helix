@@ -565,7 +565,9 @@ func TestCancelVsComplete_CompleteWins(t *testing.T) {
 	sub := e.submit(true)
 	w := e.worker()
 	release := e.lockRun(sub.Run.ID)
-	complete := completeAsync(e, e.succeed(sub.Task.ID, w))
+	result := e.succeed(sub.Task.ID, w)
+	result.OutputJSON = []byte(`{"outcome":"promoted"}`)
+	complete := completeAsync(e, result)
 	e.waitBlocked(1)
 	cancel := cancelAsync(e, sub.Run.ID)
 	e.waitBlocked(2)
@@ -581,7 +583,7 @@ func TestCancelVsComplete_CompleteWins(t *testing.T) {
 		t.Errorf("run=%s task=%s attempts=%d, want succeeded/succeeded/1", e.runStatus(sub.Run.ID), e.taskStatus(sub.Task.ID), e.attempts(sub.Task.ID))
 	}
 	// The gRPC layer finalizes the linked jobs after an accepted completion; a lost cancel must not have disturbed them.
-	if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(fmt.Sprintf(`{"job_id":%q,"outcome":"promoted"}`, sub.Job.ID)), "succeeded"); err != nil {
+	if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID); err != nil {
 		t.Fatalf("FinalizeFinetuneJob: %v", err)
 	}
 	if got := e.fjStatus(sub.Job.ID); got != "promoted" {
@@ -718,12 +720,8 @@ func TestFinalizers_CannotOverwriteACancelledJob(t *testing.T) {
 	}
 	before := e.snapshot(sub.Run.ID)
 
-	out := fmt.Sprintf(`{"job_id":%q,"outcome":"promoted","before_recall":0.1,"after_recall":0.9,"triplets":7}`, sub.Job.ID)
-	if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, []byte(out), "succeeded"); err != nil {
+	if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID); err != nil {
 		t.Fatalf("FinalizeFinetuneJob: %v", err)
-	}
-	if err := e.fjs.FinalizeFinetuneJob(e.ctx, sub.Task.ID, nil, "failed"); err != nil {
-		t.Fatalf("FinalizeFinetuneJob(failed): %v", err)
 	}
 	if err := e.ejs.UpdateEmbeddingJobOutcome(e.ctx, sub.Job.ID, "promoted", 7, []byte(`{"after":{"mean":0.9}}`), nil, "s3://b/artifacts/x", true); err != nil {
 		t.Fatalf("UpdateEmbeddingJobOutcome: %v", err)
