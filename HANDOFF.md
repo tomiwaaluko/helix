@@ -5,6 +5,33 @@
 
 ---
 
+## 2026-12-26 04:38 -05:00 — Codex CLI → next session (PR #46)
+
+**Task plan position:** S5 §5 review fixes complete in `5d1a5b4`, based on PR #46 head `f82a354`.
+
+**Shipped:** Checkpoints and linked job updates share one transaction. Out-of-order training
+checkpoints fill an empty config on active jobs. Embedding config writes and reads use the stock
+worker's seven-field allowlist, documented in the API reference.
+
+**Verification:** `make fmt`, Go lint, all Go unit tests, Postgres 15 store and orchestrator
+integration tests, and ten repeats of the two cancellation orderings passed. The 127 web tests
+passed. `make test` stopped because its Python 3.12 executable lacked pytest. The available
+Python 3.14 installation ran the worker file with 48 passes and two documented Windows path
+failures. The temporary Postgres container was removed.
+
+**Next:** Review the updated PR after PR #45 lands. Its expected textual overlap is in
+`CHANGELOG.md` and `HANDOFF.md`.
+
+**Open questions:** None.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+5d1a5b4 Make finetune checkpoint projections atomic
+HEAD detached from FETCH_HEAD
+nothing to commit, working tree clean
+```
+
 ## 2026-12-26 04:21 -05:00 — Codex → next session (S5 §5)
 
 **Task plan position:** S5 §5 phase and training-config work implemented on `origin/master` at `4841142`.
