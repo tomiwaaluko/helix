@@ -157,8 +157,8 @@ still in flight (`queued`, `mining`, `training`, `evaluating`), becomes `failed`
 are left alone. A cancel does not interrupt a worker that is already running the task (worker-side
 propagation is a later slice). A result the worker sends afterwards is rejected (`CompleteTask`
 returns `superseded`). A checkpoint it sends afterwards is acknowledged and ignored: the `Checkpoint`
-RPC still returns an empty response, but neither the stored checkpoint (state and `updated_at`)
-nor the embedding job phase changes. Neither can change any of the state above.
+RPC still returns an empty response. The stored checkpoint and both job projections stay as
+they were at cancellation.
 
 When a worker reports a finetune task result and `CompleteTask` accepts it, the orchestrator then
 writes the finetune job and its embedding job in one short transaction. Both are found through the
@@ -191,9 +191,9 @@ is `incomplete result: <code>`):
 The outcome is read once, from the exact lower-case `outcome` key, and that one value sets the
 status, the raw `outcome`, `metrics.outcome` and the promotion flag. Keys that differ only by case
 (`Outcome`, `Triplets`) are ignored, so `{"outcome":"archived","Outcome":"promoted"}` is
-`archived`. `config`, `gate`, `paired` and `deltas` are opaque on purpose: any value representable as Postgres `jsonb`
-(`"gate": false`, `"deltas": {}`) is stored as the worker sent it and its shape is not checked;
-only a `null` or absent `config` becomes `{}`.
+`archived`. The worker's `gate`, `paired` and `deltas` values are stored as opaque Postgres
+`jsonb`. A result with no allowed training config fields preserves `embedding_jobs.config`,
+which starts as `{}`.
 
 What can reach the finalizer: `tasks.output` is JSONB, so invalid JSON (and whitespace-only
 bytes) makes `CompleteTask` fail before it accepts anything. The worker gets an error, nothing is
@@ -208,7 +208,28 @@ the worker sent moves to `metrics.worker_reason`. A valid result keeps the worke
 `metrics.reason`. A task reported `failed` fails both jobs
 without reading the output. Every `failed` embedding job from these paths records
 `metrics.reached_evaluating`, true when its stored status before the write was `evaluating`.
-A checkpoint sets an embedding job's status only to `mining`, `training` or `evaluating`.
+A phase checkpoint stores the raw task state and updates both linked jobs in the same
+transaction. The accepted phases `mining`, `training`, and `evaluating` appear under those names
+on the embedding job and as `mining`, `training`, and `promoting` on the finetune job returned by
+`GET /api/v1/finetune-jobs` and `GET /api/v1/finetune-jobs/{job_id}`. Statuses advance only.
+A delayed training checkpoint can fill an empty config while both jobs are active. If the
+checkpoint commits before cancellation, the cancelled job retains the config.
+
+The embedding job list and detail return the stock worker's training hyperparameters in
+`config`. Checkpoints, final results, and reads of legacy rows apply the same allowlist.
+
+| Fields | Accepted values |
+|---|---|
+| `lr`, `warmup_ratio` | JSON numbers |
+| `batch_size`, `epochs`, `negatives_per_query`, `seed` | JSON integers |
+| `loss` | `"info_nce"` |
+
+A checkpoint or completion config can contain a subset of these fields. Unknown fields and
+values of the wrong type are omitted.
+
+Reads also return two labels on seeded rows: `synthetic` (boolean) and `provenance`
+(`authored`, `authored-state` or `offline-replay`). Checkpoints and results cannot write them.
+
 A superseded completion, a cancelled job and a job already finalized are left unchanged. If the
 write after the completion's commit fails, the task is complete and the jobs stay in flight.
 The orchestrator retries from committed task state every 30 seconds once the run has been
