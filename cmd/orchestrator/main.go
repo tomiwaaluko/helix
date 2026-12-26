@@ -232,6 +232,9 @@ func runRetention(ctx context.Context, pg store.Store, log *slog.Logger) {
 			log.InfoContext(ctx, "postgres retention pass", "checkpoints", result.Checkpoints,
 				"outbox", result.Outbox, "workers", result.Workers)
 		}
+		if result.WorkersSkipped {
+			log.WarnContext(ctx, "postgres retention kept idle workers: tasks.claimed_by needs a validated, immediate foreign key to workers(id)")
+		}
 		if err != nil && ctx.Err() == nil {
 			log.WarnContext(ctx, "postgres retention pass failed", "err", err)
 		}

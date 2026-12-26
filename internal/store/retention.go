@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -16,6 +18,9 @@ const (
 type RetentionResult struct {
 	Acquired                     bool
 	Checkpoints, Outbox, Workers int64
+	// WorkersSkipped is set when tasks.claimed_by exists without a validated, immediate
+	// foreign key to workers(id). No worker is deleted until that key exists.
+	WorkersSkipped bool
 }
 
 const pruneCheckpoints = `
@@ -44,13 +49,21 @@ const pruneOutbox = `
 	)
 	DELETE FROM task_outbox o USING expired e WHERE o.id = e.id`
 
-const pruneWorkers = `
-	WITH expired AS (
-		SELECT w.id FROM workers w
-		WHERE w.last_heartbeat < $1 %s
-		ORDER BY w.last_heartbeat, w.id LIMIT $2 FOR UPDATE OF w SKIP LOCKED
+const workerClaimReference = `
+	WITH claim_column AS (
+		SELECT attrelid, attnum FROM pg_attribute
+		WHERE attrelid = 'tasks'::regclass AND attname = 'claimed_by' AND NOT attisdropped
 	)
-	DELETE FROM workers w USING expired e WHERE w.id = e.id`
+	SELECT EXISTS (SELECT 1 FROM claim_column),
+	       EXISTS (
+	           SELECT FROM pg_constraint fk, claim_column c
+	           WHERE fk.contype = 'f' AND fk.convalidated AND NOT fk.condeferrable
+	             AND fk.conrelid = c.attrelid AND fk.conkey = ARRAY[c.attnum]
+	             AND fk.confrelid = 'workers'::regclass
+	             AND fk.confkey = ARRAY[(SELECT attnum FROM pg_attribute
+	                 WHERE attrelid = fk.confrelid AND attname = 'id')]
+	             AND fk.confdeltype IN ('a', 'r')
+	       )`
 
 // PruneRetention runs one bounded maintenance pass. A session advisory lock lets each
 // batch commit independently while keeping other replicas out of the pass.
@@ -104,11 +117,12 @@ func (s *postgresStore) PruneRetention(ctx context.Context) (RetentionResult, er
 		}
 	}
 	for {
-		count, err := pruneWorkerBatch(ctx, conn, cutoff)
+		count, skipped, err := pruneWorkerBatch(ctx, conn, cutoff)
 		if err != nil {
 			return result, fmt.Errorf("store: prune workers: %w", err)
 		}
 		result.Workers += count
+		result.WorkersSkipped = skipped
 		if count < retentionBatchSize {
 			break
 		}
@@ -116,38 +130,49 @@ func (s *postgresStore) PruneRetention(ctx context.Context) (RetentionResult, er
 	return result, nil
 }
 
-func pruneWorkerBatch(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time) (int64, error) {
+func pruneWorkerBatch(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time) (int64, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	tx, err := conn.Begin(ctx)
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	// Task claims write tasks, not workers. Serialize this short batch with those writes
-	// so a claim cannot commit between the absence check and the worker deletion.
-	if _, err := tx.Exec(ctx, "LOCK TABLE tasks IN SHARE MODE"); err != nil {
-		return 0, err
+	// The outbox-only schema cannot claim tasks. With leases, the immediate FK
+	// makes new claims take a key-share lock on the worker and reject deleted IDs.
+	// Retain workers on an intermediate schema that adds claims without the FK.
+	var hasClaims, protected bool
+	if err := tx.QueryRow(ctx, workerClaimReference).Scan(&hasClaims, &protected); err != nil {
+		return 0, false, err
 	}
-	// S5.4a also runs on the outbox-only schema, where workers cannot claim tasks.
-	var hasClaims bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM pg_attribute WHERE attrelid = 'tasks'::regclass
-		  AND attname = 'claimed_by' AND NOT attisdropped
-	)`).Scan(&hasClaims); err != nil {
-		return 0, err
+	if hasClaims && !protected {
+		return 0, true, nil
 	}
 	claimGuard := ""
 	if hasClaims {
 		claimGuard = `AND NOT EXISTS (SELECT 1 FROM tasks t
-			WHERE t.status = 'running' AND t.claimed_by = w.id)`
+			WHERE t.claimed_by = w.id)`
 	}
-	tag, err := tx.Exec(ctx, fmt.Sprintf(pruneWorkers, claimGuard), cutoff, retentionBatchSize)
+	rows, err := tx.Query(ctx, `SELECT w.id FROM workers w
+		WHERE w.last_heartbeat < $1 `+claimGuard+`
+		ORDER BY w.last_heartbeat, w.id LIMIT $2 FOR UPDATE OF w SKIP LOCKED`,
+		cutoff, retentionBatchSize)
 	if err != nil {
-		return 0, err
+		return 0, false, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[pgtype.UUID])
+	if err != nil || len(ids) == 0 {
+		return 0, false, err
+	}
+	// A claim could commit after the candidate SELECT took its snapshot but
+	// before it locked the worker. Recheck with a fresh snapshot under the locks.
+	tag, err := tx.Exec(ctx, `DELETE FROM workers w
+		WHERE w.id = ANY($1) AND w.last_heartbeat < $2 `+claimGuard, ids, cutoff)
+	if err != nil {
+		return 0, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return tag.RowsAffected(), nil
+	return tag.RowsAffected(), false, nil
 }

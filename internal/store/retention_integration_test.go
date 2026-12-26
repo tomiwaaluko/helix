@@ -3,16 +3,19 @@
 package store_test
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/tomiwaaluko/helix/internal/store"
 )
 
 func TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches(t *testing.T) {
 	e := newEnv(t)
-	// The lease slice may land independently. This test also exercises its claimed_by
-	// column when the repository's migrations still stop at the outbox.
-	e.exec(`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS claimed_by UUID`)
+	e.exec(`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS claimed_by UUID REFERENCES workers(id)`)
 	e.exec(`INSERT INTO workflows (name, version, spec, registered_by)
 		VALUES ('retention', 1, '{}', 'test')`)
 	e.exec(`INSERT INTO runs (workflow_id, status, input, submitted_at, finished_at, submitted_by, trace_id)
@@ -95,10 +98,67 @@ func TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches(t *testing.T) {
 
 func TestPruneRetentionSupportsSchemaBeforeLeases(t *testing.T) {
 	e := newEnv(t)
+	e.exec(`ALTER TABLE tasks DROP COLUMN IF EXISTS claimed_by`)
 	e.exec(`INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
 		VALUES (gen_random_uuid(), 'old', '{}', 'active', now() - interval '8 days')`)
 	result, err := e.s.PruneRetention(e.ctx)
 	if err != nil || result.Workers != 1 {
 		t.Fatalf("retention = %+v, %v, want one expired worker", result, err)
+	}
+}
+
+func TestPruneRetentionSkipsWorkersWithUnprotectedClaimSchema(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`ALTER TABLE tasks DROP COLUMN IF EXISTS claimed_by;
+		ALTER TABLE tasks ADD COLUMN claimed_by UUID;
+		INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
+		VALUES (gen_random_uuid(), 'old', '{}', 'active', now() - interval '8 days')`)
+	result, err := e.s.PruneRetention(e.ctx)
+	if err != nil || result != (store.RetentionResult{Acquired: true, WorkersSkipped: true}) {
+		t.Fatalf("retention on unprotected schema = %+v, %v", result, err)
+	}
+}
+
+func TestPruneRetentionDoesNotBlockOnClaimOrPermitDanglingOwner(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS claimed_by UUID REFERENCES workers(id)`)
+	e.exec(`INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
+		VALUES (gen_random_uuid(), 'claiming', '{}', 'active', now() - interval '8 days'),
+		       (gen_random_uuid(), 'idle', '{}', 'active', now() - interval '8 days')`)
+	claiming := e.str(`SELECT id::text FROM workers WHERE pool = 'claiming'`)
+	idle := e.str(`SELECT id::text FROM workers WHERE pool = 'idle'`)
+	sub, err := e.s.CreateRun(e.ctx, store.CreateRunInput{
+		WorkflowName: "retention", Input: []byte("{}"), SubmittedBy: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.conn.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(e.ctx) }()
+	// The FK holds a key-share lock on the worker and the UPDATE holds a task
+	// table write lock until commit. The janitor must finish while both are held.
+	const claim = `UPDATE tasks SET status = 'running', claimed_by = $1 WHERE id = $2`
+	if _, err := tx.Exec(e.ctx, claim, claiming, sub.Task.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+	defer cancel()
+	result, err := e.s.PruneRetention(ctx)
+	if err != nil || result.Workers != 1 {
+		t.Fatalf("retention during claim = %+v, %v, want one idle worker deleted", result, err)
+	}
+	if err := tx.Commit(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.str(`SELECT pool FROM workers`); got != "claiming" {
+		t.Fatalf("kept worker = %s, want claiming", got)
+	}
+	// A claim that gets to the worker after retention commits must be rejected.
+	var pgErr *pgconn.PgError
+	if _, err := e.conn.Exec(e.ctx, claim, idle, sub.Task.ID); !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		t.Fatalf("claim referencing a pruned worker = %v, want a foreign key violation", err)
 	}
 }
