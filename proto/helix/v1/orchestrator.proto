@@ -49,11 +49,11 @@ message CheckpointRequest {
 message CheckpointResponse {}
 
 message ClaimTaskRequest {
-  string task_id        = 1;
-  int32  attempt_number = 2;
-  string worker_id      = 3;
+  optional string task_id        = 1;
+  optional int32  attempt_number = 2;
+  optional string worker_id      = 3;
 }
 message ClaimTaskResponse {
-  string disposition = 1; // granted | held | superseded
-  int32 lease_seconds = 2;
+  optional string disposition = 1; // granted | held | superseded
+  optional int32 lease_seconds = 2;
 }

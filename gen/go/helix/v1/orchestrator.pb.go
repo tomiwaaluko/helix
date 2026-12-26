@@ -440,9 +440,9 @@ func (*CheckpointResponse) Descriptor() ([]byte, []int) {
 
 type ClaimTaskRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
-	AttemptNumber int32                  `protobuf:"varint,2,opt,name=attempt_number,json=attemptNumber,proto3" json:"attempt_number,omitempty"`
-	WorkerId      string                 `protobuf:"bytes,3,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	TaskId        *string                `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3,oneof" json:"task_id,omitempty"`
+	AttemptNumber *int32                 `protobuf:"varint,2,opt,name=attempt_number,json=attemptNumber,proto3,oneof" json:"attempt_number,omitempty"`
+	WorkerId      *string                `protobuf:"bytes,3,opt,name=worker_id,json=workerId,proto3,oneof" json:"worker_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -478,30 +478,30 @@ func (*ClaimTaskRequest) Descriptor() ([]byte, []int) {
 }
 
 func (x *ClaimTaskRequest) GetTaskId() string {
-	if x != nil {
-		return x.TaskId
+	if x != nil && x.TaskId != nil {
+		return *x.TaskId
 	}
 	return ""
 }
 
 func (x *ClaimTaskRequest) GetAttemptNumber() int32 {
-	if x != nil {
-		return x.AttemptNumber
+	if x != nil && x.AttemptNumber != nil {
+		return *x.AttemptNumber
 	}
 	return 0
 }
 
 func (x *ClaimTaskRequest) GetWorkerId() string {
-	if x != nil {
-		return x.WorkerId
+	if x != nil && x.WorkerId != nil {
+		return *x.WorkerId
 	}
 	return ""
 }
 
 type ClaimTaskResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Disposition   string                 `protobuf:"bytes,1,opt,name=disposition,proto3" json:"disposition,omitempty"` // granted | held | superseded
-	LeaseSeconds  int32                  `protobuf:"varint,2,opt,name=lease_seconds,json=leaseSeconds,proto3" json:"lease_seconds,omitempty"`
+	Disposition   *string                `protobuf:"bytes,1,opt,name=disposition,proto3,oneof" json:"disposition,omitempty"` // granted | held | superseded
+	LeaseSeconds  *int32                 `protobuf:"varint,2,opt,name=lease_seconds,json=leaseSeconds,proto3,oneof" json:"lease_seconds,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -537,15 +537,15 @@ func (*ClaimTaskResponse) Descriptor() ([]byte, []int) {
 }
 
 func (x *ClaimTaskResponse) GetDisposition() string {
-	if x != nil {
-		return x.Disposition
+	if x != nil && x.Disposition != nil {
+		return *x.Disposition
 	}
 	return ""
 }
 
 func (x *ClaimTaskResponse) GetLeaseSeconds() int32 {
-	if x != nil {
-		return x.LeaseSeconds
+	if x != nil && x.LeaseSeconds != nil {
+		return *x.LeaseSeconds
 	}
 	return 0
 }
@@ -580,14 +580,21 @@ const file_helix_v1_orchestrator_proto_rawDesc = "" +
 	"\tworker_id\x18\x04 \x01(\tH\x00R\bworkerId\x88\x01\x01B\f\n" +
 	"\n" +
 	"_worker_id\"\x14\n" +
-	"\x12CheckpointResponse\"o\n" +
-	"\x10ClaimTaskRequest\x12\x17\n" +
-	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12%\n" +
-	"\x0eattempt_number\x18\x02 \x01(\x05R\rattemptNumber\x12\x1b\n" +
-	"\tworker_id\x18\x03 \x01(\tR\bworkerId\"Z\n" +
-	"\x11ClaimTaskResponse\x12 \n" +
-	"\vdisposition\x18\x01 \x01(\tR\vdisposition\x12#\n" +
-	"\rlease_seconds\x18\x02 \x01(\x05R\fleaseSeconds2\x8b\x03\n" +
+	"\x12CheckpointResponse\"\xab\x01\n" +
+	"\x10ClaimTaskRequest\x12\x1c\n" +
+	"\atask_id\x18\x01 \x01(\tH\x00R\x06taskId\x88\x01\x01\x12*\n" +
+	"\x0eattempt_number\x18\x02 \x01(\x05H\x01R\rattemptNumber\x88\x01\x01\x12 \n" +
+	"\tworker_id\x18\x03 \x01(\tH\x02R\bworkerId\x88\x01\x01B\n" +
+	"\n" +
+	"\b_task_idB\x11\n" +
+	"\x0f_attempt_numberB\f\n" +
+	"\n" +
+	"_worker_id\"\x86\x01\n" +
+	"\x11ClaimTaskResponse\x12%\n" +
+	"\vdisposition\x18\x01 \x01(\tH\x00R\vdisposition\x88\x01\x01\x12(\n" +
+	"\rlease_seconds\x18\x02 \x01(\x05H\x01R\fleaseSeconds\x88\x01\x01B\x0e\n" +
+	"\f_dispositionB\x10\n" +
+	"\x0e_lease_seconds2\x8b\x03\n" +
 	"\fOrchestrator\x12S\n" +
 	"\x0eRegisterWorker\x12\x1f.helix.v1.RegisterWorkerRequest\x1a .helix.v1.RegisterWorkerResponse\x12H\n" +
 	"\tHeartbeat\x12\x1a.helix.v1.HeartbeatRequest\x1a\x1b.helix.v1.HeartbeatResponse(\x010\x01\x12M\n" +
@@ -650,6 +657,8 @@ func file_helix_v1_orchestrator_proto_init() {
 	}
 	file_helix_v1_types_proto_init()
 	file_helix_v1_orchestrator_proto_msgTypes[6].OneofWrappers = []any{}
+	file_helix_v1_orchestrator_proto_msgTypes[8].OneofWrappers = []any{}
+	file_helix_v1_orchestrator_proto_msgTypes[9].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

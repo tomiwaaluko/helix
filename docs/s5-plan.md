@@ -139,12 +139,12 @@ Proto (additive; regenerate `gen/go/helix/v1` and `worker/helix/v1`):
 
 ```proto
 // types.proto
-message TaskRef { string task_id = 1; int32 attempt_number = 2; }
+message TaskRef { optional string task_id = 1; optional int32 attempt_number = 2; }
 
 // orchestrator.proto
 rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
-message ClaimTaskRequest  { string task_id = 1; int32 attempt_number = 2; string worker_id = 3; }
-message ClaimTaskResponse { string disposition = 1; /* granted|held|superseded */ int32 lease_seconds = 2; }
+message ClaimTaskRequest  { optional string task_id = 1; optional int32 attempt_number = 2; optional string worker_id = 3; }
+message ClaimTaskResponse { optional string disposition = 1; /* granted|held|superseded */ optional int32 lease_seconds = 2; }
 message HeartbeatRequest  { /* 1-3 unchanged */ repeated TaskRef in_flight_tasks = 4; }
 ```
 

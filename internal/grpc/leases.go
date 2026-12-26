@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
 	"github.com/tomiwaaluko/helix/internal/store"
@@ -41,7 +42,10 @@ func (s *Server) ClaimTask(ctx context.Context, req *helixv1.ClaimTaskRequest) (
 		s.logger.WarnContext(ctx, "ClaimTask failed", "task_id", ref.TaskID, "error", err)
 		return nil, status.Error(codes.Unavailable, "task claim failed")
 	}
-	return &helixv1.ClaimTaskResponse{Disposition: disposition, LeaseSeconds: store.TaskLeaseSeconds}, nil
+	return &helixv1.ClaimTaskResponse{
+		Disposition:  proto.String(disposition),
+		LeaseSeconds: proto.Int32(store.TaskLeaseSeconds),
+	}, nil
 }
 
 func (s *Server) renewTaskLeases(ctx context.Context, workerID string, tasks []*helixv1.TaskRef) error {

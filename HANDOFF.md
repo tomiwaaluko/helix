@@ -5,6 +5,63 @@
 
 ---
 
+## 2026-12-26 07:51 -05:00 — Antigravity → next session (PR #48 optional proto scalars)
+
+**Task plan position:** Fixed the open Codex review finding on PR #48 (`t3/task-leases-sweeper`
+from `ca7b042`, S5.2c task leases).
+
+**Shipped:**
+- Marked the seven new proto3 scalar fields `optional` while keeping field numbers and names:
+  `TaskRef.task_id`, `TaskRef.attempt_number` (`proto/helix/v1/types.proto`), and
+  `ClaimTaskRequest.{task_id,attempt_number,worker_id}`,
+  `ClaimTaskResponse.{disposition,lease_seconds}` (`proto/helix/v1/orchestrator.proto`).
+- Regenerated Go (`gen/go/helix/v1/{types,orchestrator}.pb.go`) and Python
+  (`worker/helix/v1/{types,orchestrator}_pb2.py`) stubs via `make proto` using the committed
+  toolchain versions (`protoc` 3.21.12, `protoc-gen-go` v1.36.11, `protoc-gen-go-grpc` 1.6.2,
+  `grpcio-tools` 1.81.1 / protobuf gencode 6.33.5) with zero version-only churn.
+- Updated `internal/grpc/leases.go` to construct `ClaimTaskResponse` with `proto.String` and
+  `proto.Int32` while preserving getter-based validation that rejects empty IDs and unset or
+  non-positive `attempt_number`.
+- Updated `internal/grpc/leases_test.go` to use `proto.String`/`proto.Int32` and added unit
+  coverage for unset fields on `ClaimTaskRequest` and `TaskRef` in `Heartbeat`.
+- Updated the `TaskRef`, `ClaimTaskRequest`, and `ClaimTaskResponse` snippets in `docs/s5-plan.md`.
+
+**Verification:**
+- `gofmt -l cmd internal gen` (empty), `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run --build-tags integration ./cmd/... ./internal/... ./gen/...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed across all packages.
+- Postgres 15 (`postgres:15`) integration suites (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 180s -v`): `cmd/orchestrator` and `internal/store` passed (with `TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck` skipped because `HELIX_TEST_NATS_URL` was unset); throwaway container removed.
+- Worker remote-engine tests (`tests/test_remote_engine_ack.py`, `test_remote_engine_auth.py`, `test_remote_engine_leases.py`, `test_remote_engine_otel.py`): 101 passed; `mypy helix/runtime/remote_engine.py` and `ruff check` on `helix/runtime/remote_engine.py`, `tests/test_remote_engine_ack.py`, `tests/test_remote_engine_leases.py` passed.
+
+**Next:** Re-run `@codex review` on PR #48 and await review/CI checks.
+
+**Open questions and gotchas:** None.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+ca7b042 Merge origin/master (PR #47 retention) into t3/task-leases-sweeper
+On branch t3/proto-optional-scalar-fields
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   docs/s5-plan.md
+	modified:   gen/go/helix/v1/orchestrator.pb.go
+	modified:   gen/go/helix/v1/types.pb.go
+	modified:   internal/grpc/leases.go
+	modified:   internal/grpc/leases_test.go
+	modified:   proto/helix/v1/orchestrator.proto
+	modified:   proto/helix/v1/types.proto
+	modified:   worker/helix/v1/orchestrator_pb2.py
+	modified:   worker/helix/v1/types_pb2.py
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+---
+
 ## 2026-12-26 07:41 -05:00 — Antigravity → next session (merge master into PR #48)
 
 **Task plan position:** Merged `origin/master` (`8fd79b2`, PR #47 S5.4a retention) into

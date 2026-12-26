@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
 	"github.com/tomiwaaluko/helix/internal/store"
@@ -24,6 +25,7 @@ func TestClaimTask(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		enabled     bool
+		req         *helixv1.ClaimTaskRequest
 		attempt     int32
 		disposition string
 		storeErr    error
@@ -34,6 +36,21 @@ func TestClaimTask(t *testing.T) {
 		{name: "held", enabled: true, attempt: 2, disposition: "held"},
 		{name: "superseded", enabled: true, attempt: 2, disposition: "superseded"},
 		{name: "invalid", enabled: true, wantCode: codes.InvalidArgument},
+		{
+			name: "unset attempt", enabled: true,
+			req:      &helixv1.ClaimTaskRequest{WorkerId: proto.String(leaseWorkerID), TaskId: proto.String(leaseTaskID)},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "unset worker_id", enabled: true,
+			req:      &helixv1.ClaimTaskRequest{TaskId: proto.String(leaseTaskID), AttemptNumber: proto.Int32(2)},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "unset task_id", enabled: true,
+			req:      &helixv1.ClaimTaskRequest{WorkerId: proto.String(leaseWorkerID), AttemptNumber: proto.Int32(2)},
+			wantCode: codes.InvalidArgument,
+		},
 		{name: "store unavailable", enabled: true, attempt: 2, storeErr: errors.New("down"), wantCode: codes.Unavailable},
 		{
 			name: "unregistered worker", enabled: true, attempt: 2,
@@ -52,9 +69,15 @@ func TestClaimTask(t *testing.T) {
 					return tc.disposition, tc.storeErr
 				},
 			}, tc.enabled)
-			response, err := client.ClaimTask(t.Context(), &helixv1.ClaimTaskRequest{
-				WorkerId: leaseWorkerID, TaskId: leaseTaskID, AttemptNumber: tc.attempt,
-			})
+			req := tc.req
+			if req == nil {
+				req = &helixv1.ClaimTaskRequest{
+					WorkerId:      proto.String(leaseWorkerID),
+					TaskId:        proto.String(leaseTaskID),
+					AttemptNumber: proto.Int32(tc.attempt),
+				}
+			}
+			response, err := client.ClaimTask(t.Context(), req)
 			if status.Code(err) != tc.wantCode {
 				t.Fatalf("ClaimTask: %v, want %s", err, tc.wantCode)
 			}
@@ -100,7 +123,7 @@ func TestHeartbeatRenewsOnlyWithLeasesEnabled(t *testing.T) {
 				t.Fatal(err)
 			}
 			// An old worker can still heartbeat without refs.
-			for _, refs := range [][]*helixv1.TaskRef{nil, {{TaskId: leaseTaskID, AttemptNumber: 2}}} {
+			for _, refs := range [][]*helixv1.TaskRef{nil, {{TaskId: proto.String(leaseTaskID), AttemptNumber: proto.Int32(2)}}} {
 				if err := stream.Send(&helixv1.HeartbeatRequest{WorkerId: leaseWorkerID, InFlightTasks: refs}); err != nil {
 					t.Fatal(err)
 				}
@@ -168,5 +191,41 @@ func TestHeartbeatStoreFailureStaysInternal(t *testing.T) {
 	}
 	if _, err := stream.Recv(); status.Code(err) != codes.Internal {
 		t.Fatalf("Recv: %v, want Internal", err)
+	}
+}
+
+func TestHeartbeatRejectsUnsetTaskRefFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ref  *helixv1.TaskRef
+	}{
+		{name: "unset task_id", ref: &helixv1.TaskRef{AttemptNumber: proto.Int32(1)}},
+		{name: "unset attempt_number", ref: &helixv1.TaskRef{TaskId: proto.String(leaseTaskID)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			client := startServerWithLeases(t, &testutil.MockStore{
+				RenewTaskLeasesFn: func(context.Context, string, []store.TaskRef) error {
+					called = true
+					return nil
+				},
+			}, true)
+			stream, err := client.Heartbeat(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.Send(&helixv1.HeartbeatRequest{
+				WorkerId:      leaseWorkerID,
+				InFlightTasks: []*helixv1.TaskRef{tc.ref},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stream.Recv(); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("Recv: %v, want InvalidArgument", err)
+			}
+			if called {
+				t.Error("invalid TaskRef reached RenewTaskLeases")
+			}
+		})
 	}
 }
