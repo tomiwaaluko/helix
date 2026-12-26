@@ -5,6 +5,31 @@
 
 ---
 
+## 2026-12-25 19:27 -0500 - Codex CLI to next session (S5 merge)
+
+The S5 plan merged in `40699dc` (#30). Brought it into #43 and kept both
+changelog and handoff entries. No runtime code changed in this merge.
+Next: CI and Codex on the updated #43, then land S5.4c ahead of S5.2a.
+
+```
+842e80c Record the S5.4c handoff
+On branch codex/s5-cleanup-merge
+You have unmerged paths.
+  (fix conflicts and run "git commit")
+  (use "git merge --abort" to abort the merge)
+
+Changes to be committed:
+	new file:   docs/s5-plan.md
+
+Unmerged paths:
+  (use "git add <file>..." to mark resolution)
+	both modified:   CHANGELOG.md
+	both modified:   HANDOFF.md
+
+```
+
+---
+
 ## 2026-12-25 19:19 -0500 — Codex CLI → next session (S5.4c)
 
 **Task plan position:** Implemented S5.4c from PR #30 on `origin/master` at `bdda564`.
@@ -33,6 +58,26 @@ nothing to commit, working tree clean
 ```
 
 ---
+
+## 2026-12-25 19:19 -0500 - Codex CLI to next session (S5 plan review)
+
+The maintainer approved #30 and requested implementation with Codex subagents.
+The plan specifies run-before-task sweeper locking, joins the trainer before
+releasing its slot, and uses committed task output for reconciliation. No runtime
+code changed. Next: recheck #30, land it, then land S5.4c and implement S5.2a.
+The OCI boot volume is remote. The sandbox still needs OCI configuration and launch approval.
+
+```
+ebac74b Merge remote-tracking branch 'origin/master' into codex/s5-plan-review
+On branch codex/s5-plan-review
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   docs/s5-plan.md
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
 
 ## 2026-12-25 18:51 -0500 ? Codex CLI ? next session (first tagged release)
 
