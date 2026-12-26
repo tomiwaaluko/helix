@@ -50,7 +50,7 @@ class FakeStore:
         reverse_columns: bool = False,
     ) -> None:
         self.migrations = (
-            migrations if migrations is not None else [[str(canonical.PG_VERSION), "f"]]
+            migrations if migrations is not None else [[str(canonical.PG_RESTORE_VERSION), "f"]]
         )
         self.tables, self.counts = tables, counts or {}
         self.ch_tables = list(ch_tables)
@@ -108,12 +108,18 @@ class FakeStore:
         return {"data": [{"one": 1}]}
 
 
-def seed(store: FakeStore, *, digest: str = DIGEST, now: datetime | None = None):
+def seed(
+    store: FakeStore,
+    *,
+    digest: str = DIGEST,
+    now: datetime | None = None,
+    migrations: Path = MIGRATIONS,
+):
     lines: list[str] = []
     rec = verify.Recorder(out=lines.append)
     stamp = now or datetime(2026, 12, 19, 22, 30, 15, 123456, tzinfo=UTC)
     code = verify.seed_pack(
-        store, rec, PACK, MIGRATIONS, digest, now=lambda: stamp, wait=lambda fn: fn()
+        store, rec, PACK, migrations, digest, now=lambda: stamp, wait=lambda fn: fn()
     )
     return code, lines, rec
 
@@ -169,8 +175,8 @@ def test_the_mount_must_equal_the_staged_digest_before_any_datastore_call():
 # ── the gate ──
 
 
-def gate_refuses(store: FakeStore, needle: str) -> None:
-    code, _, rec = seed(store)
+def gate_refuses(store: FakeStore, needle: str, *, migrations: Path = MIGRATIONS) -> None:
+    code, _, rec = seed(store, migrations=migrations)
     assert code == 1, "the gate must stop the restore"
     assert store.ch_inserts == [] and store.pg_files == [], "nothing may be written"
     assert "ch_ddl" not in store.log, "not even the schema is applied to a stale target"
@@ -178,16 +184,22 @@ def gate_refuses(store: FakeStore, needle: str) -> None:
     assert needle in detail, detail
 
 
-def test_migrations_wrong_version():
-    gate_refuses(FakeStore(migrations=[["202606160002", "f"]]), "version")
+@pytest.mark.parametrize("version", [canonical.PG_VERSION, canonical.PG_RESTORE_VERSION + 1])
+def test_migrations_wrong_version(version):
+    gate_refuses(FakeStore(migrations=[[str(version), "f"]]), "version")
+
+
+def test_unreviewed_bundled_migration_fails_before_any_write(tmp_path):
+    (tmp_path / f"{canonical.PG_RESTORE_VERSION + 1}_unreviewed.up.sql").touch()
+    gate_refuses(FakeStore(), "not the latest migration", migrations=tmp_path)
 
 
 def test_migrations_dirty():
-    gate_refuses(FakeStore(migrations=[[str(canonical.PG_VERSION), "t"]]), "dirty")
+    gate_refuses(FakeStore(migrations=[[str(canonical.PG_RESTORE_VERSION), "t"]]), "dirty")
 
 
 def test_migrations_two_rows():
-    rows = [[str(canonical.PG_VERSION), "f"], [str(canonical.PG_VERSION - 1), "f"]]
+    rows = [[str(canonical.PG_RESTORE_VERSION), "f"], [str(canonical.PG_VERSION), "f"]]
     gate_refuses(FakeStore(migrations=rows), "2 rows")
 
 

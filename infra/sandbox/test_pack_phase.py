@@ -38,6 +38,8 @@ def simulate(anchor: datetime = ANCHOR) -> tuple[dict, dict]:
     try:
         pg = {t: copy.deepcopy(rows) for t, rows in EXPECT["pg"].items()}
         ch = {t: copy.deepcopy(rows) for t, rows in EXPECT["ch"].items()}
+        for run in pg["runs"]:
+            run["idempotency_key"] = None
         for rows, cols, fmt in (
             (pg, canonical.PG_TIME_COLUMNS, pg_ts),
             (ch, canonical.CH_TIME_COLUMNS, ch_ts),
@@ -60,6 +62,15 @@ def test_a_perfect_restore_passes_with_one_anchor():
     pg, ch = simulate()
     errors, anchor = compare(pg, ch)
     assert errors == [] and anchor == ANCHOR
+
+
+def test_restored_runs_require_a_present_null_idempotency_key():
+    pg, ch = simulate()
+    run = pg["runs"][0]
+    del run["idempotency_key"]
+    assert compare(pg, ch)[0] == [f"runs: row {(run['id'],)} differs in ['idempotency_key']"]
+    run["idempotency_key"] = "unexpected-submission"
+    assert compare(pg, ch)[0] == [f"runs: row {(run['id'],)} differs in ['idempotency_key']"]
 
 
 def test_every_table_the_pack_writes_is_compared():
@@ -381,7 +392,7 @@ def test_the_phase_passes_on_a_perfect_restore():
     assert len(rec.records) == 6
 
 
-def test_the_six_tables_the_pack_never_writes_are_rechecked_empty():
+def test_the_tables_the_pack_never_writes_are_rechecked_empty():
     live = good_live()
     ctx, rec = make_ctx(live, FakeClient(run_output()))
     verify.phase_pack(ctx)
@@ -403,7 +414,9 @@ def test_the_six_tables_the_pack_never_writes_are_rechecked_empty():
 
 
 def test_an_untouched_table_that_cannot_be_read_back_fails():
-    assert packverify.untouched_problems({}) and len(packverify.untouched_problems({})) == 6
+    assert packverify.untouched_problems({}) == [
+        f"{table} could not be read back" for table in canonical.PG_UNTOUCHED_TABLES
+    ]
     zero = {t: 0 for t in canonical.PG_APP_TABLES if t not in canonical.PG_PACK_TABLES}
     assert packverify.untouched_problems(zero) == []
     assert packverify.untouched_problems({**zero, "datasets": 2}) == ["datasets holds 2 rows"]

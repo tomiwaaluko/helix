@@ -25,6 +25,35 @@
 
 ## Local sandbox
 
+### An additive Postgres migration blocked the pinned pack restore
+
+- **Date / session:** 2026-12-25, Codex (S5.2b)
+- **Symptom:** The daemon-free schema checks and the first-write gate rejected
+  `demo-v1` after the outbox migration. Once the gate passed, the live comparison
+  flagged the new `runs.idempotency_key` column on every restored run.
+- **Root cause:** The verifier used the pack's original insert schema version as
+  the exact target migration version. The live verifier reads every column, and
+  the pinned comparison data predates the new nullable column.
+- **Fix:** Keep the original schema version in the pinned pack and explicitly
+  review `202612240001` as a compatible restore target. Require one clean migration
+  row at that exact version, an empty outbox before and after restore, and an
+  explicit SQL NULL idempotency key on each restored run. The pack bytes and
+  commit pin stay fixed.
+- **Guard:** Tests refuse stale, newer, dirty and unreviewed migration versions
+  before any write, check the target table set against migrations and reject
+  populated untouched tables or missing and non-null idempotency keys after restore.
+
+### The sandbox netless shell tests require Unix host tools
+
+- **Date / session:** 2026-12-26, Codex (PR #45)
+- **Symptom:** Four `test_packenv.py` cases failed on Windows with
+  `dirname is needed by the script`.
+- **Root cause:** Windows reports a `bash` executable, but the tests also need
+  Unix `dirname`, executable bits and a POSIX `PATH`.
+- **Fix:** Run these tests in the Linux Python 3.12 container using a read-only
+  sandbox mount. All 20 `test_packenv.py` cases passed there.
+- **Guard:** The hosted sandbox rehearsal runs the suite on Linux.
+
 ### The hourly canary has no answer for a pack deployment (open: needs a decision)
 
 - **Date / session:** 2026-12-25, Claude Code (follow-ups to PR #36)
