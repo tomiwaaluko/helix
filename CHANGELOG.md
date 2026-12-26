@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Finetune checkpoints advance both job statuses together and record the training configuration before fitting. Completion preserves it when the result omits it or supplies `null` (S5 §5).
+- Finetune checkpoints commit with both job updates. A delayed training checkpoint can fill an empty config without rewinding job status, and embedding jobs expose only the stock worker's training hyperparameters (S5 §5).
 
 - The orchestrator retries overdue finetune and embedding job updates from committed task results after a failed inline finalization (S5.2a).
 

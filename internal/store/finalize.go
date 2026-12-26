@@ -103,8 +103,8 @@ func planFinalization(outputJSON []byte, taskStatus string) (p finalization, ok 
 		return finalization{}, false, fmt.Errorf("finetune store: marshal embedding metrics: %w", err)
 	}
 
-	if p.typed && len(p.out.Config) > 0 && !isJSONNull(p.out.Config) {
-		p.embeddingConfig = p.out.Config
+	if p.typed {
+		p.embeddingConfig = trainingConfig(p.out.Config)
 	}
 	return p, true, nil
 }
@@ -134,10 +134,9 @@ func isJSONNull(raw json.RawMessage) bool { return bytes.Equal(bytes.TrimSpace(r
 // metrics and the promotion flag. It is recorded whenever it can be read, even from an output
 // that is otherwise unusable.
 //
-// The metrics fields (config, gate, paired, deltas) are opaque on purpose: any valid JSON value is
-// stored as the worker sent it and the store does not check its shape. The fields it does use are
-// validated: counts must be integers in 0..maxIntegerColumn, recalls must be numbers (float64),
-// strings must be strings.
+// The gate, paired and deltas metrics are opaque JSON. The config is filtered separately
+// when planning the embedding job write. Counts must be integers in 0..maxIntegerColumn,
+// recalls must be numbers (float64), and strings must be strings.
 func (p *finalization) parseOutput(outputJSON []byte) string {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(outputJSON, &fields); err != nil {

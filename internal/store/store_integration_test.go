@@ -210,8 +210,8 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 	}
 
 	for _, phase := range []string{"mining", "training", "evaluating"} {
-		if err := ejs.UpdateEmbeddingJobPhase(ctx, task.ID, phase, nil); err != nil {
-			t.Fatalf("UpdateEmbeddingJobPhase(%q): %v", phase, err)
+		if err := s.UpsertCheckpoint(ctx, task.ID, 1, []byte(fmt.Sprintf(`{"phase":%q}`, phase))); err != nil {
+			t.Fatalf("UpsertCheckpoint(%q): %v", phase, err)
 		}
 		if got := status(); got != phase {
 			t.Fatalf("status after phase %q = %q", phase, got)
@@ -231,8 +231,8 @@ func TestEmbeddingJob_PhaseAndOutcome(t *testing.T) {
 	if err := s.CancelRun(ctx, run.ID); err != nil {
 		t.Fatalf("CancelRun: %v", err)
 	}
-	if err := ejs.UpdateEmbeddingJobPhase(ctx, task.ID, "mining", nil); err != nil {
-		t.Fatalf("UpdateEmbeddingJobPhase after cancel: %v", err)
+	if err := s.UpsertCheckpoint(ctx, task.ID, 1, []byte(`{"phase":"mining"}`)); err != nil {
+		t.Fatalf("UpsertCheckpoint after cancel: %v", err)
 	}
 	if got := status(); got != "archived" {
 		t.Fatalf("status after late phase = %q, want archived", got)

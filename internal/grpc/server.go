@@ -3,7 +3,6 @@ package grpcserver
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"log/slog"
 	"time"
@@ -24,20 +23,13 @@ type finetuneJobCompleter interface {
 	FinalizeFinetuneJob(ctx context.Context, taskID string) error
 }
 
-// embeddingJobFinalizer is a narrow interface for projecting the phase a checkpoint reports.
-// The embedding job's outcome is written by finetuneJobCompleter, together with the finetune job.
-type embeddingJobFinalizer interface {
-	UpdateEmbeddingJobPhase(ctx context.Context, taskID, phase string, configJSON json.RawMessage) error
-}
-
 // Server implements helixv1.OrchestratorServer.
 type Server struct {
 	helixv1.UnimplementedOrchestratorServer
 
-	store         store.Store
-	logger        *slog.Logger
-	finetuneJobs  finetuneJobCompleter  // optional; nil → no-op
-	embeddingJobs embeddingJobFinalizer // optional; nil → no-op
+	store        store.Store
+	logger       *slog.Logger
+	finetuneJobs finetuneJobCompleter // optional; nil → no-op
 }
 
 // NewServer returns a new Server backed by the given store and dispatch client.
@@ -54,13 +46,6 @@ func NewServer(s store.Store, _ dispatch.Publisher, log *slog.Logger) *Server {
 // jobs linked to a task when it completes via CompleteTask.
 func (s *Server) WithFinetuneJobs(fj finetuneJobCompleter) *Server {
 	s.finetuneJobs = fj
-	return s
-}
-
-// WithEmbeddingJobs wires an optional EmbeddingJobStore for updating the embedding job phase
-// from Checkpoint.
-func (s *Server) WithEmbeddingJobs(ej embeddingJobFinalizer) *Server {
-	s.embeddingJobs = ej
 	return s
 }
 
@@ -136,10 +121,6 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 // finalizeTimeout bounds the job finalization that follows an accepted completion.
 const finalizeTimeout = 10 * time.Second
 
-// checkpointPhases are the embedding_jobs statuses a checkpoint may set. Terminal statuses are
-// written only by completion and cancellation.
-var checkpointPhases = map[string]bool{"mining": true, "training": true, "evaluating": true}
-
 // CompleteTask records the outcome of a task attempt.
 func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequest) (*helixv1.CompleteTaskResponse, error) {
 	r := req.GetResult()
@@ -195,10 +176,8 @@ func (s *Server) CompleteTask(ctx context.Context, req *helixv1.CompleteTaskRequ
 	return &helixv1.CompleteTaskResponse{Disposition: disposition}, nil
 }
 
-// Checkpoint stores an in-progress task's state for crash recovery and, for
-// finetune_job tasks, updates the linked job phases (best-effort). A checkpoint for a
-// task or run that is already terminal (a late one after a cancel) is acknowledged with the same
-// empty response and ignored by the store, so the worker contract is unchanged.
+// Checkpoint stores an in-progress task's state and linked finetune job progress together.
+// A checkpoint for a terminal task or run is acknowledged and ignored by the store.
 func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest) (*helixv1.CheckpointResponse, error) {
 	err := s.store.UpsertCheckpoint(ctx, req.GetTaskId(), int(req.GetAttemptNumber()), req.GetState())
 	if err != nil {
@@ -208,23 +187,6 @@ func (s *Server) Checkpoint(ctx context.Context, req *helixv1.CheckpointRequest)
 			"error", err,
 		)
 		return nil, status.Errorf(codes.Internal, "upsert checkpoint: %v", err)
-	}
-
-	// Best-effort: project a recognized phase and its optional training config.
-	if s.embeddingJobs != nil && len(req.GetState()) > 0 {
-		var phasePayload struct {
-			Phase  string          `json:"phase"`
-			Config json.RawMessage `json:"config"`
-		}
-		if jsonErr := json.Unmarshal(req.GetState(), &phasePayload); jsonErr == nil && checkpointPhases[phasePayload.Phase] {
-			if phErr := s.embeddingJobs.UpdateEmbeddingJobPhase(ctx, req.GetTaskId(), phasePayload.Phase, phasePayload.Config); phErr != nil {
-				s.logger.WarnContext(ctx, "UpdateEmbeddingJobPhase failed (non-fatal)",
-					"task_id", req.GetTaskId(),
-					"phase", phasePayload.Phase,
-					"error", phErr,
-				)
-			}
-		}
 	}
 
 	s.logger.DebugContext(ctx, "checkpoint stored",

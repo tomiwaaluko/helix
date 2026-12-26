@@ -375,8 +375,7 @@ func TestPlanFinalization_OtherFieldsAreReadFromTheirExactKeysToo(t *testing.T) 
 	}
 }
 
-// config, gate, paired and deltas are opaque on purpose: any valid JSON value is stored as the
-// worker sent it. Their shape is not checked, so a wrong-shaped one is not a malformed output.
+// gate, paired and deltas are opaque JSON. An unusable config does not invalidate the result.
 func TestPlanFinalization_MetricsFieldsAreOpaqueJSON(t *testing.T) {
 	out := `{"outcome":"promoted","gate":false,"paired":5,"deltas":{},"config":[1,2],"reason":"r"}`
 	p, _, err := planFinalization([]byte(out), "succeeded")
@@ -390,12 +389,33 @@ func TestPlanFinalization_MetricsFieldsAreOpaqueJSON(t *testing.T) {
 	if got := decode(t, p.embeddingMetrics); !reflect.DeepEqual(got, want) {
 		t.Errorf("metrics\n got %s\nwant %v", p.embeddingMetrics, want)
 	}
-	if string(p.embeddingConfig) != `[1,2]` {
-		t.Errorf("embeddingConfig = %s, want the worker's [1,2] unchanged", p.embeddingConfig)
+	if p.embeddingConfig != nil {
+		t.Errorf("embeddingConfig = %s, want nil to preserve the stored config", p.embeddingConfig)
 	}
 
 	p, _, _ = planFinalization([]byte(`{"outcome":"archived","config":null,"gate":null}`), "succeeded")
 	if p.embeddingConfig != nil {
 		t.Errorf("a null config became %s, want nil to preserve the stored config", p.embeddingConfig)
+	}
+}
+
+func TestTrainingConfig_FiltersWrongTypesAndUnknownFields(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"lr":0.00002,"batch_size":4,"epochs":3,"loss":"info_nce","negatives_per_query":4,"warmup_ratio":0.1,"seed":0}`,
+			`{"batch_size":4,"epochs":3,"loss":"info_nce","lr":0.00002,"negatives_per_query":4,"seed":0,"warmup_ratio":0.1}`},
+		{`{"batch_size":{"api_token":"test"},"lr":"test","seed":null,"epochs":1.5,"loss":"test","Batch_Size":8,"api_token":"test","warmup_ratio":0}`,
+			`{"warmup_ratio":0}`},
+		{`{"lr":1e1000000,"batch_size":9223372036854775808}`, ""},
+		{`{"lr":0e-1000000}`, `{"lr":0}`},
+		{`{"api_token":"test"}`, ""},
+		{`[1,2]`, ""},
+		{`null`, ""},
+		{`{}`, ""},
+		{`{`, ""},
+		{"", ""},
+	} {
+		if got := string(trainingConfig([]byte(tc.raw))); got != tc.want {
+			t.Errorf("trainingConfig(%s) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }

@@ -155,9 +155,6 @@ func main() {
 	grpcSrv := grpc.NewServer(grpcOpts...)
 	grpcHandler := grpcserver.NewServer(metrics.InstrumentStore(pg, reg), publisher, log)
 	grpcHandler = grpcHandler.WithFinetuneJobs(fjs)
-	if ejs != nil {
-		grpcHandler = grpcHandler.WithEmbeddingJobs(ejs)
-	}
 	helixv1.RegisterOrchestratorServer(grpcSrv, grpcHandler)
 
 	// Start HTTP server

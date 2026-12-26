@@ -809,11 +809,11 @@
 ### Late phase checkpoints rolled back visible finetune progress
 
 - **Date / session:** 2026-12-26, Codex
-- **Symptom:** An earlier checkpoint could replace a later embedding phase while the linked finetune job still showed `pending`. Finalization without a config wrote `{}`.
-- **Root cause:** The gRPC handler filtered phase names, but the store accepted any new status for an active embedding job and did not update the finetune job. The training checkpoint carried only a phase name.
-- **Fix:** `UpdateEmbeddingJobPhase` checks both jobs' progress and projects the phase and training config in one transaction. Finalization keeps the stored config unless supplied with a non-null value.
-- **Guard:** The Postgres checkpoint and finalization tests cover delayed phases, older rows, rollback, and config retention after completion, failure and cancellation.
-- **Watch for:** A job showing an earlier phase after evaluation started, or a lost `config` after training.
+- **Symptom:** Earlier checkpoints could replace a later embedding phase while the linked finetune job still showed `pending`. After adding a forward-only guard, a delayed training checkpoint could lose its config. Cancellation could also leave a raw training checkpoint with an empty job config.
+- **Root cause:** Checkpoint storage and phase projection used separate transactions. The forward-only guard also controlled config writes, and the projection copied caller JSON into a public job field.
+- **Fix:** `UpsertCheckpoint` commits task state and both job updates together. A late training checkpoint only fills an empty config on active jobs. Config writes and reads use the stock worker's field allowlist.
+- **Guard:** Postgres tests cover queued cancellation in both orders, projection rollback, delayed training, legacy rows and config filtering on checkpoint and completion.
+- **Watch for:** A job showing an earlier phase after evaluation started, missing config after training, or unexpected keys in embedding job config.
 
 ### An S3 resolver test dialed a real MinIO when the shell exported `S3_ENDPOINT`
 

@@ -258,7 +258,7 @@ func (s *postgresStore) ListRuns(ctx context.Context, status string) ([]Run, err
 }
 
 // Lock order for every transaction that changes run state: the run row, then its task rows, then
-// finetune_jobs, then embedding_jobs. CancelRun, CompleteTask and UpdateEmbeddingJobPhase all
+// finetune_jobs, then embedding_jobs. CancelRun, CompleteTask and UpsertCheckpoint all
 // follow it. A transaction that locks a task before its run deadlocks against a concurrent cancel,
 // which is how CompleteTask used to behave.
 const (
@@ -508,17 +508,29 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 	return "accepted", nil
 }
 
-// UpsertCheckpoint stores or replaces a task's checkpoint state while the task and its run are
-// live. For a terminal task or run it does nothing and returns nil, so a checkpoint that was
-// queued behind a cancel cannot rewrite the state or timestamp the last live checkpoint left.
+// UpsertCheckpoint saves a live task's state and projects linked job progress in one transaction.
+// For a terminal task or run it does nothing and returns nil.
 func (s *postgresStore) UpsertCheckpoint(ctx context.Context, taskID string, attemptNumber int, state []byte) error {
+	var payload struct {
+		Phase  string          `json:"phase"`
+		Config json.RawMessage `json:"config"`
+	}
+	var phase string
+	var config json.RawMessage
+	if json.Unmarshal(state, &payload) == nil {
+		phase = payload.Phase
+		if phase == "training" {
+			config = trainingConfig(payload.Config)
+		}
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("store: begin checkpoint tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }() // no-op once committed
 
-	_, live, err := lockRunAndTask(ctx, tx, taskID)
+	runID, live, err := lockRunAndTask(ctx, tx, taskID)
 	if err != nil {
 		return fmt.Errorf("store: checkpoint for attempt %d: %w", attemptNumber, err)
 	}
@@ -533,6 +545,9 @@ func (s *postgresStore) UpsertCheckpoint(ctx context.Context, taskID string, att
 		taskID, state,
 	); err != nil {
 		return fmt.Errorf("store: upsert checkpoint for task %q attempt %d: %w", taskID, attemptNumber, err)
+	}
+	if err = projectFinetuneCheckpoint(ctx, tx, runID, phase, config); err != nil {
+		return err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return fmt.Errorf("store: commit checkpoint tx: %w", err)
