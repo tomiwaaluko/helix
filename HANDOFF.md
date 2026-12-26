@@ -5,6 +5,38 @@
 
 ---
 
+## 2026-12-26 11:05 -05:00 — Codex CLI → next session (PR #51 review fixes)
+
+**Task plan position:** S5.4b review fixes are complete on the PR branch, based on `28158df`.
+
+**Shipped:** Startup gates both `HELIX_TASKS` limits on lease enforcement and clears existing
+limits in `off` or `claim`. The forced-expiry test requires a dedicated disposable broker.
+Startup errors identify the cap setting, the upgrade docs cover quota checks and mixed-replica
+behavior, the sandbox honors its run env file, and the redelivery fixture reuses existing streams.
+
+**Verification:** `gofmt`, `go vet`, Go unit and integration suites, Ruff, and all seven worker
+redelivery tests passed. A live enforce-to-off restart retained dispatches above the former cap.
+Helm lint, rendering, NATS permissions with Compose and rendered Helm credentials, and sandbox
+static and Compose precedence checks passed. Sandbox pytest had 1,026 passes and 28 skips on
+Windows. The four Unix shell tests that failed there passed in Linux Python 3.12.
+
+**Next:** Review the updated PR and its hosted checks. Follow the Helm upgrade steps when
+rolling out stream limits.
+
+**Open questions and gotchas:** A Kubernetes rollout and the live demo-pack rehearsal were
+outside local verification. The last successful startup sets the shared stream limits, so use
+the same mode and cap on all orchestrator replicas.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+c3f62f7 Gate task stream limits on lease enforcement
+HEAD detached from 28158df
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-26 10:42 -05:00 — Codex CLI → next session (S5.4b task stream limits)
 
 **Task plan position:** S5.4b is implemented on `t3/s5-4b-stream-limits`, based on the S5.3
