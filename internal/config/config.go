@@ -11,14 +11,15 @@ import (
 
 // Config holds all runtime configuration for the orchestrator.
 type Config struct {
-	DatabaseURL   string
-	NATSURL       string
-	BindAddr      string
-	GRPCPort      int
-	HTTPPort      int
-	APIToken      string
-	ClickHouseURL string // optional; enables GET /api/v1/runs/{id}/trace when set
-	MetricsAddr   string // Prometheus listen address; "off" disables
+	DatabaseURL      string
+	NATSURL          string
+	BindAddr         string
+	GRPCPort         int
+	HTTPPort         int
+	APIToken         string
+	ClickHouseURL    string // optional; enables GET /api/v1/runs/{id}/trace when set
+	MetricsAddr      string // Prometheus listen address; "off" disables
+	RetentionEnabled bool   // The Postgres janitor is disabled on the read-only sandbox.
 
 	GRPCToken           string // shared worker token; empty disables gRPC auth (loopback only)
 	GRPCTLSCertFile     string // optional; set together with GRPCTLSKeyFile
@@ -48,16 +49,26 @@ func (c Config) BindsLoopback() bool {
 //   - HELIX_GRPC_TLS_CERT_FILE, HELIX_GRPC_TLS_KEY_FILE (optional; set both or neither)
 //   - HELIX_GRPC_MAX_RECV_MSG_BYTES (default: 4194304)
 //   - CLICKHOUSE_URL (optional)
+//   - HELIX_RETENTION_ENABLED (default: true)
 func Load() (Config, error) {
 	cfg := Config{
-		DatabaseURL: envOrDefault("DATABASE_URL", "postgres://helix:helix@localhost:5432/helix?sslmode=disable"),
-		NATSURL:     envOrDefault("NATS_URL", "nats://localhost:4222"),
-		BindAddr:    envOrDefault("BIND_ADDR", "127.0.0.1"),
-		GRPCPort:    50051,
-		HTTPPort:    8080,
-		MetricsAddr: envOrDefault("HELIX_METRICS_ADDR", "127.0.0.1:9464"),
+		DatabaseURL:      envOrDefault("DATABASE_URL", "postgres://helix:helix@localhost:5432/helix?sslmode=disable"),
+		NATSURL:          envOrDefault("NATS_URL", "nats://localhost:4222"),
+		BindAddr:         envOrDefault("BIND_ADDR", "127.0.0.1"),
+		GRPCPort:         50051,
+		HTTPPort:         8080,
+		MetricsAddr:      envOrDefault("HELIX_METRICS_ADDR", "127.0.0.1:9464"),
+		RetentionEnabled: true,
 
 		GRPCMaxRecvMsgBytes: 4 << 20,
+	}
+
+	if raw := os.Getenv("HELIX_RETENTION_ENABLED"); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: invalid HELIX_RETENTION_ENABLED: %w", err)
+		}
+		cfg.RetentionEnabled = enabled
 	}
 
 	if raw := os.Getenv("GRPC_PORT"); raw != "" {

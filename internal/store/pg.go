@@ -16,7 +16,8 @@ import (
 
 // postgresStore implements Store against a Postgres database via pgxpool.
 type postgresStore struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	retention retentionLimits
 }
 
 // NewPostgresStore creates a new Postgres-backed Store using the given connection URL.
@@ -29,7 +30,7 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (Store, error) {
 		pool.Close()
 		return nil, fmt.Errorf("store: failed to ping postgres: %w", err)
 	}
-	return &postgresStore{pool: pool}, nil
+	return &postgresStore{pool: pool, retention: retentionLimits{retentionTableBudget, retentionPassDeadline}}, nil
 }
 
 // queryer is the slice of pgxpool.Pool and pgx.Tx that the shared helpers need.

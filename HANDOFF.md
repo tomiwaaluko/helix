@@ -5,6 +5,165 @@
 
 ---
 
+## 2026-12-26 07:14 -05:00 — Devin → next session (PR #47 retention budgets)
+
+**Task plan position:** The budget half of the Codex P1 on `internal/store/retention.go`
+is fixed on `s5-4a-retention` (PR #47). The index half waits for PR #48.
+
+**Shipped:** Checkpoints, `task_outbox` and workers each get their own 30 s budget per
+retention pass, checked between batches under a 2-minute pass deadline. A table that
+stops at its budget after a full batch sets `CheckpointsBacklog`, `OutboxBacklog` or
+`WorkersBacklog` on `RetentionResult`, and the orchestrator logs a warning.
+`TestPruneRetentionGivesEachTableItsOwnBudget` covers it. No migration.
+
+**Verification:** Go unit tests, `golangci-lint` (also with the integration tag) and the
+Postgres 15 store and orchestrator integration suites passed. The new test failed with
+one shared deadline: the pass ended in `context deadline exceeded` with no outbox row
+and no worker deleted. Not run: `make lint`, the Python and web suites (no change there).
+
+**Next:** Codex review on the new head, merge #47, then #48. After both are on master,
+add a migration numbered above `202612240002` with indexes for the
+`checkpoints.updated_at` and `task_outbox.published_at` scans.
+
+**Open questions and gotchas:**
+- Do not add that migration to #47. #48 carries `202612240002`, and a higher-numbered
+  migration merged first makes golang-migrate skip it on existing databases.
+- Checkpoint throughput per pass is unchanged until the indexes land (`ISSUES.md`,
+  janitor backlog). One statement that outlasts the pass deadline still ends the pass.
+- `internal/store/export_test.go` holds `SetRetentionLimits`, the test hook for the budgets.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+21b8811 Leave operator-changed span lifecycle rules alone (S5.4a)
+On branch t3/retention-independent-budgets
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   cmd/orchestrator/main.go
+	modified:   docs/architecture.md
+	modified:   internal/store/pg.go
+	modified:   internal/store/retention.go
+	modified:   internal/store/retention_integration_test.go
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	internal/store/export_test.go
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
+## 2026-12-26 07:00 -05:00 — Claude Code → next session (PR #47 re-review fix)
+
+**Task plan position:** One blocker from the re-review of `823df7f` fixed on `s5-4a-retention`.
+
+**Shipped:** Lifecycle setup no longer adds a 90-day rule beside a Helix rule an operator
+lengthened or disabled. `check-span-lifecycle.sh` covers both and failed before the fix.
+Doc corrections for the tagging rationale, worker locking and `REMOVE TTL`.
+
+**Next:** CI and Codex review on the new head, then merge. Then PR #48.
+
+**Open:** Janitor backlog (see `ISSUES.md`). Worker pruning stays off once #48 adds
+`claimed_by` without a foreign key.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+823df7f (PR head)
+M ISSUES.md, infra/helm/README.md, infra/helm/ci/check-span-lifecycle.sh, infra/helm/helix/files/span-lifecycle.sh
+```
+
+## 2026-12-26 06:19 -05:00 — Devin → next session (S5.4a review fixes, PR #47)
+
+**Task plan position:** S5.4a review findings fixed on PR #47 (`s5-4a-retention`), with
+`origin/master` at `a0826c4` merged in. S5.2c (PR #48) is still a separate slice.
+
+**Shipped:**
+- MinIO: one lifecycle rule that needs the key prefix `2` and the span tag. Setup replaces
+  the old tag-only rule and makes no lifecycle write when the rule is in place. Helm and
+  Compose share `infra/helm/helix/files/span-lifecycle.sh`.
+- ClickHouse: collector startup adds the 90-day TTL only where a table has none. The
+  upgrade guide (`infra/helm/README.md`, "S5.4a retention upgrade") says what is deleted
+  and when, and gives the operator catch-up, one daily partition per command.
+- Postgres: worker pruning uses `FOR UPDATE SKIP LOCKED` and rechecks before deleting.
+  With `tasks.claimed_by` present and no validated, immediate FK to `workers(id)`, it
+  deletes no worker, sets `RetentionResult.WorkersSkipped` and the orchestrator warns.
+
+**Verification:** On the pinned MinIO images, `infra/helm/ci/check-span-lifecycle.sh`
+passed: the tagged dated blob got an expiration header, the tagged artifact and the
+untagged blob got none, the operator rule survived and a second setup wrote nothing.
+The same check failed against the old tag-only script. ClickHouse 24.3 kept a 180-day
+TTL across two startups and deleted the 120-day-old row only when the catch-up ran. An
+ordinary merge of two pre-upgrade parts also deleted their expired rows, which the guide
+now states. Go unit tests, Go lint (also with the integration tag), the Postgres 15 store
+and orchestrator integration suites and the ClickHouse integration suite passed. The
+sandbox suite passed 1051 tests and 34 static checks. The ClickHouse migrations still
+apply through the sandbox statement splitter and pass its TTL check.
+
+**Next:** Hosted checks and the Codex review on PR #47. `helm lint` and the full
+`sandbox-rehearse` ran only in CI.
+
+**Open questions and gotchas:**
+- PR #48 adds `tasks.claimed_by` with no foreign key. Once both PRs are on master, worker
+  pruning is off until a migration adds a validated, immediate FK to `workers(id)`. That
+  migration should index `claimed_by`, because every worker delete checks the column. If
+  terminal tasks keep `claimed_by`, their workers are never pruned.
+- Two sandbox TLS tests in `test_verify.py` fail on local Python 3.14 (the known test CA
+  issue). The local Python 3.12 has no pytest. `make lint` was not run. Worker and
+  dashboard code did not change, so their suites were not run.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+d378df4 Document the retention upgrade and its limits
+On branch t3/fix-retention-review-findings-2
+nothing to commit, working tree clean
+```
+
+## 2026-12-26 05:14 -05:00 — Codex → next session (S5.4a retention)
+
+**Task plan position:** S5.4a implemented from `origin/master` at `2056c97` (PR #45).
+S5.2c remains a separate slice. S5.4a uses the existing Postgres schema.
+
+**Shipped:** ClickHouse applies 90-day TTLs to LLM calls and retrievals without a
+rollout mutation. Postgres prunes old checkpoints, published outbox history and
+unclaimed stale workers in batches of 1,000. The latest envelope of a live task
+stays available for lease recovery. Compose and Helm set up the tagged span-blob
+lifecycle. The sandbox verifies and removes TTLs on the fresh pack tables and
+disables Postgres cleanup. Its TCP readiness probe waits for Postgres to finish
+bootstrap.
+
+**Verification:** Go unit and integration suites, project Go lint, Ruff, dashboard
+lint/typecheck/128 tests, Helm lint and Compose render passed. Local ClickHouse
+expired 91-day-old telemetry and kept 89-day-old telemetry and 120-day-old eval
+evidence. Local MinIO verified the rule on repeated setup, the Redis/MinIO worker
+integration passed, and the current orchestrator exercised both settings of the
+janitor switch. The pinned restore matched all 426 rows with 112 main and five
+error-path checks passing. Sandbox static checks, the Windows-compatible sandbox
+suite and the Linux shell tests passed.
+
+**Next:** Review the PR and the hosted checks. Optional artifact pruning stays
+outside this slice.
+
+**Open questions and gotchas:** The worker suite passed 495 tests with four known
+Windows baseline cases deselected. Strict mypy reported the same four dependency
+typing errors on the branch and base. The live model-backed worker tests were
+outside the local check. The pinned pack's oldest telemetry was about 54 hours
+old at restore. Pack bytes and migration pins were preserved.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+6def2f5 Verify the retention batch limit and lock behavior
+On branch s5-4a-retention
+Your branch is ahead of 'origin/master' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
 ## 2026-12-26 04:38 -05:00 — Codex CLI → next session (PR #46)
 
 **Task plan position:** S5 §5 review fixes complete in `5d1a5b4`, based on PR #46 head `f82a354`.

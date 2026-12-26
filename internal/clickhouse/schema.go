@@ -4,12 +4,12 @@ package clickhouse
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
-// tablesDDL lists all CREATE TABLE IF NOT EXISTS statements in execution order.
-// SQL is copied verbatim from migrations/clickhouse/202606150001_initial_schema.sql.
+// tablesDDL mirrors the CREATE statements in the initial ClickHouse migration.
 var tablesDDL = []string{
 	`CREATE TABLE IF NOT EXISTS spans (
   trace_id        String,
@@ -86,11 +86,30 @@ PARTITION BY toYYYYMMDD(timestamp)
 ORDER BY (eval_id, example_id)`,
 }
 
-// RunDDL executes all table CREATE statements against the given connection.
+var retentionTables = []string{"llm_calls", "retrievals"}
+
+const retentionDDL = ` MODIFY TTL toStartOfDay(start_time) + INTERVAL 90 DAY
+SETTINGS materialize_ttl_after_modify = 0`
+
+// RunDDL creates the tables and applies additive schema changes to existing tables.
 func RunDDL(ctx context.Context, conn driver.Conn) error {
 	for _, ddl := range tablesDDL {
 		if err := conn.Exec(ctx, ddl); err != nil {
 			return fmt.Errorf("clickhouse DDL failed: %w", err)
+		}
+	}
+	for _, table := range retentionTables {
+		var create string
+		if err := conn.QueryRow(ctx, "SHOW CREATE TABLE "+table).Scan(&create); err != nil {
+			return fmt.Errorf("clickhouse: read %s DDL: %w", table, err)
+		}
+		// SHOW CREATE puts the table TTL on its own unindented line. Keep any
+		// operator policy already there, including a longer retention period.
+		if strings.Contains(create, "\nTTL ") {
+			continue
+		}
+		if err := conn.Exec(ctx, "ALTER TABLE "+table+retentionDDL); err != nil {
+			return fmt.Errorf("clickhouse: apply retention to %s: %w", table, err)
 		}
 	}
 	return nil

@@ -17,6 +17,7 @@ class FakeS3:
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], tuple[bytes, dict[str, str]]] = {}
         self.buckets: set[str] = set()
+        self.tags: dict[str, str] = {}
 
     def list_buckets(self) -> dict[str, Any]:
         return {"Buckets": [{"Name": b} for b in sorted(self.buckets)]}
@@ -25,9 +26,16 @@ class FakeS3:
         self.buckets.add(Bucket)
 
     def put_object(
-        self, *, Bucket: str, Key: str, Body: bytes, Metadata: dict[str, str] | None = None
+        self,
+        *,
+        Bucket: str,
+        Key: str,
+        Body: bytes,
+        Metadata: dict[str, str] | None = None,
+        Tagging: str = "",
     ) -> None:
         self.objects[(Bucket, Key)] = (Body, Metadata or {})
+        self.tags[Key] = Tagging
 
     def generate_presigned_url(self, op: str, *, Params: dict[str, str], ExpiresIn: int) -> str:
         return f"https://minio.local/{Params['Bucket']}/{Params['Key']}?op={op}&exp={ExpiresIn}"
@@ -55,6 +63,16 @@ async def test_put_writes_sha256_metadata() -> None:
     uri = await store.put(data, "span-1")
     _, meta = fake.objects[("helix-blobs", uri.split("helix-blobs/")[1])]
     assert meta["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+async def test_only_span_payloads_get_the_expiration_tag() -> None:
+    store, fake = _store()
+    await store.put(b"span", "span-1", now=datetime(2026, 6, 14, 9, 30, 0))
+    await store.put_artifact(b"artifact", "2b7b1bf8-8350-57ea-ab6b-518ddfaec130")
+    assert fake.tags == {
+        "2026/06/14/span-1.bin": "helix-retention=span-payload",
+        "artifacts/2b7b1bf8-8350-57ea-ab6b-518ddfaec130.tar.gz": "",
+    }
 
 
 def test_presign_get_returns_url_for_uri() -> None:

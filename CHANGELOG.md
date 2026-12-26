@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added 90-day retention for ClickHouse LLM calls, retrievals, and tagged dated span blobs, plus daily batched cleanup of old Postgres checkpoints, published outbox history, and idle worker records (S5.4a). Collector restarts preserve operator TTLs, and the upgrade guide documents what expires when and the partition-by-partition catch-up for older data. The MinIO lifecycle rule matches only tagged dated span keys, so model artifacts never expire. Worker cleanup takes row locks instead of a table lock and stays off on a lease schema until `tasks.claimed_by` has a foreign key to `workers`. Each Postgres table has its own cleanup time budget, and the orchestrator warns when one runs out with rows left. The pinned sandbox pack retains its full restore evidence.
+
 - Finetune checkpoints commit with both job updates. A delayed training checkpoint can fill an empty config without rewinding job status, and embedding jobs expose only the stock worker's training hyperparameters (S5 §5).
 - Run submissions return 400 for unroutable workflow names or keyed submitter names longer than 512 bytes. The outbox records invalid legacy pools without attempting a JetStream publish.
 

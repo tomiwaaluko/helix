@@ -54,6 +54,10 @@ func (m *MockStore) LastPendingOutboxID(context.Context) (int64, error) {
 	return 0, nil
 }
 
+func (m *MockStore) PruneRetention(context.Context) (store.RetentionResult, error) {
+	return store.RetentionResult{}, nil
+}
+
 func (m *MockStore) PublishNextOutbox(context.Context, int64, int64, store.PublishTask) (int64, error) {
 	return 0, nil
 }

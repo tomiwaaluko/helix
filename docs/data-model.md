@@ -520,6 +520,26 @@ Spans reference these blobs via the `prompt_uri` and `completion_uri` columns in
 
 Blobs are content-hashed; deduplication is opportunistic (identical prompts map to the same blob).
 
+## Data retention
+
+- ClickHouse expires `spans`, `llm_calls` and `retrievals` at the start of the UTC day
+  90 days after `start_time` by default. Background merges apply the TTL. The collector
+  keeps existing table TTLs and sets the LLM and retrieval defaults without rewriting old
+  parts. The [upgrade procedure](../infra/helm/README.md#s54a-retention-upgrade) covers catch-up.
+  `eval_events` has no TTL.
+- Postgres deletes checkpoints once both the checkpoint and the completion of its terminal
+  task's run are older than seven days. A published outbox row ages from `published_at`.
+  The latest envelope of a live task stays available for recovery, and unpublished envelopes
+  remain queued. Worker records age from their last heartbeat and are eligible after seven
+  days only if no task references them as its current owner. Once leases exist, worker pruning
+  requires a validated, immediate foreign key from `tasks.claimed_by` to `workers.id`. Without
+  it the janitor keeps every worker row and logs a warning on each pass.
+  `runs`, `tasks` and task attempt history are retained.
+- MinIO expires span blobs 90 days after upload when the key starts with `2`, the first
+  digit of the year in a dated span key, and the object has the
+  `helix-retention=span-payload` tag. Untagged blobs and everything under `artifacts/`
+  are outside the Helix rule.
+
 ## Migration policy
 
 - Migrations live in `migrations/` named `<YYYYMMDDHHMM>_<description>.up.sql`. The orchestrator applies them at startup with golang-migrate, whose file source silently ignores any other name; `cmd/orchestrator` `TestMigrationFilenames` enforces the convention.

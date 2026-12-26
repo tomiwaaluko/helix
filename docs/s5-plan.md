@@ -223,19 +223,28 @@ alias unchanged.
 
 ### S5.4a — data retention (ClickHouse schema + deletion policy)
 
-- ClickHouse: new `migrations/clickhouse/202612240001_retention.sql`, mirrored in `schema.go` as
-  idempotent `ALTER TABLE … MODIFY TTL toStartOfDay(start_time) + INTERVAL 90 DAY` for `llm_calls`
-  and `retrievals`, run with `materialize_ttl_after_modify = 0` so no rewrite mutation runs. 90 days
-  is well past the miner's default 14-day window (`__main__.py:526`). `eval_events` keeps no TTL (D7):
-  eval results back the thesis.
+Implemented. Postgres uses the existing schema and protects the latest outbox envelope for
+live tasks so S5.2c can recover them even after a long outage. The isolated demo pack verifies
+the production ClickHouse TTLs, then removes them before loading the pinned telemetry.
+
+- ClickHouse: `migrations/clickhouse/202612240001_retention.sql` defines the 90-day TTL for
+  `llm_calls` and `retrievals`. Collector startup adds it only when the table has no TTL and sets
+  `materialize_ttl_after_modify = 0`. Operators catch up older parts one daily partition at a
+  time using the [upgrade procedure](../infra/helm/README.md#s54a-retention-upgrade).
+  The default of 90 days covers the miner's default 14-day window. `eval_events` has no TTL (D7).
 - Postgres janitor (daily, one replica via `pg_try_advisory_lock`, batched `DELETE … LIMIT 1000`):
   `checkpoints` of terminal tasks older than 7 d; published `task_outbox` rows older than 7 d;
-  `workers` with no heartbeat for 7 d and no claimed task. `runs`/`tasks` kept (D7).
-- MinIO: span payloads expire at 90 d through a tag-filtered lifecycle rule (worker tags
-  `put` objects, `worker/helix/tools/blob.py:95-111`); `artifacts/` never expires by rule. Deleting
+  `workers` with no heartbeat for 7 d and no claimed task. The janitor row-locks candidates,
+  skips workers held by claims, and rechecks references before deletion. On the lease schema,
+  worker pruning requires an immediate FK from `tasks.claimed_by` to `workers.id`.
+  `runs`/`tasks` are kept (D7).
+- MinIO: span payloads expire at 90 d when their key starts with `2` (dated keys start with the
+  year) and their object tag is `helix-retention=span-payload`. The Compose and Helm jobs use the
+  same script. `artifacts/` is outside this rule. Deleting
   archived or failed artifacts after N days is optional (D7).
-- Rollout: order-free; a TTL can be lengthened later with another `MODIFY TTL`. Tests:
-  `schema.go` DDL test asserts the ALTERs; janitor integration test on seeded rows.
+- Rollout: see the upgrade procedure for ClickHouse catch-up and MinIO lifecycle updates. Tests
+  cover Postgres lock contention, ClickHouse restart and partition catch-up, and expiration
+  headers on the pinned MinIO image.
 
 ### S5.4b — `HELIX_TASKS` limits (event-bus config, not message shape)
 
