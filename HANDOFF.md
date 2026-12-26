@@ -5,6 +5,48 @@
 
 ---
 
+## 2026-12-26 05:14 -05:00 — Codex → next session (S5.4a retention)
+
+**Task plan position:** S5.4a implemented from `origin/master` at `2056c97` (PR #45).
+S5.2c remains a separate slice. S5.4a uses the existing Postgres schema.
+
+**Shipped:** ClickHouse applies 90-day TTLs to LLM calls and retrievals without a
+rollout mutation. Postgres prunes old checkpoints, published outbox history and
+unclaimed stale workers in batches of 1,000. The latest envelope of a live task
+stays available for lease recovery. Compose and Helm set up the tagged span-blob
+lifecycle. The sandbox verifies and removes TTLs on the fresh pack tables and
+disables Postgres cleanup. Its TCP readiness probe waits for Postgres to finish
+bootstrap.
+
+**Verification:** Go unit and integration suites, project Go lint, Ruff, dashboard
+lint/typecheck/128 tests, Helm lint and Compose render passed. Local ClickHouse
+expired 91-day-old telemetry and kept 89-day-old telemetry and 120-day-old eval
+evidence. Local MinIO verified the rule on repeated setup, the Redis/MinIO worker
+integration passed, and the current orchestrator exercised both settings of the
+janitor switch. The pinned restore matched all 426 rows with 112 main and five
+error-path checks passing. Sandbox static checks, the Windows-compatible sandbox
+suite and the Linux shell tests passed.
+
+**Next:** Review the PR and the hosted checks. Optional artifact pruning stays
+outside this slice.
+
+**Open questions and gotchas:** The worker suite passed 495 tests with four known
+Windows baseline cases deselected. Strict mypy reported the same four dependency
+typing errors on the branch and base. The live model-backed worker tests were
+outside the local check. The pinned pack's oldest telemetry was about 54 hours
+old at restore. Pack bytes and migration pins were preserved.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+6def2f5 Verify the retention batch limit and lock behavior
+On branch s5-4a-retention
+Your branch is ahead of 'origin/master' by 3 commits.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
 ## 2026-12-26 04:34 -05:00 — Codex → next session (PR #45 dispatch validation)
 
 **Task plan position:** Implemented and verified the two S5.2b review fixes.
