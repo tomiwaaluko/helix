@@ -25,6 +25,16 @@
 
 ## Local sandbox
 
+### A shell byte cap overrode the sandbox run env file
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** A launcher with `HELIX_TASKS_MAX_BYTES` set rendered that value even when
+  the sandbox run env file specified a different one.
+- **Root cause:** Compose prefers the inherited environment to `--env-file`, and the cap
+  was missing from the sandbox environment scrubber.
+- **Fix:** Drop the inherited cap along with the other Compose inputs.
+- **Guard:** `test_pinned_env_forces_one_endpoint_and_drops_overrides`.
+
 ### Inline Linux test scripts lost their quotes in Windows PowerShell
 
 - **Date / session:** 2026-12-26, Codex CLI (S5.4b)
@@ -581,6 +591,18 @@
 
 ## Task dispatch
 
+### Stream limits stranded tasks when lease enforcement was disabled
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** A live dispatch can expire or be evicted after its outbox row is published.
+  In `off` and `claim`, the task then has no path to redispatch from the outbox.
+- **Root cause:** Startup applied broker limits in every lease mode, while only `enforce`
+  starts the sweeper that recovers evicted dispatches.
+- **Fix:** Gate both limits on enforcement and clear previously applied limits otherwise.
+- **Guard:** `TestTaskStreamLimits` checks the three modes and reads retained dispatches after
+  a restart in `off`. The expiry recovery test uses a dedicated disposable broker because
+  forcing a short age limit on a shared broker would also expire unrelated messages.
+
 ### A `claim` replica accepted a result that an `enforce` replica had superseded
 
 - **Date / session:** 2026-12-26, Devin (review of PR #48)
@@ -672,6 +694,17 @@
   The JetStream integration test verifies relay recovery after a broker failure and a lost acknowledgment.
 
 ## Worker
+
+### Redelivery tests tried to recreate the orchestrator's stream
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #51)
+- **Symptom:** The worker NATS integration fixture failed with `stream name already in use
+  with a different configuration`.
+- **Root cause:** The real orchestrator created the stream with limits, and the fixture
+  tried to create it again using the broker defaults.
+- **Fix:** Look up the stream and create it only when NATS reports that it is missing.
+- **Guard:** `worker-nats-integration` runs the redelivery tests with an enforce-mode
+  orchestrator on the same broker.
 
 ### Promotion could pass a cancellation when the claim RPC was disabled
 
@@ -896,9 +929,9 @@
 - **Symptom:** On NATS 2.10, a publish larger than the stream byte cap got a publish ACK, then
   reading that sequence returned message not found. An in-place update from Limits to WorkQueue
   also failed with `stream configuration update can not change retention policy to/from workqueue`.
-- **Root cause:** `DiscardOld` evicts oldest messages to enforce `MaxBytes`, including the
-  newly accepted message if it cannot fit by itself. NATS 2.10 also forbids changing an existing
-  stream to or from WorkQueue retention.
+- **Root cause:** `DiscardOld` evicts oldest messages to enforce `MaxBytes`. A message that
+  cannot fit by itself can evict the entire backlog and then be evicted too. NATS 2.10 also
+  forbids changing an existing stream to or from WorkQueue retention.
 - **Fix:** S5.4b retains Limits and updates the stream in place. Size the cap for the largest
   stored dispatch and the expected backlog. The lease sweeper recovers evicted or expired
   deliveries through the outbox, subject to the task's budgets. Drain queued work from before

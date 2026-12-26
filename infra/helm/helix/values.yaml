@@ -25,7 +25,7 @@ orchestrator:
   grpcPort: 50051
   taskLeases: "off" # off, claim, enforce. See docs/api.md for rollout order.
   redispatchAfter: "15m"
-  tasksMaxBytes: "1073741824" # 1 GiB; oldest dispatches are evicted when full.
+  tasksMaxBytes: "1073741824" # 1 GiB in enforce mode; oldest dispatches are evicted when full.
   resources: {}
   # resources:
   #   requests:

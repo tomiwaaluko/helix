@@ -408,7 +408,7 @@ func TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck(t 
 		t.Skip("HELIX_TEST_NATS_URL not set")
 	}
 	e := newEnv(t)
-	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes)
+	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +435,7 @@ func TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck(t 
 
 	// Row 0 simulates a process dying after commit: the inline path is never called.
 	// Row 1 simulates a genuine failed publish. Row 2 reaches JetStream but loses its ack.
-	closedBroker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes)
+	closedBroker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}

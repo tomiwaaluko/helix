@@ -243,7 +243,7 @@ func TestTaskLeaseJetStreamDuplicateAndRecovery(t *testing.T) {
 	}
 	e := newEnv(t)
 	s := openLeaseStore(t, e, true)
-	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes)
+	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,17 +337,12 @@ func TestTaskLeaseJetStreamDuplicateAndRecovery(t *testing.T) {
 }
 
 func TestTaskLeaseRecoversExpiredJetStreamMessages(t *testing.T) {
-	url := os.Getenv("HELIX_TEST_NATS_URL")
+	// This test expires all messages in HELIX_TASKS. Require a dedicated broker
+	// so the test never shortens retention on the shared development stream.
+	url := os.Getenv("HELIX_TEST_NATS_EXPIRY_URL")
 	if url == "" {
-		t.Skip("HELIX_TEST_NATS_URL not set")
+		t.Skip("HELIX_TEST_NATS_EXPIRY_URL not set (requires a dedicated disposable broker)")
 	}
-	e := newEnv(t)
-	s := openLeaseStore(t, e, true)
-	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(broker.Close)
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
@@ -358,6 +353,21 @@ func TestTaskLeaseRecoversExpiredJetStreamMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	const stream = "HELIX_TASKS"
+	if _, err := js.StreamInfo(stream); !errors.Is(err, nats.ErrStreamNotFound) {
+		t.Fatalf("expected a dedicated broker with no %s stream, got %v", stream, err)
+	}
+	e := newEnv(t)
+	s := openLeaseStore(t, e, true)
+	broker, err := dispatch.NewClient(url, config.DefaultTasksMaxBytes, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		broker.Close()
+		if err := js.DeleteStream(stream); err != nil {
+			t.Error(err)
+		}
+	})
 	pool := e.app + "-expiration"
 	subject := "helix.tasks.dispatch." + pool
 	sub, err := js.PullSubscribe(subject, "", nats.BindStream(stream))
@@ -404,11 +414,6 @@ func TestTaskLeaseRecoversExpiredJetStreamMessages(t *testing.T) {
 	if _, err := js.UpdateStream(&short); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if _, err := js.UpdateStream(&original.Config); err != nil {
-			t.Error(err)
-		}
-	})
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		info, err := js.StreamInfo(stream, &nats.StreamInfoRequest{SubjectsFilter: subject})
 		if err != nil {

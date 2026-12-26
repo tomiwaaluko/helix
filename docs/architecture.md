@@ -99,10 +99,12 @@ JetStream `in_progress` keeps a delivery alive while the handler runs or reports
 
 In enforce mode, the orchestrator sweeper uses the outbox to dispatch a new attempt after expiry, subject to the workflow's execution budget. `finetune_job` has a single execution and becomes dead on lease expiry. Without task leases on the worker, or with a legacy or off-mode orchestrator, the worker uses its Redis delivery guard and acks `finetune_job` before execution to protect the artifact. Such a worker never calls the orchestrator before a handler runs.
 
-JetStream keeps dispatches for up to seven days and evicts the oldest when `HELIX_TASKS` reaches
-its byte cap. A live Postgres lease survives the loss of its broker message. In enforce mode, a
-task still ready after the redispatch interval gets a new delivery from the outbox, and a
-running task is eligible for recovery when its lease expires. [Task stream limits](api.md#task-stream-limits)
+In enforce mode, JetStream keeps dispatches for up to seven days and evicts the oldest when
+`HELIX_TASKS` reaches its byte cap. A live Postgres lease survives the loss of its broker
+message. A task still ready after the redispatch interval gets a new delivery from the outbox,
+and a running task is eligible for recovery when its lease expires. Startups in `off` or `claim`
+clear both limits. If replicas use different modes or caps, the last successful startup sets
+the limits for the shared stream. [Task stream limits](api.md#task-stream-limits)
 
 A failed report never re-runs the handler. `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `UNKNOWN`, `ABORTED` and `CANCELLED` retry without limit, with backoff capped at 30s; `UNAUTHENTICATED` and `PERMISSION_DENIED` do the same and pause fetching. The delivery stays in progress meanwhile, so an outage of any length uses no redelivery; each held result occupies one of the worker's concurrency slots. On `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED` the result is resent once as a small `failed` one. If that is rejected, or on any other code, the message is dropped and the task stays unfinished.
 

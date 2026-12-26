@@ -62,19 +62,24 @@ func main() {
 	}
 	log.Info("migrations applied")
 
-	pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL, cfg.TaskLeases == config.TaskLeasesEnforce)
+	enforceLeases := cfg.TaskLeases == config.TaskLeasesEnforce
+	pg, err := store.NewPostgresStore(ctx, cfg.DatabaseURL, enforceLeases)
 	if err != nil {
 		log.Error("postgres connect failed", "err", redact.URLError(err, cfg.DatabaseURL))
 		os.Exit(1)
 	}
 	defer pg.Close()
 
-	nc, err := dispatch.NewClient(cfg.NATSURL, cfg.TasksMaxBytes)
+	nc, err := dispatch.NewClient(cfg.NATSURL, cfg.TasksMaxBytes, enforceLeases)
 	if err != nil {
-		log.Error("nats connect failed", "err", err)
+		log.Error("nats initialization failed", "err", err)
 		os.Exit(1)
 	}
 	defer nc.Close()
+	if !enforceLeases {
+		log.Info("HELIX_TASKS age and byte limits disabled because evicted deliveries require lease enforcement for recovery",
+			"lease_mode", cfg.TaskLeases)
+	}
 
 	reg := metrics.NewRegistry()
 	metrics.RegisterQueue(reg, nc, log)
@@ -203,7 +208,7 @@ func main() {
 	leaseSweepDone := make(chan struct{})
 	go func() {
 		defer close(leaseSweepDone)
-		if cfg.TaskLeases == config.TaskLeasesEnforce {
+		if enforceLeases {
 			sweepTaskLeases(ctx, pg.NewTaskLeaseSweeper(cfg.RedispatchAfter), log)
 		}
 	}()

@@ -55,7 +55,7 @@ func expectViolation(t *testing.T, errs chan error, what string) {
 
 func TestKind_OrchestratorDispatches(t *testing.T) {
 	url := kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL")
-	c, err := NewClient(url, config.DefaultTasksMaxBytes)
+	c, err := NewClient(url, config.DefaultTasksMaxBytes, true)
 	if err != nil {
 		t.Fatalf("orchestrator NewClient (ensures HELIX_TASKS): %v", err)
 	}
@@ -66,7 +66,7 @@ func TestKind_OrchestratorDispatches(t *testing.T) {
 	}
 	// A different limit exercises STREAM.UPDATE, which an idempotent create never calls.
 	const newLimit = config.DefaultTasksMaxBytes + 1
-	restarted, err := NewClient(url, newLimit)
+	restarted, err := NewClient(url, newLimit, true)
 	if err != nil {
 		t.Fatalf("orchestrator update stream: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestKind_OrchestratorDispatches(t *testing.T) {
 
 // The orchestrator's queue metrics list the consumers, so its permissions must allow that.
 func TestKind_OrchestratorReadsQueueStats(t *testing.T) {
-	c, err := NewClient(kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"), config.DefaultTasksMaxBytes)
+	c, err := NewClient(kindEnv(t, "KIND_NATS_ORCHESTRATOR_URL"), config.DefaultTasksMaxBytes, true)
 	if err != nil {
 		t.Fatalf("orchestrator NewClient: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestKind_WorkerCannotDispatchOrManageStreams(t *testing.T) {
 		t.Fatalf("publish update: %v", err)
 	}
 	expectViolation(t, errs, "worker updating the task stream")
-	if _, err := NewClient(url, config.DefaultTasksMaxBytes); err == nil {
+	if _, err := NewClient(url, config.DefaultTasksMaxBytes, true); err == nil {
 		t.Fatal("worker credentials could create/update the HELIX_TASKS stream")
 	}
 }

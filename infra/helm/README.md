@@ -339,10 +339,20 @@ Read this before you run `helm upgrade` on a release installed before this chang
    limit applies to existing messages, and the byte cap can evict messages as soon as the first
    new replica starts. Choose `orchestrator.tasksMaxBytes` to fit the largest stored dispatch
    and the expected backlog. The default is `1073741824` bytes (1 GiB).
-3. Upgrade the orchestrators with the same cap on all replicas. Startup creates the stream
-   when absent and updates the existing Limits stream in place. The scoped orchestrator user
-   already has permission to update `HELIX_TASKS`. The stream's durable consumers keep their
-   positions, and rolling back the binary leaves the applied limits in force on the broker.
+3. Before starting the upgrade, check the NATS server's `max_file_store` and the account's
+   JetStream file-store limit. Use the broker's `/jsz` endpoint and `nats account info` with
+   credentials for the account. Ensure the cap fits both quotas, with room for other streams,
+   and verify free space on the JetStream volume. The chart's default NATS PVC is 5 GiB, and
+   dev Compose uses a named volume on the Docker filesystem. Both use NATS's automatic
+   file-store sizing, and their bundled credentials have no separate account quota. A quota
+   rejection prevents orchestrator startup and the error identifies `HELIX_TASKS_MAX_BYTES`.
+   [NATS JetStream sizing](https://docs.nats.io/learn/deployment/sizing-and-resources)
+4. Upgrade the orchestrators with the same lease mode and cap on all replicas. Startup creates
+   the stream when absent and updates the existing Limits stream in place. The scoped
+   orchestrator user can update `HELIX_TASKS`, and durable consumers keep their positions.
+   With mixed modes or caps, the last successful startup determines the shared settings.
+   Starting this release in `off` (the default) or `claim` removes both limits. When downgrading
+   to a release that does not reconcile limits, clear them first if enforcement will be disabled.
 
 At capacity, JetStream accepts publishes and evicts the oldest messages. An oversized dispatch
 can be accepted and immediately evicted as well. In enforce mode, the sweeper uses Postgres to
@@ -350,9 +360,9 @@ recover eligible tasks whose broker messages expire or are evicted. Sustained pr
 exhaust the redispatch budget and fail a run with `never_claimed`.
 [Task stream limits](../../docs/api.md#task-stream-limits)
 
-`make orchestrator` and the sandbox Compose service take the same override through
-`HELIX_TASKS_MAX_BYTES`. The dev Compose stack supplies the scoped NATS credentials used by
-the host-run orchestrator.
+`make orchestrator` accepts the same override through `HELIX_TASKS_MAX_BYTES`. The sandbox
+reads that variable from its run env file. The dev Compose stack supplies the scoped NATS
+credentials used by the host-run orchestrator.
 
 ### Upgrading from the `research` worker pool
 
@@ -477,7 +487,7 @@ kubectl delete pvc -n helix -l app.kubernetes.io/instance=helix
 | `orchestrator.replicaCount` | `1` | Orchestrator pod count |
 | `orchestrator.taskLeases` | `off` | Use `claim` then `enforce` in the [task lease rollout](../../docs/api.md#task-lease-rollout). |
 | `orchestrator.redispatchAfter` | `15m` | Age before the sweeper republishes a delivery that remains ready. |
-| `orchestrator.tasksMaxBytes` | `1073741824` | Positive byte cap across all pools in `HELIX_TASKS`. The oldest messages are evicted at capacity. |
+| `orchestrator.tasksMaxBytes` | `1073741824` | Positive byte cap across all pools in `HELIX_TASKS` in enforce mode. The oldest messages are evicted at capacity. |
 | `worker.taskLeases` | `false` | Both worker pools claim a task lease before running a task. Step 2 of the rollout. |
 | `worker.replicaCount` | `1` | Research worker pod count |
 | `worker.finetune.replicaCount` | `1` | Finetune worker pod count |

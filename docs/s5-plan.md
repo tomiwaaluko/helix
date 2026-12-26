@@ -268,13 +268,18 @@ the production ClickHouse TTLs, then removes them before loading the pinned tele
 
 ### S5.4b — `HELIX_TASKS` limits (event-bus config, not message shape)
 
-Orchestrator startup creates the stream or applies different limits with `UpdateStream`:
-`Retention=Limits`, `MaxAge=7d`, `MaxBytes=$HELIX_TASKS_MAX_BYTES` (default 1 GiB),
-`Discard=Old`, `Duplicates=2m`, `Storage=File`, `Replicas=1`. The NATS 2.10 integration test
-checks the config on creation and restart, stream identity, retention of acked and pending
-messages within the new limits, the existing durable's ACK position and eviction at capacity.
-The Postgres and NATS integration test ages out live deliveries and verifies lease and outbox
-recovery. Enable S5.2c enforcement before rolling out limits to an existing deployment.
+Orchestrator startup creates the stream or updates it in place with `Retention=Limits`,
+`Discard=Old`, `Duplicates=2m`, `Storage=File`, and `Replicas=1`. With
+`HELIX_TASK_LEASES=enforce`, startup sets `MaxAge=7d` and `MaxBytes=$HELIX_TASKS_MAX_BYTES`
+(default 1 GiB). In `off` (the default) and `claim`, startup clears both limits because
+those modes cannot recover evicted deliveries. When replicas disagree on mode or cap, the
+last successful startup determines the shared stream settings. Complete the S5.2c lease rollout
+before enabling limits on an existing deployment.
+
+The NATS 2.10 integration test checks all modes, stream identity, retention of acked and pending
+messages, durable ACK position, eviction at capacity, and retention after switching back to
+`off`. The Postgres and NATS recovery test ages out live deliveries on a dedicated disposable
+broker (`HELIX_TEST_NATS_EXPIRY_URL`) and verifies lease and outbox recovery.
 See the [stream upgrade procedure](../infra/helm/README.md#s54b-task-stream-upgrade).
 
 ### S5.4c — remove `SubscribeCompletions` (no sign-off needed)

@@ -38,8 +38,8 @@ type Client struct {
 }
 
 // NewClient connects to NATS, obtains a JetStream context, and ensures the
-// HELIX_TASKS stream has the configured limits.
-func NewClient(natsURL string, maxBytes int64) (*Client, error) {
+// HELIX_TASKS stream applies limits only when lease enforcement can recover evicted deliveries.
+func NewClient(natsURL string, maxBytes int64, enforceLeases bool) (*Client, error) {
 	conn, err := nats.Connect(natsURL, connectOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("dispatch: connect to NATS: %w", redact.URLError(err, natsURL))
@@ -55,12 +55,15 @@ func NewClient(natsURL string, maxBytes int64) (*Client, error) {
 		Name:       streamName,
 		Subjects:   []string{streamSubjects},
 		Retention:  nats.LimitsPolicy,
-		MaxAge:     7 * 24 * time.Hour,
-		MaxBytes:   maxBytes,
+		MaxBytes:   -1,
 		Discard:    nats.DiscardOld,
 		Duplicates: 2 * time.Minute,
 		Storage:    nats.FileStorage,
 		Replicas:   1,
+	}
+	if enforceLeases {
+		cfg.MaxAge = 7 * 24 * time.Hour
+		cfg.MaxBytes = maxBytes
 	}
 	// Create is idempotent for a matching stream. Update different limits in place
 	// so the existing stream and durable consumers keep their positions.
@@ -70,6 +73,9 @@ func NewClient(natsURL string, maxBytes int64) (*Client, error) {
 	}
 	if err != nil {
 		conn.Close()
+		if enforceLeases {
+			return nil, fmt.Errorf("dispatch: configure stream %q with HELIX_TASKS_MAX_BYTES=%d: %w", streamName, maxBytes, err)
+		}
 		return nil, fmt.Errorf("dispatch: configure stream %q: %w", streamName, err)
 	}
 

@@ -52,7 +52,7 @@ func (c Config) BindsLoopback() bool {
 // Environment variables:
 //   - DATABASE_URL  (default: postgres://helix:helix@localhost:5432/helix?sslmode=disable)
 //   - NATS_URL      (default: nats://localhost:4222)
-//   - HELIX_TASKS_MAX_BYTES (default: 1073741824; positive integer bytes)
+//   - HELIX_TASKS_MAX_BYTES (default: 1073741824; positive integer bytes, applied in enforce mode)
 //   - BIND_ADDR     (default: 127.0.0.1; Helm sets 0.0.0.0 for in-cluster Service access)
 //   - GRPC_PORT     (default: 50051)
 //   - HTTP_PORT     (default: 8080)

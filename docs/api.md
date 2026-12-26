@@ -113,10 +113,12 @@ then fails any linked finetune and embedding jobs still in flight.
 
 #### Task stream limits
 
-`HELIX_TASKS` uses Limits retention with a seven-day maximum age, a 1 GiB default byte cap,
-oldest-first eviction, file storage, one replica and a two-minute publish deduplication window.
-Set `HELIX_TASKS_MAX_BYTES` on the orchestrator to a positive integer in bytes. Every replica
-uses it on startup to create or update the same stream. Keep the value consistent across replicas.
+`HELIX_TASKS` uses Limits retention, oldest-first eviction, file storage, one replica, and a
+two-minute publish deduplication window. With `HELIX_TASK_LEASES=enforce`, orchestrator startup
+sets a seven-day maximum age and a 1 GiB default byte cap. Set `HELIX_TASKS_MAX_BYTES` to a
+positive integer in bytes to change the cap. In `off` (the default) and `claim`, startup removes
+both limits because recovery of evicted dispatches requires enforcement. Keep the mode and cap
+consistent across replicas. The last successful startup determines the shared stream settings.
 
 Either limit can remove an undelivered or unacknowledged message. JetStream can acknowledge a
 publish and immediately evict the message if it alone exceeds the cap. Size the cap
