@@ -540,6 +540,31 @@
 
 ## Task dispatch
 
+### Dotted workflow names can leave committed tasks unroutable
+
+- **Date / session:** 2026-12-26, Codex (S5.2b)
+- **Symptom:** Submitting `batch.daily` returned 201, but the root task stayed ready while the relay retried dispatch.
+- **Root cause:** Run submissions use the workflow name as the pool. The JetStream filter
+  `helix.tasks.dispatch.*` matches exactly one token after the prefix, so a dotted pool has no matching stream.
+- **Fix:** The runs handler returns 400 for names that cannot be one subject token, and the shared
+  outbox enqueue validates both submission paths. Legacy invalid rows stay pending with a specific
+  `last_error` and a relay warning carrying the outbox ID. The relay skips the broker call and can
+  continue to later rows.
+- **Guard:** HTTP tests cover invalid tokens. A Postgres integration test verifies the failure
+  record and delivery of the next valid row.
+- **Watch for:** Check `task_outbox.last_error` for `dispatch pool must be a single NATS subject token`.
+
+### A long submitter can exceed the keyed submission index limit
+
+- **Date / session:** 2026-12-26, Codex (S5.2b)
+- **Symptom:** A keyed run submission with a long, incompressible `submitted_by` returned 500.
+- **Root cause:** The partial B-tree index stores the submitter and key together. A large submitter
+  can exceed the index tuple limit.
+- **Fix:** The runs handler limits `submitted_by` to 512 bytes when the request includes a nonempty
+  key. The shared key limit is 255 bytes.
+- **Guard:** A Postgres integration test covers the 512-byte boundary, a 5,000-byte submitter with
+  and without a key, and the key limit on both submission routes.
+
 ### Retrying the oldest outbox rows can starve later tasks
 
 - **Date / session:** 2026-12-25, Codex (S5.2b)

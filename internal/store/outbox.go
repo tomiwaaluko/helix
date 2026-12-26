@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
@@ -25,7 +28,19 @@ type OutboxStore interface {
 	PublishNextOutbox(ctx context.Context, afterID, throughID int64, publish PublishTask) (int64, error)
 }
 
+var errInvalidDispatchPool = errors.New("dispatch pool must be a single NATS subject token")
+
+// ValidDispatchPool reports whether a pool fits the HELIX_TASKS stream's single-token wildcard.
+func ValidDispatchPool(pool string) bool {
+	return pool != "" && utf8.ValidString(pool) && strings.IndexFunc(pool, func(r rune) bool {
+		return r == '.' || r == '*' || r == '>' || unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
+}
+
 func enqueueRootTask(ctx context.Context, tx pgx.Tx, workflow string, run Run, task Task, deadline time.Duration) (int64, error) {
+	if !ValidDispatchPool(workflow) {
+		return 0, errInvalidDispatchPool
+	}
 	env := &helixv1.TaskEnvelope{
 		TaskId:          task.ID,
 		RunId:           run.ID,
@@ -99,7 +114,11 @@ func (s *postgresStore) publishOutboxRow(ctx context.Context, afterID, throughID
 	}
 
 	var env helixv1.TaskEnvelope
-	publishErr := proto.Unmarshal(data, &env)
+	// Report legacy invalid pools through the normal failure path without contacting JetStream.
+	publishErr := errInvalidDispatchPool
+	if ValidDispatchPool(pool) {
+		publishErr = proto.Unmarshal(data, &env)
+	}
 	if publishErr == nil {
 		publishCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 		publishErr = publish(publishCtx, pool, taskID+":"+strconv.Itoa(attempt), &env)

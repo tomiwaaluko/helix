@@ -4,6 +4,8 @@ package store_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +52,59 @@ func submissionID(t *testing.T, w *httptest.ResponseRecorder) string {
 		t.Fatalf("submission response = %s, decode error = %v", w.Body, err)
 	}
 	return body.ID
+}
+
+func TestSubmissionOutbox_KeyedSubmitterByteLimit(t *testing.T) {
+	e := newEnv(t)
+	h := api.NewHandler(e.s, &testutil.MockPublisher{}, slog.New(slog.NewTextHandler(io.Discard, nil)), "integration-token").Router()
+	// Use an incompressible value large enough to exceed the B-tree index tuple limit.
+	raw := make([]byte, 3750)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	longSubmitter := base64.StdEncoding.EncodeToString(raw)
+	for _, tc := range []struct {
+		name, submitter, key string
+		want                 int
+	}{
+		{"large keyed", longSubmitter, "retry", http.StatusBadRequest},
+		{"oversized UTF-8 keyed", strings.Repeat("é", 256) + "a", "retry", http.StatusBadRequest},
+		{"512-byte keyed", strings.Repeat("é", 256), strings.Repeat("k", 255), http.StatusCreated},
+		{"large unkeyed", longSubmitter, "", http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"workflow_name":"batch","submitted_by":%q}`, tc.submitter)
+			w := postSubmission(h, "runs", tc.key, body)
+			if w.Code != tc.want {
+				t.Fatalf("POST = %d %s, want %d", w.Code, w.Body, tc.want)
+			}
+			if tc.want == http.StatusBadRequest {
+				if !strings.Contains(w.Body.String(), "submitted_by") || !strings.Contains(w.Body.String(), "512 bytes") {
+					t.Fatalf("400 response does not explain the limit: %s", w.Body)
+				}
+			} else if got := e.str(`SELECT submitted_by FROM runs WHERE id = $1`, submissionID(t, w)); got != tc.submitter {
+				t.Fatal("stored submitted_by differs from the request")
+			}
+		})
+	}
+	if got := e.count(`SELECT count(*) FROM task_outbox`); got != 2 {
+		t.Fatalf("outbox rows = %d, want 2", got)
+	}
+}
+
+func TestSubmissionOutbox_IdempotencyKeyByteLimit(t *testing.T) {
+	e := newEnv(t)
+	h := api.NewHandler(e.s, &testutil.MockPublisher{}, slog.New(slog.NewTextHandler(io.Discard, nil)), "integration-token").
+		WithFinetuneJobs(e.fjs).Router()
+	for route, body := range map[string]string{"runs": runBody, "finetune-jobs": finetuneBody} {
+		w := postSubmission(h, route, strings.Repeat("é", 128), body)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "255 bytes") {
+			t.Errorf("%s POST = %d %s, want 400 explaining the key limit", route, w.Code, w.Body)
+		}
+	}
+	if got := e.count(`SELECT count(*) FROM task_outbox`); got != 0 {
+		t.Fatalf("outbox rows = %d, want 0", got)
+	}
 }
 
 func TestSubmissionOutbox_ConcurrentFinetuneReplayUsesOneCanarySlot(t *testing.T) {
@@ -291,6 +346,47 @@ func TestSubmissionOutbox_RelayRetriesFailedRowWithoutBlockingLaterRows(t *testi
 	}
 }
 
+func TestSubmissionOutbox_UnroutablePoolIsRecordedWithoutCallingPublisher(t *testing.T) {
+	e := newEnv(t)
+	_, legacy := e.newRun()
+	_, healthy := e.newRun()
+	e.exec(`UPDATE task_outbox SET pool = 'batch.daily' WHERE task_id = $1`, legacy.ID)
+	throughID, err := e.s.LastPendingOutboxID(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var published []string
+	publish := func(_ context.Context, _, _ string, env *helixv1.TaskEnvelope) error {
+		published = append(published, env.GetTaskId())
+		return nil
+	}
+	id, err := e.s.PublishNextOutbox(e.ctx, 0, throughID, publish)
+	if id == 0 || err == nil || !strings.Contains(err.Error(), "single NATS subject token") {
+		t.Fatalf("legacy dispatch = %d, %v, want a subject validation failure", id, err)
+	}
+	if n := e.count(`SELECT count(*) FROM task_outbox WHERE id = $1 AND published_at IS NULL
+		AND last_error LIKE '%single NATS subject token%' AND publish_attempts = 1`, id); n != 1 {
+		t.Fatal("outbox did not retain the legacy row with its failure reason")
+	}
+	if next, err := e.s.PublishNextOutbox(e.ctx, id, throughID, publish); next != throughID || err != nil {
+		t.Fatalf("healthy dispatch = %d, %v", next, err)
+	}
+	if len(published) != 1 || published[0] != healthy.ID {
+		t.Fatalf("publisher calls = %v, want only the healthy task %s", published, healthy.ID)
+	}
+}
+
+func TestSubmissionOutbox_RejectsInvalidPoolFromStoreCaller(t *testing.T) {
+	e := newEnv(t)
+	_, err := e.s.CreateRun(e.ctx, store.CreateRunInput{WorkflowName: "batch.daily", Input: []byte(`{}`)})
+	if err == nil || !strings.Contains(err.Error(), "single NATS subject token") {
+		t.Fatalf("CreateRun = %v, want a subject validation failure", err)
+	}
+	if n := e.count(`SELECT count(*) FROM runs`); n != 0 {
+		t.Fatalf("runs = %d, want 0 after rejection", n)
+	}
+}
+
 func startOutboxRelay(t *testing.T, e *env, publisher dispatch.Publisher) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(e.ctx)
@@ -326,7 +422,7 @@ func TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck(t 
 		t.Fatal(err)
 	}
 	// Unique pool isolates this test's messages from other integration runs.
-	pool := e.app
+	pool := e.app + "-Daily"
 	var subs []store.RunSubmission
 	for range 3 {
 		sub, err := e.s.CreateRun(e.ctx, store.CreateRunInput{WorkflowName: pool, Input: []byte(`{"test":true}`)})

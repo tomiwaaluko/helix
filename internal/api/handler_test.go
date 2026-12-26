@@ -299,6 +299,37 @@ func TestCreateRun_MissingWorkflowName_Returns400(t *testing.T) {
 	}
 }
 
+func TestCreateRun_InvalidDispatchPool_Returns400(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"dot", `{"workflow_name":"batch.daily"}`},
+		{"space", `{"workflow_name":"batch daily"}`},
+		{"unicode space", `{"workflow_name":"batch\u00a0daily"}`},
+		{"tab", `{"workflow_name":"batch\tdaily"}`},
+		{"single-token wildcard", `{"workflow_name":"batch*"}`},
+		{"multi-token wildcard", `{"workflow_name":">"}`},
+		{"control character", `{"workflow_name":"batch\u007fdaily"}`},
+		{"NUL", `{"workflow_name":"batch\u0000daily"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHandler(&testutil.MockStore{
+				CreateRunFn: func(context.Context, store.CreateRunInput) (store.RunSubmission, error) {
+					t.Error("invalid workflow reached the store")
+					return store.RunSubmission{}, nil
+				},
+			}, &testutil.MockPublisher{})
+			r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/runs", strings.NewReader(tc.body)))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "workflow_name") {
+				t.Fatalf("POST = %d %s, want 400 naming workflow_name", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 func TestCreateRun_InvalidJSON_Returns400(t *testing.T) {
 	h := newHandler(&testutil.MockStore{}, &testutil.MockPublisher{})
 	r := authed(httptest.NewRequest(http.MethodPost, "/api/v1/runs", strings.NewReader("not-json")))

@@ -297,6 +297,12 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workflow_name is required"})
 		return
 	}
+	if !store.ValidDispatchPool(body.WorkflowName) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "workflow_name must be a single NATS subject token without dots, whitespace, wildcards (* or >), or control characters",
+		})
+		return
+	}
 
 	inputBytes := []byte(body.Input)
 	if len(inputBytes) == 0 {
@@ -305,6 +311,11 @@ func (h *Handler) createRun(w http.ResponseWriter, r *http.Request) {
 
 	key, ok := readSubmissionKey(w, r)
 	if !ok {
+		return
+	}
+	// Only keyed runs put submitted_by in the partial unique index.
+	if key != "" && len(body.SubmittedBy) > 512 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "submitted_by must be at most 512 bytes when using Idempotency-Key"})
 		return
 	}
 	sub, err := h.store.CreateRun(r.Context(), store.CreateRunInput{

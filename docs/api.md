@@ -107,6 +107,10 @@ pending dispatches in the background. A failed inline publish still returns `201
 JetStream deduplicates attempts to publish the same task within its duplicate window, which
 defaults to two minutes.
 
+`POST /api/v1/runs` uses `workflow_name` as the dispatch pool. It returns `400 Bad Request`
+when the name is empty or contains a dot, whitespace, a wildcard (`*` or `>`), or a control
+character. Finetune jobs use the fixed dispatch pool `finetune_job`.
+
 Send an optional `Idempotency-Key` header to safely retry a submission after a lost response.
 A repeat on the same endpoint returns `200 OK` with the current representation of the original
 run or job. The first successful submission wins even if a later valid body differs. A repeat
@@ -115,8 +119,11 @@ creates no rows and uses no additional finetune canary slot. Keys are case-sensi
 (`""` when omitted). The finetune endpoint uses the fixed submitter `api`.
 
 Both endpoints share the key namespace. If that submitter already used the key on the other
-endpoint, the response is `409 Conflict`. Supply a single UTF-8 value up to 255 bytes. An empty
-or omitted key makes each valid request a new submission.
+endpoint, the response is `409 Conflict`. Both endpoints return `400 Bad Request` for multiple
+key values or a key that exceeds 255 bytes, is invalid UTF-8, or contains a NUL character.
+`POST /api/v1/runs` also returns `400 Bad Request` when a nonempty key accompanies a
+`submitted_by` longer than 512 bytes. An empty or omitted key makes each valid request a new
+submission without that submitter limit.
 
 During a rolling upgrade, enable keyed clients once all orchestrators support the header.
 Older replicas ignore it. The migration queues new submissions only. Before rolling back the
