@@ -60,6 +60,7 @@ from helix.rag.promotion.stats import (
     sign_test_p,
 )
 from helix.runtime.sqlite_store import SqliteStore
+from helix.runtime.threads import to_thread_to_completion
 from helix.tools.qdrant_adapter import Point, QdrantAdapter
 
 # (corpus_path, collection_name) -> None — create + populate a Qdrant collection
@@ -379,7 +380,7 @@ def _make_default_index_fn(
         ]
         # Corpus embedding is minutes of CPU/GPU work: keep the event loop (heartbeats) free.
         vectors = (
-            await asyncio.to_thread(embedder.embed_documents, [c.text for c in chunks])
+            await to_thread_to_completion(embedder.embed_documents, [c.text for c in chunks])
             if chunks
             else []
         )

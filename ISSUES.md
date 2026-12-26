@@ -66,10 +66,12 @@
 - **Guard:** Tests refuse stale, newer, dirty and unreviewed migration versions
   before any write, check the target table set against migrations and reject
   populated untouched tables or missing and non-null idempotency keys after restore.
-- **S5.2c follow-up:** The reviewed target is now `202612240002`. The same comparison
+- **S5.2c follow-up:** The reviewed target was `202612240002`. The same comparison
   requires `attempt = 1`, a null lease owner and a null expiry on every restored task.
   Run the static sandbox check before Next.js generates `web/next-env.d.ts`, or
   remove that generated file before checking the build context.
+- **Retention indexes follow-up:** The reviewed target is now `202612260001` (additive
+  indexes on `checkpoints` and `task_outbox` only; pack row expectations unchanged).
 
 ### The sandbox netless shell tests require Unix host tools
 
@@ -662,6 +664,20 @@
   The JetStream integration test verifies relay recovery after a broker failure and a lost acknowledgment.
 
 ## Worker
+
+### Cancelling an awaited `asyncio.to_thread` leaves the thread running
+
+- **Date / session:** 2026-12-26, Claude Code (PR #50 review)
+- **Symptom:** a fine-tune cancelled during model download, load or evaluation released the training
+  slot and deleted its temporary directory while the thread was still using both, so a second task
+  could start on the same memory.
+- **Root cause:** cancellation ends the awaiter, not the thread. Only the training loop had a
+  cooperative stop.
+- **Fix:** `worker/helix/runtime/threads.py` (`to_thread_to_completion`) waits for the thread before
+  re-raising `CancelledError`; used for every threaded model call in the fine-tune path.
+- **Guard:** `test_cancel_during_model_warmup_holds_slot_until_the_thread_exits`.
+- **Watch for:** a new `asyncio.to_thread` call inside a task that holds a slot, lock or temporary
+  directory.
 
 ### A worker that always claimed could not start work while the orchestrator was down
 
@@ -1608,29 +1624,37 @@
 - **Guard:** Postgres integration holds a claim transaction open through the janitor
   run, checks rejection of a pruned owner and covers a lease schema without the FK.
 
-### The Postgres retention janitor cannot clear a large backlog (open)
+### The Postgres retention janitor cannot clear a large backlog
 
-- **Date / session:** 2026-12-26, Devin review of S5.4a. Budgets fixed the same day, Devin.
+- **Date / session:** 2026-12-26, Devin review of S5.4a; budgets added the same day; indexes added 2026-12-26.
 - **Symptom:** With 400k eligible checkpoints and 800k outbox rows, each pass deleted
   about 33k checkpoints, hit its deadline and deleted no outbox rows.
 - **Root cause:** One 30 s deadline covered all three tables, the pass runs daily, and
-  there is no index on `checkpoints.updated_at` or `task_outbox.published_at`.
-- **Fix:** Half done. Checkpoints, `task_outbox` and workers each get their own 30 s
-  budget (`internal/store/retention.go`), so a checkpoint backlog no longer starves the
-  other two. The budget is checked between batches under a 2-minute pass deadline,
-  because pgx closes a connection whose context ends mid-query. A table that stops at
-  its budget after a full batch sets its `Backlog` flag on `RetentionResult` and the
-  orchestrator logs a warning. The rest waits for the next daily pass.
-  The indexes are not done, on purpose: PR #48 carries migration `202612240002`, and a
-  higher-numbered migration merged first would make golang-migrate skip it on existing
-  databases. Add them in a follow-up migration once PR #47 and PR #48 are both merged.
-  Until then a pass still clears about as many checkpoints as before.
-- **Guard:** `TestPruneRetentionGivesEachTableItsOwnBudget` (Postgres integration) slows
-  every checkpoint batch past the budget. It expects one checkpoint batch, the backlog
-  flag, and the outbox and workers pruned. It fails with one shared deadline.
-- **Watch for:** the "ran out of time" retention warning on every pass, or more than
-  about 30k checkpointed tasks a day. One statement that outlasts the pass deadline
-  still ends the pass for all three tables.
+  there was no index on `checkpoints.updated_at` or `task_outbox.published_at`.
+- **Fix:** Checkpoints, `task_outbox` and workers each get their own 30 s budget
+  (`internal/store/retention.go`), so a checkpoint backlog no longer starves the other
+  two. The budget is checked between batches under a 2-minute pass deadline, because
+  pgx closes a connection whose context ends mid-query. A table that stops at its budget
+  after a full batch sets its `Backlog` flag on `RetentionResult` and the orchestrator
+  logs a warning.
+  `migrations/202612260001_retention_indexes.up.sql` adds `checkpoints_updated_at_idx`
+  on `checkpoints (updated_at, task_id)` and partial index `task_outbox_published_idx`
+  on `task_outbox (published_at, id) WHERE published_at IS NOT NULL`, matching the
+  janitor's predicates and `ORDER BY ... LIMIT 1000` batches without indexing `workers`
+  (whose 5 s `last_heartbeat` updates rely on HOT updates and stay bounded by worker count).
+  **What remains:** the janitor still runs once daily in 1,000-row batches under the
+  30 s per-table budget and 2-minute pass deadline. An extreme single-day backlog or
+  heavy lock contention that outlasts 30 s still sets `Backlog=true`, logs the
+  `"ran out of time"` warning, and leaves the rest for the next daily pass; a single
+  statement that exceeds the 2-minute `passDeadline` still ends the pass for all three
+  tables.
+- **Guard:** `TestPruneRetentionGivesEachTableItsOwnBudget` (per-table budget isolation),
+  `TestPruneRetentionPlannerUsesSupportingIndexes` (`EXPLAIN` with `enable_seqscan = off`
+  on the real `pruneCheckpoints` and `pruneOutbox` queries), and
+  `TestRetentionIndexesMigrationAppliesOnPopulatedDatabase` (applies `202612260001` onto
+  a populated `202612240002` schema and prunes expired rows).
+- **Watch for:** the `"ran out of time"` retention warning on repeated passes, or a
+  statement exceeding the 2-minute `passDeadline`.
 
 ### Default embedder fails to load on transformers 5 (5.17 and later)
 

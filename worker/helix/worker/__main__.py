@@ -52,6 +52,7 @@ from helix.rag.retriever import HybridRetriever
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainResult, train_embedding
 from helix.rag.trainer.triplets import build_triplets
 from helix.runtime.remote_engine import RemoteEngine, _current_task, emit_task_checkpoint
+from helix.runtime.threads import to_thread_to_completion
 from helix.tools.blob import BlobStore, BlobStoreConfigError
 from helix.tools.bm25 import BM25Index
 from helix.tools.llm_cache import LLMCache
@@ -151,7 +152,7 @@ async def _upload_artifact(output_dir: str, job_id: str) -> str | None:
     if blob_store is None:
         return None
 
-    data = await asyncio.to_thread(_tar_dir, output_dir)
+    data = await to_thread_to_completion(_tar_dir, output_dir)
     if data is None:
         return None
 
@@ -161,7 +162,7 @@ async def _upload_artifact(output_dir: str, job_id: str) -> str | None:
 
 
 def _warm_models(embedders: tuple[Embedder, ...], reranker: Reranker) -> None:
-    """Force the lazy model loads (blocking; run via ``asyncio.to_thread``)."""
+    """Force the lazy model loads (blocking; run via ``to_thread_to_completion``)."""
     for embedder in embedders:
         embedder.embed_queries(["warmup"])
     reranker.rerank("warmup", ["warmup"])
@@ -201,7 +202,7 @@ async def _promote_job(
         # Cold model loads take tens of seconds: do them off the loop and before the lock,
         # so neither heartbeats nor the Redis lease stall while the lock is held.
         await base_embedder.resolve()
-        await asyncio.to_thread(_warm_models, (candidate_embedder,), reranker)
+        await to_thread_to_completion(_warm_models, (candidate_embedder,), reranker)
         index_fn, retrieve_fn = build_promotion_backends(
             base_embedder=base_embedder,
             candidate_embedder=candidate_embedder,

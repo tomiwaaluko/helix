@@ -1048,6 +1048,69 @@ async def test_cancel_during_training_sets_stop_flag_holds_slot_and_cleans_dir(
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_model_warmup_holds_slot_until_the_thread_exits(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """Cancelling cannot stop a thread: the slot and checkpoint stay until it returns."""
+    import threading
+
+    import helix.cli as cli_mod
+
+    warming, finish = threading.Event(), threading.Event()
+    slot = asyncio.Semaphore(1)
+    data = _data(tmp_path)
+    output_dir = data.models / _JOB_A
+
+    def _warm(*_: Any) -> None:
+        warming.set()
+        finish.wait(10)
+
+    def _train(
+        triplets: Any, out: str, *, config: Any = None, stop_event: Any = None
+    ) -> TrainResult:
+        Path(out).mkdir(parents=True, exist_ok=True)
+        return _TRAIN_RESULT
+
+    class _Resolver:
+        async def resolve(self) -> None:
+            pass
+
+    with (
+        _stub_pipeline(_train),
+        patch.object(cli_mod, "_build_resolver", lambda *a, **kw: _Resolver()),
+        patch.object(cli_mod, "_build_candidate_embedder", lambda *a: object()),
+        patch.object(cli_mod, "_build_reranker", lambda: object()),
+        patch("helix.worker.__main__._warm_models", new=_warm),
+        patch("helix.worker.__main__._TRAINING_SLOTS", slot),
+    ):
+        task = asyncio.create_task(
+            _run_finetune_job(
+                job_id=_JOB_A,
+                train_split="train",
+                eval_split="eval",
+                ch_http_url="http://localhost:8123",
+                data=data,
+                span_logger=span_logger,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(warming.wait, 10)
+            for _ in range(2):  # a repeated cancel must not break the wait either
+                task.cancel()
+                await asyncio.sleep(0.05)
+                assert not task.done()
+                assert slot.locked()
+                assert output_dir.is_dir()
+        finally:
+            finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not slot.locked()
+    assert not output_dir.exists()
+
+
+@pytest.mark.asyncio
 async def test_cancel_at_evaluating_before_gate_leaves_alias_unchanged(
     tmp_path: Any, span_logger: SpanLogger
 ) -> None:

@@ -5,6 +5,59 @@
 
 ---
 
+## 2026-12-26 09:20 -05:00 — Claude Code → next session (PR #50 slot fix and master merge)
+
+**Task plan position:** S5.3 is PR #50, open. S5.4b (`HELIX_TASKS` limits) is not started.
+
+**Shipped:** Fixed the Codex finding that a cancelled fine-tune freed its training slot while a model
+thread was still running (`worker/helix/runtime/threads.py`), and merged `origin/master` (#49).
+
+**Verification:** `ruff check` and `ruff format --check` on `worker/helix` and `worker/tests` clean;
+targeted pytest 2 failures, both the known Windows `test_main_*` tests. Linux CI covers the rest.
+
+**Next:** independent review of #50, Codex review and green CI, merge, then S5.4b.
+
+**Open questions and gotchas:** See the new `ISSUES.md` entry about cancelled `to_thread` calls.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b98f9a0 Propagate run and task cancellations to running workers (S5.3)
+HEAD detached at b98f9a0
+You have unmerged paths.
+  (fix conflicts and run "git commit")
+  (use "git merge --abort" to abort the merge)
+
+Changes to be committed:
+	modified:   ISSUES.md
+	modified:   docs/data-model.md
+	modified:   infra/sandbox/README.md
+	modified:   infra/sandbox/canonical.py
+	modified:   internal/store/export_test.go
+	modified:   internal/store/retention_integration_test.go
+	new file:   migrations/202612260001_retention_indexes.up.sql
+
+Unmerged paths:
+  (use "git add <file>..." to mark resolution)
+	both modified:   CHANGELOG.md
+	both modified:   HANDOFF.md
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   ISSUES.md
+	modified:   worker/helix/rag/embedder_resolver.py
+	modified:   worker/helix/rag/promotion/promote.py
+	modified:   worker/helix/worker/__main__.py
+	modified:   worker/tests/test_finetune_worker.py
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	worker/helix/runtime/threads.py
+```
+
+---
+
 ## 2026-12-26 08:38 -05:00 — Antigravity → next session (S5.3 cancellation propagation)
 
 **Task plan position:** Implemented S5.3 (cancellation reaches running workers, section 3 of
@@ -99,6 +152,57 @@ Changes not staged for commit:
 	modified:   worker/tests/test_trainer.py
 
 no changes added to commit (use "git add <file>..." to update what will be committed)
+```
+
+---
+
+## 2026-12-26 08:14 -05:00 — Antigravity → next session (Postgres retention janitor indexes)
+
+**Task plan position:** Added supporting indexes for the Postgres retention janitor
+(`internal/store/retention.go`) after PR #47 and PR #48 (`202612240002`).
+
+**Shipped:**
+- `migrations/202612260001_retention_indexes.up.sql` — up-only migration adding:
+  - `checkpoints_updated_at_idx ON checkpoints (updated_at, task_id)` (supports `pruneCheckpoints` `updated_at < $1` filter and `ORDER BY c.updated_at, c.task_id LIMIT $2`).
+  - `task_outbox_published_idx ON task_outbox (published_at, id) WHERE published_at IS NOT NULL` (partial index excluding unpublished queue rows; supports `pruneOutbox` `published_at < $1` filter and `ORDER BY o.published_at, o.id LIMIT $2`).
+- `internal/store/export_test.go` and `internal/store/retention_integration_test.go` — added `TestPruneRetentionPlannerUsesSupportingIndexes` (`EXPLAIN` with `enable_seqscan = off` on the real `pruneCheckpoints` and `pruneOutbox` queries) and `TestRetentionIndexesMigrationAppliesOnPopulatedDatabase` (migrates to `202612240002`, populates rows, runs `m.Up()` to `202612260001`, verifies indexes and `PruneRetention`).
+- `infra/sandbox/canonical.py` and `infra/sandbox/README.md` — bumped `PG_RESTORE_VERSION` to `202612260001` (pack row expectations unchanged).
+- `docs/data-model.md`, `ISSUES.md`, `CHANGELOG.md` — documented `checkpoints_updated_at_idx`, updated the retention backlog issue with what remains (daily cadence, 30 s per-table budget, 2-minute pass deadline, intentional omission of `workers.last_heartbeat` index to preserve HOT updates), and added the Unreleased changelog line.
+
+**Verification:**
+- `gofmt -l cmd internal gen` (empty), `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run ./cmd/... ./internal/... ./gen/...` (0 issues),
+  `golangci-lint run --build-tags integration ./cmd/... ./internal/... ./gen/...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed.
+- Postgres 15 (`postgres:15`) integration suites (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 180s -v`): `cmd/orchestrator` and `internal/store` passed (with `TestTaskLeaseJetStreamDuplicateAndRecovery` and `TestSubmissionOutbox_JetStreamRecoversPendingTasksAndDeduplicatesLostAck` skipped because `HELIX_TEST_NATS_URL` was unset); throwaway container removed.
+- Sandbox suite (`python -m pytest infra/sandbox -q`): `1026 passed, 28 skipped, 4 failed` (the 4 known Windows `dirname is needed by the script` failures in `test_packenv.py` per `ISSUES.md`).
+
+**Next:** Codex review (`@codex review`) and CI checks on the PR against `master`.
+
+**Open questions and gotchas:** None.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b04e6b5 Add task leases and recover abandoned dispatches (S5.2c) (#48)
+On branch fix/retention-janitor-indexes
+Your branch is up to date with 'origin/master'.
+
+Changes to be committed:
+  (use "git restore --staged <file>..." to unstage)
+	new file:   migrations/202612260001_retention_indexes.up.sql
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   docs/data-model.md
+	modified:   infra/sandbox/README.md
+	modified:   infra/sandbox/canonical.py
+	modified:   internal/store/export_test.go
+	modified:   internal/store/retention_integration_test.go
 ```
 
 ---
