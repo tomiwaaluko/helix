@@ -5,6 +5,38 @@
 
 ---
 
+## 2026-12-26 04:18 -05:00 — Codex → next session (S5.2b sandbox rehearsal)
+
+**Task plan position:** Fixed the sandbox restore failure on PR #45.
+
+**Shipped:** The pinned `demo-v1` pack still declares `202612150001`. The
+restore requires the exact reviewed Postgres migration `202612240001`, checks
+the outbox is empty before and after restore, and requires every restored run's
+idempotency key to be NULL in the exact row comparison.
+
+**Verification:** `make fmt`, Ruff on the changed Python files, 198 targeted
+sandbox and OCI tests, and 32 static checks passed. The full Windows sandbox
+run had 1,022 passes, 28 skips, and four Unix shell failures. All 20 tests in
+the affected file passed under Linux Python 3.12. A Docker rehearsal using local
+amd64 images restored 73 Postgres rows and 353 ClickHouse rows, including 24
+runs. All 111 main and five error-path checks passed. Both runs created in this
+checkout were cleaned up with zero containers, volumes, or networks remaining.
+
+**Next:** Check the hosted amd64 and arm64 rehearsals and Codex review on the
+updated PR head before landing S5.2b.
+
+**Open questions and gotchas:** Future Postgres migrations require an explicit
+review of restore compatibility. The earlier worktree's rehearsal run
+`ade88ed0956f` was already present when this session started.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+1f6c79c Restore the pinned sandbox pack on the outbox schema
+On branch t3/fix-restore-schema-gate
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 19:55 -0500 — Codex → next session (S5.2b)
 
 **Task plan position:** S5.2b is implemented on top of `4841142` (PR #44).
