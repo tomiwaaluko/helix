@@ -5,6 +5,31 @@
 
 ---
 
+## 2026-12-26 11:45 -05:00 — Claude Code (T3 captain) → next session (S5 plan merged)
+
+**Task plan position:** Every step of `docs/s5-plan.md` is merged, ending with PR #51 (`7ffb89b`).
+This entry also carries the 2026-12-25 handoff from PR #41, filed below in date order.
+
+**Upgrade notes before running this on an existing install:**
+
+- ClickHouse (after PR #47): merges can delete rows older than 90 days. Export them or lengthen
+  the TTL first.
+- S5.3 (PR #50): upgrade orchestrators before workers. Repoint `corpus.active` before rolling
+  workers back.
+- S5.4b (PR #51): stream limits apply only with `HELIX_TASK_LEASES=enforce`. The default, `off`,
+  leaves `HELIX_TASKS` unbounded. Changing the default is the maintainer's decision.
+
+**Next (TODO Tomiwa):** The Oracle Always Free VM (SBX-05) is not created yet: every attempt so
+far hit no A1 capacity. The public edge (SBX-06) needs separate approval.
+
+`git log -1 --oneline origin/master` before this entry:
+
+```
+7ffb89b Bound the HELIX_TASKS JetStream stream in place (S5.4b) (#51)
+```
+
+---
+
 ## 2026-12-26 11:22 -05:00 — Claude Code → next session (PR #51 second review)
 
 **Task plan position:** S5.4b, PR #51, last step of the S5 plan.
@@ -1068,6 +1093,36 @@ Changes not staged for commit:
 
 no changes added to commit (use "git add" and/or "git commit -a")
 ```
+
+## 2026-12-25 06:57 EST — Claude Code (T3 captain) → next session (merge round closed)
+
+**Last commit:** `d1c9030`. **Task position:** #26 to #29 and #31 to #40 are merged. All six
+`master` runs on `d1c9030` passed (ci, images, worker-image, holdout-guard, helm-lint,
+mirror-images). Besides this entry's own PR, only the draft #30 plan is open.
+
+**Next, all waiting on the maintainer:** approve or reject the #30 S5 plan; OCI home region, API key
+and SBX-06 launch approval; canary retention; what the hourly canary should check on a pack
+deployment; push the first `v*` tag, then move the chart tags to it.
+
+**Before upgrading a live cluster:** purge or skip queued REST runs (`infra/helm/README.md`).
+
+**Open:** cancelled queued runs still execute, and no NATS user can purge or delete consumers, so
+rollback steps 4 and 5 are refused (both in ISSUES.md). From the #40 review, not logged elsewhere:
+a stop during a CPU-busy handler skips the immediate nak (try `loop.add_signal_handler`); an enabled
+`helix-canary@<run>.timer` fails hourly after `rehearse.sh --down`; a timeout may leave the one-off
+verifier running; the unit ignores the run lock.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+d1c9030 Mirror the MinIO images to GHCR, default the chart to images that exist, fix the REST run pool (#39)
+On branch captain/handoff-after-39
+Your branch is up to date with 'origin/master'.
+
+nothing to commit, working tree clean
+```
+
+---
 
 ## 2026-12-25 06:35 EST — Claude Code (T3 sub-agent) → next session (PR #39 review fixes)
 
