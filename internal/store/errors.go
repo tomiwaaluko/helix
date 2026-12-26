@@ -19,6 +19,10 @@ var (
 	// ErrWorkerNotRegistered is returned for a worker ID with no workers row, such as a pruned
 	// worker. The worker must register again before it claims or renews.
 	ErrWorkerNotRegistered = errors.New("worker is not registered")
+
+	// ErrInvalidStatus is returned when a worker reports a status (such as "cancelled")
+	// that cannot complete a still-live current task attempt.
+	ErrInvalidStatus = errors.New("invalid status for live task")
 )
 
 // pgInvalidText is SQLSTATE 22P02, which Postgres raises for an ID that is not a UUID.

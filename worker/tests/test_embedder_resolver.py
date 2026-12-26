@@ -129,16 +129,17 @@ class _FakeS3:
         Path(path).write_bytes(self.objects[(bucket, key)])
 
 
-def _checkpoint_tarball(job_id: str, *, extra: str | None = None) -> bytes:
-    """The shape ``_tar_dir`` uploads: one top-level dir named after the job."""
+def _checkpoint_tarball(
+    checkpoint_id: str, *, extra: str | None = None, weights: bytes = b"weights"
+) -> bytes:
+    """The shape ``_tar_dir`` uploads: one top-level dir named after the checkpoint."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        data = b"weights"
-        for name in [extra, f"{job_id}/model.safetensors"]:
+        for name in [extra, f"{checkpoint_id}/model.safetensors"]:
             if name is not None:
                 info = tarfile.TarInfo(name)
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
+                info.size = len(weights)
+                tar.addfile(info, io.BytesIO(weights))
     return buf.getvalue()
 
 
@@ -164,6 +165,30 @@ async def test_an_s3_checkpoint_is_downloaded_once_and_served(tmp_path: Path) ->
     assert (model_dir / "model.safetensors").read_bytes() == b"weights"
     assert s3.downloads == 1
     assert [p.name for p in model_dir.parent.iterdir()] == [_JOB]  # no staging left behind
+
+
+async def test_serving_uses_the_exact_checkpoint_for_two_attempts_of_one_job(
+    tmp_path: Path,
+) -> None:
+    artifacts = [_JOB, f"{_JOB}.{'a' * 32}", f"{_JOB}.{'b' * 32}"]
+    keys = [f"artifacts/{name}.tar.gz" for name in artifacts]
+    s3 = _FakeS3(
+        {
+            ("helix-blobs", key): _checkpoint_tarball(name, weights=name.encode())
+            for key, name in zip(keys, artifacts, strict=True)
+        }
+    )
+    async with _adapter() as adapter:
+        resolver = _resolver(adapter, tmp_path, blob_store=BlobStore(s3))
+        for key, name in zip(keys, artifacts, strict=True):
+            collection = candidate_collection(name)
+            await _collection(adapter, collection, {"checkpoint_uri": f"s3://helix-blobs/{key}"})
+            await adapter.set_alias("corpus.active", collection)
+            embedder, target = await resolver.resolve(refresh=True)
+            model_dir = tmp_path / "models" / "serving" / name
+            assert (embedder.model_name, target) == (str(model_dir), collection)
+            assert (model_dir / "model.safetensors").read_bytes() == name.encode()
+    assert s3.downloads == 3
 
 
 @pytest.mark.parametrize(

@@ -48,17 +48,24 @@ func (s *Server) ClaimTask(ctx context.Context, req *helixv1.ClaimTaskRequest) (
 	}, nil
 }
 
-func (s *Server) renewTaskLeases(ctx context.Context, workerID string, tasks []*helixv1.TaskRef) error {
-	if !s.taskLeases || len(tasks) == 0 {
-		return nil
+func parseTaskRefs(tasks []*helixv1.TaskRef) ([]store.TaskRef, error) {
+	if len(tasks) == 0 {
+		return nil, nil
 	}
 	refs := make([]store.TaskRef, 0, len(tasks))
 	for _, item := range tasks {
 		ref, err := taskRef(item.GetTaskId(), item.GetAttemptNumber())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+func (s *Server) renewTaskLeases(ctx context.Context, workerID string, refs []store.TaskRef) error {
+	if !s.taskLeases || len(refs) == 0 {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -67,6 +74,30 @@ func (s *Server) renewTaskLeases(ctx context.Context, workerID string, tasks []*
 		return status.Error(codes.Unavailable, "task lease renewal failed")
 	}
 	return nil
+}
+
+func (s *Server) nonLiveTaskRefs(ctx context.Context, refs []store.TaskRef) ([]*helixv1.TaskRef, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	nonLive, err := s.store.NonLiveTasks(ctx, refs)
+	if err != nil {
+		s.logger.WarnContext(ctx, "NonLiveTasks failed", "error", err)
+		return nil, status.Error(codes.Unavailable, "task cancellation check failed")
+	}
+	if len(nonLive) == 0 {
+		return nil, nil
+	}
+	out := make([]*helixv1.TaskRef, 0, len(nonLive))
+	for _, ref := range nonLive {
+		out = append(out, &helixv1.TaskRef{
+			TaskId:        proto.String(ref.TaskID),
+			AttemptNumber: proto.Int32(int32(ref.AttemptNumber)), //nolint:gosec // attempt fits in int32
+		})
+	}
+	return out, nil
 }
 
 func taskRef(id string, attempt int32) (store.TaskRef, error) {

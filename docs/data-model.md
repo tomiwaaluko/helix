@@ -443,15 +443,15 @@ Two collection roles, with an alias indirection for atomic swap on promotion.
   - `text: text` (indexed for BM25 hybrid)
   - `published_at: datetime`
 
-**`corpus.candidate.<job_id>`** — vectors from a candidate (fine-tuned) embedding model. Created during a fine-tune job; promoted to `corpus.base` via alias swap if the held-out lift is significant.
+**`corpus.candidate.<checkpoint_id>`** holds vectors from one fine-tune execution. Each worker execution uses a checkpoint ID of `<job_id>.<execution_id>`, including overlapping deliveries of the same task attempt. The local CLI uses the job ID.
 
-- Extra payload on every point: `alias` and `indexed_at` (scope and age for pruning), and the collection manifest `checkpoint_uri`: where serving loads the query embedder that matches these vectors (`s3://helix-blobs/artifacts/<job_id>.tar.gz`, or a checkpoint directory under the models dir (`HELIX_MODELS_DIR`, or the CLI's `--models-dir`) for a local CLI promotion). A candidate without a loadable checkpoint is never swapped in.
+- Every point records `alias` and `indexed_at` for pruning and `checkpoint_uri` for serving. The worker uploads `s3://helix-blobs/artifacts/<checkpoint_id>.tar.gz` and serving caches it under `HELIX_MODELS_DIR/serving/<checkpoint_id>`. Older `artifacts/<job_id>.tar.gz` manifests remain loadable. Local CLI promotions point to a checkpoint directory under `HELIX_MODELS_DIR` or `--models-dir`. Promotion requires a loadable checkpoint.
 
 ### Alias
 
 ```
 corpus.active → corpus.base       (initial state)
-corpus.active → corpus.candidate.<job_id>   (after promotion)
+corpus.active → corpus.candidate.<checkpoint_id>   (after promotion)
 ```
 
 Promotion is a single Qdrant API call. The retriever resolves `corpus.active` to its concrete collection (cached for 60 s), picks the query embedder from that collection's manifest (base model when a non-candidate collection has none; a candidate without one is an error), and searches the concrete collection, so the query vector always matches the vector space it searches.

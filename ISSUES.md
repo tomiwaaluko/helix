@@ -665,6 +665,47 @@
 
 ## Worker
 
+### Promotion could pass a cancellation when the claim RPC was disabled
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #50 review)
+- **Symptom:** A cancelled or superseded fine-tune could still point `corpus.active` at its
+  candidate.
+- **Root cause:** The pre-swap gate relied on an optional lease claim. With worker leases
+  disabled or `ClaimTask` returning `UNIMPLEMENTED`, the gate gave permission without checking
+  the task.
+- **Fix:** Keep the lease owner check and request a one-shot heartbeat for the exact task
+  ref immediately before swapping in every lease mode. A cancellation, RPC error or missing
+  response aborts the swap.
+- **Guard:** `test_pre_swap_checks_task_liveness_through_promote_job`.
+- **Watch for:** The final heartbeat and the Qdrant swap are separate operations. A cancel
+  can still land between them.
+
+### Duplicate deliveries hid running handlers from cancellation
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #50 review)
+- **Symptom:** A heartbeat could miss a running handler or cancel only one of two handlers
+  for the same ref.
+- **Root cause:** Each handler replaced the previous entry for its ref and removed the entry
+  on exit. The cancellation flag also belonged to the ref.
+- **Fix:** Track all handlers for each ref and store the cancellation flag per handler.
+- **Guard:** `test_duplicate_handlers_stay_in_heartbeat_and_each_gets_cancelled`.
+
+### Cancelling an awaited `asyncio.to_thread` leaves the thread running
+
+- **Date / session:** 2026-12-26, Claude Code (PR #50 review)
+- **Symptom:** a fine-tune cancelled during model download, load or evaluation released the training
+  slot and deleted its temporary directory while the thread was still using both, so a second task
+  could start on the same memory.
+- **Root cause:** cancellation ends the awaiter, not the thread. Only the training loop had a
+  cooperative stop.
+- **Fix:** `worker/helix/runtime/threads.py` (`to_thread_to_completion`) waits for the thread
+  before re-raising `CancelledError`. Checkpoint upload and cleanup also use it. During
+  cooperative training stop, waiting for the future without reading its result keeps a
+  backend exception from replacing cancellation.
+- **Guard:** The warmup, training and artifact upload cancellation tests.
+- **Watch for:** a new `asyncio.to_thread` call inside a task that holds a slot, lock or temporary
+  directory.
+
 ### A worker that always claimed could not start work while the orchestrator was down
 
 - **Date / session:** 2026-12-26, Devin (review of PR #48)
@@ -1027,6 +1068,21 @@
 ---
 
 ## Fine-tune loop
+
+### Overlapping fine-tunes shared checkpoint, artifact and collection names
+
+- **Date / session:** 2026-12-26, Codex CLI (PR #50 review)
+- **Symptom:** A cancelled execution could delete its replacement's local checkpoint or
+  overwrite the model referenced by the replacement's active vectors.
+- **Root cause:** Paths, artifact keys and candidate collections used the job ID alone.
+  Cancellation released the slot before directory cleanup and could leave an S3 upload
+  running. A job-wide serving cache would also reuse the first extracted checkpoint.
+- **Fix:** Give each execution a distinct checkpoint ID and use it for storage, the
+  candidate collection and serving cache. Clean up before releasing the training slot.
+  Readers accept the flat legacy job-wide format. Keep the extraction staging prefix
+  short so the nested archive directory fits under Windows path limits.
+- **Guard:** The checkpoint cleanup, artifact upload, and serving resolver tests cover
+  duplicate executions and legacy artifacts. The MinIO presigner test covers the new key.
 
 ### Late phase checkpoints rolled back visible finetune progress
 

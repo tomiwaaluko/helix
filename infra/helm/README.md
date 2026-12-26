@@ -395,6 +395,12 @@ If the old revision's worker image predates S5.1, follow
 
 ## Rolling back the workers
 
+A worker from before S5.3 cannot load a checkpoint promoted by an S5.3 worker, because each
+execution now uploads under its own key. Before rolling back past S5.3, point `corpus.active` back
+at a collection that an older worker promoted, and do not run a finetune job while old and new
+workers are both serving. Upgrade the orchestrator before the workers: an older one never reports
+cancellations, so a cancelled finetune job can still promote.
+
 A worker image from before S5.1 (ack after report) recreates the push consumer `worker-<pool>`,
 which replays every task the pool ever received, `finetune_job` included. Do this first, with the
 [`nats` CLI](https://github.com/nats-io/natscli) pointed at the cluster's NATS. Pools are

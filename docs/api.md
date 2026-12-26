@@ -25,7 +25,7 @@ Defined in `proto/helix/v1/`. Generated Python stubs live under `worker/helix/v1
 
 Running without a token is a loopback-only dev mode. The orchestrator refuses to start when `HELIX_GRPC_TOKEN` is empty and `BIND_ADDR` is not a loopback address, and a worker refuses to connect to a non-loopback orchestrator without one. A worker also rejects `HELIX_GRPC_TLS_CA_FILE` with a URL that is not `grpcs://`.
 
-**Limits.** The orchestrator rejects messages over `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4194304, 4 MiB) with `ResourceExhausted`. `CompleteTask` accepts only the statuses `succeeded` and `failed`; anything else returns `InvalidArgument` and writes nothing.
+**Limits.** The orchestrator rejects messages over `HELIX_GRPC_MAX_RECV_MSG_BYTES` (default 4194304, 4 MiB) with `ResourceExhausted`. `CompleteTask` accepts the statuses `succeeded`, `failed`, and `cancelled`: `cancelled` is superseded when the task, run, or attempt is no longer live and returns `InvalidArgument` without writing when the task's current attempt is still live; any other status returns `InvalidArgument` and writes nothing.
 
 **`CompleteTask` errors** say whether repeating the call can succeed. `NotFound`: unknown or malformed task id. `InvalidArgument`: Postgres cannot store these values (SQLSTATE class 22, e.g. `\u0000` in `output_json`). `Unavailable`: any other store error, including the database being down; retry with backoff.
 
@@ -54,15 +54,20 @@ service Orchestrator {
   `tasks.claimed_by` references `workers(id)`, so the owner of a claim cannot be deleted.
 - **Heartbeat** is bidirectional. Every 10 seconds the worker reports load and the
   `(task_id, attempt_number)` pairs it is executing or still reporting. The server answers
-  each request with a drain flag and renews that worker's matching, unexpired leases for
-  30 seconds. It ends the stream with `FAILED_PRECONDITION` for an unregistered worker,
-  which then registers again. A worker replaces a stream that has not answered 10 seconds
-  after a response was due.
+  each request with a drain flag and `cancel_tasks` (any refs from `in_flight_tasks` whose
+  task or run is no longer live, or whose attempt was superseded), and renews that worker's
+  matching, unexpired leases for 30 seconds. It ends the stream with `FAILED_PRECONDITION` for
+  an unregistered worker, which then registers again. A worker replaces a stream that has not
+  answered 10 seconds after a response was due. On `cancel_tasks`, the worker cancels matching
+  in-flight handlers, signals threaded training to stop cooperatively while holding its slot
+  until the thread exits, cleans its checkpoint directory, and reports `status = "cancelled"`.
 - **CompleteTask** records a result and returns `accepted` or `superseded`. Terminal tasks
   and runs always supersede late results. In every lease mode a result is also superseded
   when its attempt number differs from the task's current attempt, or when the task is
   claimed and the result's `worker_id` is not the owner. An unclaimed task accepts a result
-  for its current attempt from any worker. Superseded results leave state unchanged.
+  for its current attempt from any worker. Superseded results leave state unchanged. A
+  `cancelled` status returns `superseded` when the task, run, or attempt is non-live and
+  returns `InvalidArgument` on a live current attempt.
 - **Checkpoint** persists progress for a long-running task in Postgres. Field 4, `worker_id`,
   names the sender. A checkpoint that `CompleteTask` would supersede is acknowledged and
   ignored, so a stale attempt cannot replace the current checkpoint or advance the linked
@@ -211,11 +216,15 @@ already succeeded, failed or died keep their status and attempt history.
 A cancelled finetune job gets `finetune_jobs.status = 'cancelled'`. Its embedding job, if it was
 still in flight (`queued`, `mining`, `training`, `evaluating`), becomes `failed` with
 `metrics.reason = "cancelled"`; metrics already recorded stay. Jobs already in a terminal status
-are left alone. A cancel does not interrupt a worker that is already running the task (worker-side
-propagation is a later slice). A result the worker sends afterwards is rejected (`CompleteTask`
-returns `superseded`). A checkpoint it sends afterwards is acknowledged and ignored: the `Checkpoint`
-RPC still returns an empty response. The stored checkpoint and both job projections stay as
-they were at cancellation.
+are left alone. Queued tasks are dropped at `ClaimTask` (`superseded`). Running workers hear about
+the cancellation on their next heartbeat (~10 s) via `cancel_tasks`, cancel in-flight I/O or
+cooperatively stop threaded training while holding its slot until the thread exits, clean up the
+checkpoint directory, and report `status = "cancelled"` (`CompleteTask` returns `superseded`).
+Before `set_alias` swaps `corpus.active`, a claiming worker also re-checks `ClaimTask` and aborts
+the swap if `superseded` or `held` (leaving only the millisecond window between that check and the
+swap). A result or checkpoint the worker sends after cancellation is superseded or ignored: the
+`Checkpoint` RPC still returns an empty response, and the stored checkpoint and both job
+projections stay as they were at cancellation.
 
 When a worker reports a finetune task result and `CompleteTask` accepts it, the orchestrator then
 writes the finetune job and its embedding job in one short transaction. Both are found through the
@@ -294,9 +303,11 @@ finished for a minute. Recovery treats a `dead` task as failed.
 
 Failure and rollout notes:
 
-- **Cancel does not interrupt a worker.** A running task keeps computing until it reports, and the
-  report is then superseded (worker-side propagation is S5.3). Until workers claim tasks,
-  cancelling can also leave a queued task eligible to start, including one still in the outbox.
+- **Mixed-version worker cancellation.** Workers on releases before S5.3 ignore
+  `HeartbeatResponse.cancel_tasks` and keep running until `CompleteTask` returns `superseded`;
+  orchestrators before S5.3 never send `cancel_tasks`. Workers without `HELIX_WORKER_TASK_LEASES=1`
+  or against an `off`-mode orchestrator do not call `ClaimTask` before running or before
+  `set_alias`.
 - **Runs cancelled before this change are not reconciled.** The old cancel marked only the run and
   its tasks, so a legacy cancelled run can still have a live finetune job or an in-flight embedding
   job. Repeating the cancel on it returns `200` and, by design, changes nothing; this slice makes no

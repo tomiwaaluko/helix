@@ -201,10 +201,10 @@ func (x *HeartbeatRequest) GetInFlightTasks() []*TaskRef {
 	return nil
 }
 
-// Field 2 is planned for cancel_tasks (S5.3, docs/s5-plan.md).
 type HeartbeatResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Drain         bool                   `protobuf:"varint,1,opt,name=drain,proto3" json:"drain,omitempty"`
+	CancelTasks   []*TaskRef             `protobuf:"bytes,2,rep,name=cancel_tasks,json=cancelTasks,proto3" json:"cancel_tasks,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -244,6 +244,13 @@ func (x *HeartbeatResponse) GetDrain() bool {
 		return x.Drain
 	}
 	return false
+}
+
+func (x *HeartbeatResponse) GetCancelTasks() []*TaskRef {
+	if x != nil {
+		return x.CancelTasks
+	}
+	return nil
 }
 
 type CompleteTaskRequest struct {
@@ -566,9 +573,10 @@ const file_helix_v1_orchestrator_proto_rawDesc = "" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x12\x1b\n" +
 	"\tin_flight\x18\x02 \x01(\x05R\binFlight\x12\x1a\n" +
 	"\bcapacity\x18\x03 \x01(\x05R\bcapacity\x129\n" +
-	"\x0fin_flight_tasks\x18\x04 \x03(\v2\x11.helix.v1.TaskRefR\rinFlightTasks\")\n" +
+	"\x0fin_flight_tasks\x18\x04 \x03(\v2\x11.helix.v1.TaskRefR\rinFlightTasks\"_\n" +
 	"\x11HeartbeatResponse\x12\x14\n" +
-	"\x05drain\x18\x01 \x01(\bR\x05drain\"C\n" +
+	"\x05drain\x18\x01 \x01(\bR\x05drain\x124\n" +
+	"\fcancel_tasks\x18\x02 \x03(\v2\x11.helix.v1.TaskRefR\vcancelTasks\"C\n" +
 	"\x13CompleteTaskRequest\x12,\n" +
 	"\x06result\x18\x01 \x01(\v2\x14.helix.v1.TaskResultR\x06result\"8\n" +
 	"\x14CompleteTaskResponse\x12 \n" +
@@ -632,22 +640,23 @@ var file_helix_v1_orchestrator_proto_goTypes = []any{
 }
 var file_helix_v1_orchestrator_proto_depIdxs = []int32{
 	10, // 0: helix.v1.HeartbeatRequest.in_flight_tasks:type_name -> helix.v1.TaskRef
-	11, // 1: helix.v1.CompleteTaskRequest.result:type_name -> helix.v1.TaskResult
-	0,  // 2: helix.v1.Orchestrator.RegisterWorker:input_type -> helix.v1.RegisterWorkerRequest
-	2,  // 3: helix.v1.Orchestrator.Heartbeat:input_type -> helix.v1.HeartbeatRequest
-	4,  // 4: helix.v1.Orchestrator.CompleteTask:input_type -> helix.v1.CompleteTaskRequest
-	6,  // 5: helix.v1.Orchestrator.Checkpoint:input_type -> helix.v1.CheckpointRequest
-	8,  // 6: helix.v1.Orchestrator.ClaimTask:input_type -> helix.v1.ClaimTaskRequest
-	1,  // 7: helix.v1.Orchestrator.RegisterWorker:output_type -> helix.v1.RegisterWorkerResponse
-	3,  // 8: helix.v1.Orchestrator.Heartbeat:output_type -> helix.v1.HeartbeatResponse
-	5,  // 9: helix.v1.Orchestrator.CompleteTask:output_type -> helix.v1.CompleteTaskResponse
-	7,  // 10: helix.v1.Orchestrator.Checkpoint:output_type -> helix.v1.CheckpointResponse
-	9,  // 11: helix.v1.Orchestrator.ClaimTask:output_type -> helix.v1.ClaimTaskResponse
-	7,  // [7:12] is the sub-list for method output_type
-	2,  // [2:7] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	10, // 1: helix.v1.HeartbeatResponse.cancel_tasks:type_name -> helix.v1.TaskRef
+	11, // 2: helix.v1.CompleteTaskRequest.result:type_name -> helix.v1.TaskResult
+	0,  // 3: helix.v1.Orchestrator.RegisterWorker:input_type -> helix.v1.RegisterWorkerRequest
+	2,  // 4: helix.v1.Orchestrator.Heartbeat:input_type -> helix.v1.HeartbeatRequest
+	4,  // 5: helix.v1.Orchestrator.CompleteTask:input_type -> helix.v1.CompleteTaskRequest
+	6,  // 6: helix.v1.Orchestrator.Checkpoint:input_type -> helix.v1.CheckpointRequest
+	8,  // 7: helix.v1.Orchestrator.ClaimTask:input_type -> helix.v1.ClaimTaskRequest
+	1,  // 8: helix.v1.Orchestrator.RegisterWorker:output_type -> helix.v1.RegisterWorkerResponse
+	3,  // 9: helix.v1.Orchestrator.Heartbeat:output_type -> helix.v1.HeartbeatResponse
+	5,  // 10: helix.v1.Orchestrator.CompleteTask:output_type -> helix.v1.CompleteTaskResponse
+	7,  // 11: helix.v1.Orchestrator.Checkpoint:output_type -> helix.v1.CheckpointResponse
+	9,  // 12: helix.v1.Orchestrator.ClaimTask:output_type -> helix.v1.ClaimTaskResponse
+	8,  // [8:13] is the sub-list for method output_type
+	3,  // [3:8] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_helix_v1_orchestrator_proto_init() }

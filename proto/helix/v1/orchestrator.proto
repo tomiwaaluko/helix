@@ -28,9 +28,9 @@ message HeartbeatRequest {
   int32  capacity   = 3;
   repeated TaskRef in_flight_tasks = 4;
 }
-// Field 2 is planned for cancel_tasks (S5.3, docs/s5-plan.md).
 message HeartbeatResponse {
   bool drain = 1;
+  repeated TaskRef cancel_tasks = 2;
 }
 
 message CompleteTaskRequest {

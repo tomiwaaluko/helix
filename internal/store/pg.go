@@ -513,6 +513,9 @@ func (s *postgresStore) CompleteTask(ctx context.Context, result TaskResult) (st
 	if !matches {
 		return "superseded", nil
 	}
+	if result.Status == string(TaskStatusCancelled) {
+		return "", fmt.Errorf("store: %w: %q", ErrInvalidStatus, result.Status)
+	}
 
 	var errorJSON []byte
 	if result.Error != "" {
