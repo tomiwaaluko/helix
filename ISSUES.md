@@ -875,6 +875,15 @@
 
 ## Fine-tune loop
 
+### Late phase checkpoints rolled back visible finetune progress
+
+- **Date / session:** 2026-12-26, Codex
+- **Symptom:** Earlier checkpoints could replace a later embedding phase while the linked finetune job still showed `pending`. After adding a forward-only guard, a delayed training checkpoint could lose its config. Cancellation could also leave a raw training checkpoint with an empty job config.
+- **Root cause:** Checkpoint storage and phase projection used separate transactions. The forward-only guard also controlled config writes, and the projection copied caller JSON into a public job field.
+- **Fix:** `UpsertCheckpoint` commits task state and both job updates together. A late training checkpoint only fills an empty config on active jobs. Config writes and reads use the stock worker's field allowlist.
+- **Guard:** Postgres tests cover queued cancellation in both orders, projection rollback, delayed training, legacy rows and config filtering on checkpoint and completion.
+- **Watch for:** A job showing an earlier phase after evaluation started, missing config after training, or unexpected keys in embedding job config.
+
 ### An S3 resolver test dialed a real MinIO when the shell exported `S3_ENDPOINT`
 
 - **Date / session:** 2026-12-19, Devin
@@ -1248,6 +1257,10 @@
   assignment in `make lint`; `make test` requires pytest installed under the specific
   `python3.12` executable. The integrity check passes with `PYTHONPATH` set in PowerShell.
   The Linux CI jobs are the reference for the full lint and test run.
+- **2026-12-26 follow-up (Codex):** The three newline and path failures also reproduced on
+  `origin/master` under Windows Python 3.12. The local `httpx` 0.29.0 and Click 8.5.1 installs
+  lacked `py.typed`. Strict mypy passed with typed `httpx` 0.28.1 and Click 8.1.8 on a temporary
+  `PYTHONPATH` overlay.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.

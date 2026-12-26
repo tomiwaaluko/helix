@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Finetune checkpoints commit with both job updates. A delayed training checkpoint can fill an empty config without rewinding job status, and embedding jobs expose only the stock worker's training hyperparameters (S5 §5).
 - Run submissions return 400 for unroutable workflow names or keyed submitter names longer than 512 bytes. The outbox records invalid legacy pools without attempting a JetStream publish.
 
 - The pinned `demo-v1` sandbox pack restores on the outbox migration. The verifier requires the exact reviewed Postgres version, an empty outbox, and null idempotency keys on restored runs.

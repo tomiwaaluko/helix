@@ -25,6 +25,7 @@ from helix.rag.embedder_resolver import EmbedderResolver
 from helix.rag.miner.miner import FailureCase
 from helix.rag.promotion.promote import GateConfig, PromoteResult
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainConfig, TrainResult
+from helix.runtime.remote_engine import _current_task, _TaskCtx
 from helix.worker.__main__ import _run, _run_finetune_job, main
 from helix.worker.data import DEFAULT_DATA_DIR, DataPaths, split_name
 
@@ -574,22 +575,32 @@ async def test_worker_reads_canary_uses_from_the_task_input(
 async def test_run_finetune_job_trains_with_shared_config(
     tmp_path: Any, span_logger: SpanLogger
 ) -> None:
-    seen: dict[str, Any] = {}
+    stub = MagicMock(Checkpoint=AsyncMock())
 
     def _train(triplets: Any, output_dir: str, *, config: TrainConfig) -> TrainResult:
-        seen["config"] = config
+        assert config is DEFAULT_TRAIN_CONFIG
+        payload = json.loads(stub.Checkpoint.await_args.args[0].state)
+        assert payload == {"phase": "training", "config": config.to_dict()}
         return _TRAIN_RESULT
 
-    with _stub_pipeline(_train):
-        await _run_finetune_job(
-            job_id="00000000-0000-4000-8000-000000000006",
-            train_split="train",
-            eval_split="eval",
-            ch_http_url="http://localhost:8123",
-            data=_data(tmp_path),
-            span_logger=span_logger,
-        )
-    assert seen["config"] is DEFAULT_TRAIN_CONFIG
+    token = _current_task.set(_TaskCtx(task_id="task-1", attempt=1, stub=stub))
+    try:
+        with _stub_pipeline(_train):
+            await _run_finetune_job(
+                job_id="00000000-0000-4000-8000-000000000006",
+                train_split="train",
+                eval_split="eval",
+                ch_http_url="http://localhost:8123",
+                data=_data(tmp_path),
+                span_logger=span_logger,
+            )
+    finally:
+        _current_task.reset(token)
+    assert [json.loads(c.args[0].state)["phase"] for c in stub.Checkpoint.await_args_list] == [
+        "mining",
+        "training",
+        "evaluating",
+    ]
     assert DEFAULT_TRAIN_CONFIG.batch_size == 4
 
 

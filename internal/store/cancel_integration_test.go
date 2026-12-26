@@ -12,8 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"sort"
 	"strings"
 	"testing"
@@ -23,7 +21,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	helixv1 "github.com/tomiwaaluko/helix/gen/go/helix/v1"
-	grpcserver "github.com/tomiwaaluko/helix/internal/grpc"
 	"github.com/tomiwaaluko/helix/internal/store"
 )
 
@@ -667,12 +664,12 @@ func TestLateCheckpoint_QueuedBehindACancelCannotOverwriteIt(t *testing.T) {
 
 	commit := e.beginCancel(sub.Run.ID) // mid-flight: holds the run and everything below it
 	late := async(e, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(ctx, sub.Task.ID, "evaluating")
+		return struct{}{}, e.s.UpsertCheckpoint(ctx, sub.Task.ID, 1, []byte(`{"phase":"evaluating"}`))
 	})
 	e.waitBlocked(1)
 	commit()
 	if r := await(t, late); r.err != nil {
-		t.Fatalf("UpdateEmbeddingJobPhase: %v", r.err)
+		t.Fatalf("UpsertCheckpoint: %v", r.err)
 	}
 	if got := e.ejStatus(sub.Job.ID); got != "failed" {
 		t.Fatalf("embedding job status = %q after a late checkpoint, want failed", got)
@@ -690,8 +687,8 @@ func TestLateCheckpoint_AfterCancelIsANoOp(t *testing.T) {
 	}
 	before := e.snapshot(sub.Run.ID)
 	for _, phase := range []string{"mining", "training", "evaluating"} {
-		if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, phase); err != nil {
-			t.Fatalf("UpdateEmbeddingJobPhase(%q): %v", phase, err)
+		if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(fmt.Sprintf(`{"phase":%q}`, phase))); err != nil {
+			t.Fatalf("UpsertCheckpoint(%q): %v", phase, err)
 		}
 	}
 	if after := e.snapshot(sub.Run.ID); after != before {
@@ -703,8 +700,8 @@ func TestLateCheckpoint_DoesNotRewindATerminalEmbeddingJob(t *testing.T) {
 	e := newEnv(t)
 	sub := e.submit(true)
 	e.exec(`UPDATE embedding_jobs SET status = 'archived' WHERE finetune_job_id = $1`, sub.Job.ID)
-	if err := e.ejs.UpdateEmbeddingJobPhase(e.ctx, sub.Task.ID, "mining"); err != nil {
-		t.Fatalf("UpdateEmbeddingJobPhase: %v", err)
+	if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(`{"phase":"training","config":{"batch_size":4}}`)); err != nil {
+		t.Fatalf("UpsertCheckpoint: %v", err)
 	}
 	if got := e.ejStatus(sub.Job.ID); got != "archived" {
 		t.Errorf("embedding job status = %q, want archived", got)
@@ -814,8 +811,40 @@ func TestUpsertCheckpoint_TerminalTaskOrRunIsIgnored(t *testing.T) {
 	}
 }
 
-// The Checkpoint RPC, end to end against Postgres: a checkpoint queued behind an in-flight cancel
-// is acknowledged but rewrites neither the stored state, its timestamp, nor the embedding job.
+func TestCheckpointRPC_QueuedBeforeCancelPreservesTrainingConfig(t *testing.T) {
+	e := newEnv(t)
+	sub, srv := e.submit(true), e.server()
+	const state = `{"phase":"training","config":{"batch_size":4}}`
+
+	// Queue cancel behind the checkpoint's run lock. With two checkpoint transactions,
+	// cancel takes the run lock between the raw write and the projection.
+	release := e.lockRun(sub.Run.ID)
+	checkpoint := async(e, func(ctx context.Context) (*helixv1.CheckpointResponse, error) {
+		return srv.Checkpoint(ctx, &helixv1.CheckpointRequest{
+			TaskId: sub.Task.ID, AttemptNumber: 1, State: []byte(state),
+		})
+	})
+	e.waitBlocked(1)
+	cancel := cancelAsync(e, sub.Run.ID)
+	e.waitBlocked(2)
+	release()
+
+	if r := await(t, checkpoint); r.err != nil || r.val == nil {
+		t.Fatalf("Checkpoint = %v, %v; want an ack", r.val, r.err)
+	}
+	if r := await(t, cancel); r.err != nil {
+		t.Fatalf("CancelRun: %v", r.err)
+	}
+	if got := e.str(`SELECT convert_from(state, 'UTF8') FROM checkpoints WHERE task_id = $1`, sub.Task.ID); got != state {
+		t.Errorf("stored checkpoint = %q, want %q", got, state)
+	}
+	if fj, ej, cfg := e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID), e.ejField(sub.Job.ID, "config"); fj != "cancelled" || ej != "failed" || cfg != `{"batch_size": 4}` {
+		t.Errorf("finetune=%s embedding=%s config=%s; want cancelled/failed with batch_size 4", fj, ej, cfg)
+	}
+}
+
+// A checkpoint queued behind an in-flight cancel is acknowledged and leaves the prior state and
+// job rows alone.
 func TestCheckpointRPC_QueuedBehindACancelChangesNothing(t *testing.T) {
 	e := newEnv(t)
 	sub := e.submit(true)
@@ -824,7 +853,7 @@ func TestCheckpointRPC_QueuedBehindACancelChangesNothing(t *testing.T) {
 		t.Fatalf("UpsertCheckpoint: %v", err)
 	}
 	before := e.checkpoint(sub.Task.ID)
-	srv := grpcserver.NewServer(e.s, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).WithEmbeddingJobs(e.ejs)
+	srv := e.server()
 
 	commit := e.beginCancel(sub.Run.ID)
 	time.Sleep(5 * time.Millisecond)

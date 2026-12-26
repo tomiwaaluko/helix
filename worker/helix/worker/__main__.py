@@ -323,7 +323,7 @@ async def _run_finetune_job(
             "triplets": 0,
         }
 
-    await emit_task_checkpoint("training")
+    await emit_task_checkpoint("training", config=DEFAULT_TRAIN_CONFIG.to_dict())
     async with _TRAINING_SLOTS:
         # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
         train_result: TrainResult = await asyncio.to_thread(
