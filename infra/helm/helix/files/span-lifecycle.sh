@@ -11,7 +11,23 @@ if ! rules=$(mc ilm rule ls --json "$target" 2>&1); then
     fi
 fi
 
-# mc generates a new ID on every add, even for identical rules.
-if ! printf '%s\n' "$rules" | grep -Eq '"Expiration":\{"Days":90\},"ID":"[^"]+","Filter":\{"Tag":\{"Key":"helix-retention","Value":"span-payload"\}\},"Status":"Enabled"'; then
-    mc ilm rule add --tags helix-retention=span-payload --expire-days 90 "$target"
+tag='"Key":"helix-retention","Value":"span-payload"'
+expiration='"Expiration":\{"Days":90\},"ID":'
+
+# Replace the old tag-only rule if this job ran before the prefix was added. Match
+# only the exact shape and generated ID of that rule, leaving other policies alone.
+legacy_ids=$(printf '%s\n' "$rules" |
+    grep -oE "\{$expiration\"[a-z0-9]{20}\",\"Filter\":\{\"Tag\":\{$tag\}\},\"Status\":\"Enabled\"\}" |
+    sed -E 's/.*"ID":"([^"]+)".*/\1/')
+for id in $legacy_ids; do
+    mc ilm rule rm --id "$id" "$target"
+done
+
+# Span keys are <year>/<month>/<day>/<span_id>.bin. S3 lifecycle prefixes are literal,
+# so the leading "2" covers every dated key until the year 3000 and never artifacts/.
+# mc reads and replaces the entire configuration on each edit. Skip the write when
+# the rule is already in place, and run this job separately from other lifecycle edits.
+filter="\{\"And\":\{\"Prefix\":\"2\",\"Tags\":\[\{$tag\}\]\}\}"
+if ! printf '%s\n' "$rules" | grep -Eq "\{$expiration\"[^\"]+\",\"Filter\":$filter,\"Status\":\"Enabled\"\}"; then
+    mc ilm rule add --prefix 2 --tags helix-retention=span-payload --expire-days 90 "$target"
 fi
