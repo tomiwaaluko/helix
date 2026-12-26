@@ -65,6 +65,12 @@ func (s *postgresStore) PruneRetention(ctx context.Context) (RetentionResult, er
 	}
 	defer conn.Release()
 
+	var cutoff time.Time
+	err = conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1), now() - interval '168 hours'",
+		int64(retentionLockKey)).Scan(&result.Acquired, &cutoff)
+	if err == nil && !result.Acquired {
+		return result, nil
+	}
 	// Unlock even if the caller cancelled. Discard the session if the lock state is unclear.
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
@@ -73,14 +79,8 @@ func (s *postgresStore) PruneRetention(ctx context.Context) (RetentionResult, er
 			_ = conn.Hijack().Close(cleanup)
 		}
 	}()
-	var cutoff time.Time
-	err = conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1), now() - interval '168 hours'",
-		int64(retentionLockKey)).Scan(&result.Acquired, &cutoff)
 	if err != nil {
 		return result, fmt.Errorf("store: acquire retention lock: %w", err)
-	}
-	if !result.Acquired {
-		return result, nil
 	}
 
 	for _, target := range []struct {

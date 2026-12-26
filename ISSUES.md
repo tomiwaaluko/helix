@@ -1264,6 +1264,10 @@
 - **Root cause:** Both targets invoke `npm install`. The local npm 11.6.2 re-resolved some optional dependencies and updated peer metadata.
 - **Fix:** Restored the lockfile after the checks. For direct web checks, `npm ci` installs from the committed lockfile.
 - **Guard:** The web CI job uses `npm ci`.
+- **S5.4a follow-up:** `next lint` generated an untracked `web/next-env.d.ts` that the
+  sandbox build-context check rejected. Remove the generated file before rehearsing.
+  `golangci-lint run ./...` also picked up third-party Go files under `web/node_modules`.
+  Lint `./cmd/...`, `./internal/...` and `./gen/...` directly when web dependencies are present.
 
 ### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
 

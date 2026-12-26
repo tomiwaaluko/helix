@@ -24,8 +24,10 @@ func TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches(t *testing.T) {
 		SELECT gen_random_uuid(), label, '{}', 'active', now() - age::interval
 		FROM (VALUES ('old', '8 days'), ('recent', '6 days'), ('claimed', '8 days')) AS seed(label, age)`)
 	e.exec(`INSERT INTO tasks (run_id, node_id, status, input, claimed_by)
-		SELECT id, node, CASE WHEN trace_id = 'live' THEN 'running' ELSE 'succeeded' END::task_status,
-		    '{}', CASE WHEN trace_id = 'live' THEN (SELECT id FROM workers WHERE pool = 'claimed') END
+		SELECT id, node, CASE WHEN trace_id <> 'live' THEN 'succeeded'
+		    WHEN node = 'checkpoint' THEN 'running' ELSE 'ready' END::task_status,
+		    '{}', CASE WHEN trace_id = 'live' AND node = 'checkpoint'
+		    THEN (SELECT id FROM workers WHERE pool = 'claimed') END
 		FROM runs CROSS JOIN (VALUES ('checkpoint'), ('outbox')) AS seed(node)`)
 	e.exec(`INSERT INTO checkpoints (task_id, state, updated_at)
 		SELECT t.id, ''::bytea, now() - CASE WHEN t.node_id = 'outbox' THEN interval '6 days' ELSE interval '8 days' END
@@ -40,6 +42,17 @@ func TestPruneRetentionKeepsLiveStateAndDrainsMultipleBatches(t *testing.T) {
 	e.exec(`INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
 		SELECT gen_random_uuid(), 'old', '{}', 'active', now() - interval '8 days'
 		FROM generate_series(1, 1001)`)
+	e.exec(`CREATE FUNCTION check_worker_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+		    IF (SELECT count(*) FROM deleted_workers) > 1000 THEN
+		        RAISE EXCEPTION 'retention exceeded the worker batch limit';
+		    END IF;
+		    RETURN NULL;
+		END
+		$$;
+		CREATE TRIGGER check_worker_batch AFTER DELETE ON workers
+		REFERENCING OLD TABLE AS deleted_workers FOR EACH STATEMENT
+		EXECUTE FUNCTION check_worker_batch()`)
 
 	var locked bool
 	e.scalar(&locked, `SELECT pg_try_advisory_lock(x'48454c4958524554'::bigint)`)
