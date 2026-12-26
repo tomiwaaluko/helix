@@ -5,6 +5,26 @@
 
 ---
 
+## 2026-12-25 19:19 -0500 - Codex CLI to next session (S5 plan review)
+
+The maintainer approved #30 and requested implementation with Codex subagents.
+The plan specifies run-before-task sweeper locking, joins the trainer before
+releasing its slot, and uses committed task output for reconciliation. No runtime
+code changed. Next: recheck #30, land it, then land S5.4c and implement S5.2a.
+The OCI boot volume is remote. The sandbox still needs OCI configuration and launch approval.
+
+```
+ebac74b Merge remote-tracking branch 'origin/master' into codex/s5-plan-review
+On branch codex/s5-plan-review
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   docs/s5-plan.md
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
 ## 2026-12-25 18:51 -0500 ? Codex CLI ? next session (first tagged release)
 
 **Task plan position:** First release published. The Helm defaults switch is on

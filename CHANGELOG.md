@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Documented the approved S5 plan for durable dispatch, task leases, cancellation and retention.
+
 - Helm now defaults to the published 0.2.0 orchestrator, collector and worker images.
 
 - **MinIO mirror, installable chart defaults, REST pool fix.** The two pinned Chainguard MinIO

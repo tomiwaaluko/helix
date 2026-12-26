@@ -53,15 +53,21 @@ committed in the same transaction as the task status (`pg.go:477-480` stores sta
 ```sql
 SELECT t.id, t.status, t.output
 FROM   finetune_jobs fj
-JOIN   tasks t ON t.run_id = fj.run_id AND t.node_id = 'root'
+JOIN   runs r ON r.id = fj.run_id
+JOIN   tasks t ON t.run_id = r.id AND t.node_id = 'root'
 WHERE  fj.status IN ('pending','mining','training','promoting')
   AND  t.status IN ('succeeded','failed','dead')
-  AND  fj.updated_at < now() - interval '1 minute'
-ORDER  BY fj.created_at
+  AND  r.finished_at < now() - interval '1 minute'
+ORDER  BY fj.created_at, fj.id
 LIMIT  50;
 ```
 
-For each row it calls `FinalizeFinetuneJob(id, output, status)` with `dead` mapped to `failed`.
+Treat the query as a candidate scan. Advance a cursor over `(fj.created_at, fj.id)` between
+batches and wrap at the end so repeated failures cannot block later jobs. Close the result set
+before calling the finalizer. Inline completion and reconciliation use the same committed
+`tasks.output` JSONB and task status, with `dead` mapped to `failed`. PostgreSQL may normalize
+numeric spellings in JSONB, so both paths validate the stored representation. Existing terminal
+projections are left alone.
 Replicas need no coordination: the finalizer writes only an in-flight job and takes locks in the
 standard order. Cancelled runs never match (their tasks are `cancelled`). The existing
 `finetune_jobs_status_idx` (`202606160001_finetune_jobs.up.sql:21`) serves the scan.
@@ -147,7 +153,9 @@ message HeartbeatRequest  { /* 1-3 unchanged */ repeated TaskRef in_flight_tasks
 - **CompleteTask** accepts only `result.attempt_number = tasks.attempt`; older attempts are
   `superseded`. Upserts the claim row's `task_attempts` instead of `ON CONFLICT DO NOTHING`
   (`pg.go:466-475`).
-- **Sweeper** (every 10 s, `FOR UPDATE SKIP LOCKED`): an expired `running` task gets `attempt+1`,
+- **Sweeper** (every 10 s): scan candidate IDs without taking task locks. For each candidate,
+  lock the run first and then the task, skipping busy rows in that order. Revalidate run status,
+  task status, attempt and expiry under the locks before writing. An expired `running` task gets `attempt+1`,
   back to `ready`, a new outbox row. Past `max_attempts` (D4) it becomes `dead` with a
   `dead_letter_queue` row and the run fails; S5.2a then fails the job projections. A `ready` task
   whose latest outbox row was published more than `HELIX_REDISPATCH_AFTER` ago (default 15 min)
@@ -183,13 +191,14 @@ message HeartbeatResponse { bool drain = 1; repeated TaskRef cancel_tasks = 2; }
 - On each heartbeat the server returns the refs from `in_flight_tasks` whose task or run is no
   longer live, so the worker hears about it within one heartbeat (~10 s). Queued tasks are covered by
   `ClaimTask` → `superseded`; nothing runs.
-- Worker keeps `task_id → asyncio.Task`; a cancel calls `.cancel()`, reports
-  `status="cancelled"` (the store returns `superseded`, `pg.go:453-455`), acks, and cleans the
-  output dir. `deep_research` is I/O-bound and stops at its next await.
-- Training runs in a thread (`worker/helix/worker/__main__.py:327-331`) and cannot be cancelled from
-  asyncio; it holds `_TRAINING_SLOTS` until the fit ends. Add a stop flag checked by a
-  training callback around `model.fit` (`worker/helix/rag/trainer/train.py:157`). The exact hook
-  depends on the pinned sentence-transformers version and still needs checking.
+- Worker keeps `task_id to asyncio.Task`. Cancellation stops I/O-bound work at its next await.
+  When cancellation hits threaded training, signal a cooperative stop flag and wait for the
+  training thread to exit while holding its slot. Shield the training future and its cleanup
+  from cancellation so repeated signals cannot release the slot early. The callback around
+  `model.fit` must check the stop flag using the pinned sentence-transformers version's hooks.
+  Even if the callback cannot interrupt the current fit, keep the slot until the thread exits.
+  Only then report `status="cancelled"` (the store returns `superseded`), ack and clean the
+  output directory.
 - Before `set_alias` (`promote.py:532`) the worker re-claims; `superseded` aborts the swap. A cancel
   in the milliseconds between that check and the swap still promotes (residual race, D6).
 - Mixed versions: an old worker ignores field 2 and behaves as today; an old orchestrator never
