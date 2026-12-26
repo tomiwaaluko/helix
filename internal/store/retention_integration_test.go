@@ -5,9 +5,14 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/golang-migrate/migrate/v4"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/tomiwaaluko/helix/internal/store"
@@ -227,5 +232,196 @@ func TestPruneRetentionRespectsAndReleasesMigratedTaskLeaseClaims(t *testing.T) 
 	}
 	if got := e.count(`SELECT count(*) FROM workers WHERE id = $1`, owner); got != 0 {
 		t.Fatalf("expired worker kept after claim completed")
+	}
+}
+
+func TestPruneRetentionPlannerUsesSupportingIndexes(t *testing.T) {
+	e := newEnv(t)
+	e.exec(`INSERT INTO workflows (name, version, spec, registered_by)
+		VALUES ('retention-plan', 1, '{}', 'test')`)
+	e.exec(`INSERT INTO runs (workflow_id, status, input, submitted_at, finished_at, submitted_by, trace_id)
+		SELECT w.id,
+		    CASE WHEN n <= 400 THEN 'succeeded' ELSE 'running' END::run_status,
+		    '{}',
+		    now() - interval '10 days',
+		    CASE WHEN n <= 400 THEN now() - interval '8 days' END,
+		    'test',
+		    'plan-' || n
+		FROM workflows w CROSS JOIN generate_series(1, 500) AS n
+		WHERE w.name = 'retention-plan'`)
+	e.exec(`INSERT INTO tasks (run_id, node_id, status, input)
+		SELECT r.id, 'root',
+		    CASE WHEN r.status = 'succeeded' THEN 'succeeded' ELSE 'ready' END::task_status,
+		    '{}'
+		FROM runs r`)
+	e.exec(`INSERT INTO checkpoints (task_id, state, updated_at)
+		SELECT t.id, ''::bytea,
+		    CASE WHEN t.status = 'succeeded' THEN now() - interval '8 days' ELSE now() - interval '1 day' END
+		FROM tasks t`)
+	e.exec(`INSERT INTO task_outbox (task_id, attempt_number, pool, envelope, created_at, published_at)
+		SELECT t.id, a.attempt_num, 'retention', ''::bytea, now() - interval '10 days',
+		    CASE WHEN a.attempt_num = 2 AND t.status = 'ready' THEN NULL
+		         WHEN t.status = 'succeeded' THEN now() - interval '8 days'
+		         ELSE now() - interval '1 day' END
+		FROM tasks t CROSS JOIN generate_series(1, 2) AS a(attempt_num)`)
+	e.exec(`ANALYZE checkpoints; ANALYZE task_outbox; ANALYZE tasks; ANALYZE runs`)
+
+	explain := func(query string, args ...any) string {
+		t.Helper()
+		tx, err := e.conn.Begin(e.ctx)
+		if err != nil {
+			t.Fatalf("begin explain tx: %v", err)
+		}
+		defer func() { _ = tx.Rollback(e.ctx) }()
+		if _, err := tx.Exec(e.ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+			t.Fatalf("disable seqscan: %v", err)
+		}
+		rows, err := tx.Query(e.ctx, "EXPLAIN (FORMAT TEXT) "+query, args...)
+		if err != nil {
+			t.Fatalf("explain query: %v", err)
+		}
+		lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatalf("collect explain lines: %v", err)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	cutoff := time.Now().UTC().Add(-168 * time.Hour)
+
+	cpPlan := explain(store.PruneCheckpointsQuery, cutoff, store.RetentionBatchSize)
+	t.Logf("pruneCheckpoints plan:\n%s", cpPlan)
+	if !strings.Contains(cpPlan, "checkpoints_updated_at_idx") {
+		t.Fatalf("pruneCheckpoints plan did not use checkpoints_updated_at_idx:\n%s", cpPlan)
+	}
+	if strings.Contains(cpPlan, "Seq Scan on checkpoints") {
+		t.Fatalf("pruneCheckpoints plan fell back to Seq Scan on checkpoints:\n%s", cpPlan)
+	}
+
+	outboxPlan := explain(store.PruneOutboxQuery, cutoff, store.RetentionBatchSize)
+	t.Logf("pruneOutbox plan:\n%s", outboxPlan)
+	if !strings.Contains(outboxPlan, "task_outbox_published_idx") {
+		t.Fatalf("pruneOutbox plan did not use task_outbox_published_idx:\n%s", outboxPlan)
+	}
+	if strings.Contains(outboxPlan, "Seq Scan on task_outbox") {
+		t.Fatalf("pruneOutbox plan fell back to Seq Scan on task_outbox:\n%s", outboxPlan)
+	}
+}
+
+func TestRetentionIndexesMigrationAppliesOnPopulatedDatabase(t *testing.T) {
+	dsn := os.Getenv("HELIX_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("HELIX_TEST_DATABASE_URL not set; start the dev stack with `make dev` and run `make test-store`")
+	}
+	ctx := context.Background()
+	adminConn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgx.Connect: %v", err)
+	}
+	defer adminConn.Close(ctx) //nolint:errcheck
+
+	schema := fmt.Sprintf("itest_retmig_%d", time.Now().UnixNano())
+	if _, err := adminConn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	t.Cleanup(func() {
+		c, err := pgx.Connect(context.Background(), dsn)
+		if err != nil {
+			return
+		}
+		defer c.Close(context.Background()) //nolint:errcheck
+		_, _ = c.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
+	})
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	schemaDSN := dsn + sep + "search_path=" + schema + "&application_name=" + schema
+
+	m, err := migrate.New("file://../../migrations", schemaDSN)
+	if err != nil {
+		t.Fatalf("migrate init: %v", err)
+	}
+	defer m.Close() //nolint:errcheck
+
+	if err := m.Migrate(202612240002); err != nil {
+		t.Fatalf("migrate to pre-index version 202612240002: %v", err)
+	}
+
+	conn, err := pgx.Connect(ctx, schemaDSN)
+	if err != nil {
+		t.Fatalf("pgx.Connect schema: %v", err)
+	}
+	defer conn.Close(ctx) //nolint:errcheck
+
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO workflows (name, version, spec, registered_by)
+		VALUES ('retention-mig', 1, '{}', 'test');
+		INSERT INTO runs (workflow_id, status, input, submitted_at, finished_at, submitted_by, trace_id)
+		SELECT id, state::run_status, '{}', now() - interval '10 days',
+		    CASE WHEN state = 'succeeded' THEN now() - interval '8 days' END, 'test', state
+		FROM workflows CROSS JOIN (VALUES ('succeeded'), ('running')) AS s(state);
+		INSERT INTO tasks (run_id, node_id, status, input)
+		SELECT id, 'root',
+		    CASE WHEN status = 'succeeded' THEN 'succeeded' ELSE 'ready' END::task_status,
+		    '{}'
+		FROM runs;
+		INSERT INTO checkpoints (task_id, state, updated_at)
+		SELECT id, ''::bytea, now() - interval '8 days' FROM tasks;
+		INSERT INTO task_outbox (task_id, attempt_number, pool, envelope, created_at, published_at)
+		SELECT t.id, a.attempt_num, 'retention', ''::bytea, now() - interval '10 days',
+		    CASE WHEN t.status = 'ready' AND a.attempt_num = 2 THEN NULL
+		         ELSE now() - interval '8 days' END
+		FROM tasks t CROSS JOIN (VALUES (1), (2)) AS a(attempt_num);
+		INSERT INTO workers (id, pool, capabilities, status, last_heartbeat)
+		VALUES (gen_random_uuid(), 'old', '{}', 'active', now() - interval '8 days');
+	`); err != nil {
+		t.Fatalf("populate pre-index database: %v", err)
+	}
+
+	if err := m.Up(); err != nil {
+		t.Fatalf("migrate Up on populated database: %v", err)
+	}
+
+	var version int64
+	var dirty bool
+	if err := conn.QueryRow(ctx, `SELECT version, dirty FROM schema_migrations`).Scan(&version, &dirty); err != nil {
+		t.Fatalf("read schema_migrations: %v", err)
+	}
+	if version != 202612260001 || dirty {
+		t.Fatalf("schema_migrations = (%d, dirty=%v), want (202612260001, dirty=false)", version, dirty)
+	}
+
+	var cpIdxDef, outboxIdxDef string
+	if err := conn.QueryRow(ctx,
+		`SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = 'checkpoints' AND indexname = 'checkpoints_updated_at_idx'`,
+		schema,
+	).Scan(&cpIdxDef); err != nil {
+		t.Fatalf("checkpoints_updated_at_idx missing: %v", err)
+	}
+	if err := conn.QueryRow(ctx,
+		`SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = 'task_outbox' AND indexname = 'task_outbox_published_idx'`,
+		schema,
+	).Scan(&outboxIdxDef); err != nil {
+		t.Fatalf("task_outbox_published_idx missing: %v", err)
+	}
+	if !strings.Contains(outboxIdxDef, "WHERE (published_at IS NOT NULL)") {
+		t.Fatalf("task_outbox_published_idx is not partial on published_at IS NOT NULL: %s", outboxIdxDef)
+	}
+
+	s, err := store.NewPostgresStore(ctx, schemaDSN, false)
+	if err != nil {
+		t.Fatalf("NewPostgresStore: %v", err)
+	}
+	defer s.Close()
+
+	res, err := s.PruneRetention(ctx)
+	if err != nil {
+		t.Fatalf("PruneRetention after migration: %v", err)
+	}
+	want := store.RetentionResult{Acquired: true, Checkpoints: 1, Outbox: 3, Workers: 1}
+	if res != want {
+		t.Fatalf("PruneRetention = %+v, want %+v", res, want)
 	}
 }

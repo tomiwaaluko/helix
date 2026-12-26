@@ -123,6 +123,7 @@ CREATE TABLE checkpoints (
   state       BYTEA NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX checkpoints_updated_at_idx ON checkpoints (updated_at, task_id);
 ```
 
 ### `dead_letter_queue`

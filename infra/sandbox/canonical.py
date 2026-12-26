@@ -13,10 +13,10 @@ PACK_FORMAT = 2
 RETRIEVAL_PROFILE = "sbx03-hash16-bm25-overlap-v1"
 ANCHOR_TOKEN = "__SBX_RESTORE_ANCHOR__"
 ANCHOR_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$")
-# The pinned pack describes its original insert schema. The reviewed outbox and
-# lease migrations leave those inserts valid and add no rows of their own.
+# The pinned pack describes its original insert schema. The reviewed outbox, lease, and
+# retention-index migrations leave those inserts valid and add no rows of their own.
 PG_VERSION = 202612150001
-PG_RESTORE_VERSION = 202612240002
+PG_RESTORE_VERSION = 202612260001
 PG_RESTORE_DEFAULTS: dict[str, dict[str, int | None]] = {
     "runs": {"idempotency_key": None},
     "tasks": {"attempt": 1, "claimed_by": None, "lease_expires_at": None},
