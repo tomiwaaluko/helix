@@ -4,6 +4,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -331,5 +332,83 @@ func TestTaskLeaseJetStreamDuplicateAndRecovery(t *testing.T) {
 	requireCompletion(e, s, sub.Task.ID, attempt, other, "accepted")
 	if err := retry.AckSync(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNonLiveTasksAndCancelledCompletion(t *testing.T) {
+	e := newEnv(t)
+	s := openLeaseStore(t, e, true)
+	owner := e.worker()
+
+	liveRun := createLeaseRun(e, "deep_research")
+	cancelledRun := createLeaseRun(e, "deep_research")
+	cancelledTaskRun := createLeaseRun(e, "deep_research")
+	supersededRun := createLeaseRun(e, "deep_research")
+	requireClaim(e, s, liveRun.Task.ID, 1, owner, "granted")
+
+	if err := s.CancelRun(e.ctx, cancelledRun.Run.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE tasks SET status = 'cancelled' WHERE id = $1`, cancelledTaskRun.Task.ID)
+	e.exec(`UPDATE tasks SET attempt = 2 WHERE id = $1`, supersededRun.Task.ID)
+
+	const missingTaskID = "00000000-0000-0000-0000-000000000001"
+	refs := []store.TaskRef{
+		{TaskID: liveRun.Task.ID, AttemptNumber: 1},
+		{TaskID: cancelledRun.Task.ID, AttemptNumber: 1},
+		{TaskID: cancelledTaskRun.Task.ID, AttemptNumber: 1},
+		{TaskID: supersededRun.Task.ID, AttemptNumber: 1},
+		{TaskID: missingTaskID, AttemptNumber: 1},
+	}
+	nonLive, err := s.NonLiveTasks(e.ctx, refs)
+	if err != nil {
+		t.Fatalf("NonLiveTasks: %v", err)
+	}
+	want := []store.TaskRef{
+		{TaskID: cancelledRun.Task.ID, AttemptNumber: 1},
+		{TaskID: cancelledTaskRun.Task.ID, AttemptNumber: 1},
+		{TaskID: supersededRun.Task.ID, AttemptNumber: 1},
+		{TaskID: missingTaskID, AttemptNumber: 1},
+	}
+	if len(nonLive) != len(want) {
+		t.Fatalf("NonLiveTasks = %+v, want %+v", nonLive, want)
+	}
+	for i := range want {
+		if nonLive[i] != want[i] {
+			t.Fatalf("NonLiveTasks[%d] = %+v, want %+v", i, nonLive[i], want[i])
+		}
+	}
+
+	// Reporting status="cancelled" returns "superseded" on cancelled or superseded tasks,
+	// and rejects a live current attempt without mutating state.
+	for _, tc := range []struct {
+		name    string
+		taskID  string
+		attempt int
+		want    string
+		wantErr error
+	}{
+		{"cancelled run", cancelledRun.Task.ID, 1, "superseded", nil},
+		{"superseded attempt", supersededRun.Task.ID, 1, "superseded", nil},
+		{"live task", liveRun.Task.ID, 1, "", store.ErrInvalidStatus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disp, err := s.CompleteTask(e.ctx, store.TaskResult{
+				TaskID: tc.taskID, AttemptNumber: tc.attempt, WorkerID: owner,
+				Status: "cancelled", OutputJSON: []byte(`{}`), Error: "cancelled",
+			})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("CompleteTask err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || disp != tc.want {
+				t.Fatalf("CompleteTask = %q, %v; want %s", disp, err, tc.want)
+			}
+		})
+	}
+	if e.runStatus(liveRun.Run.ID) != "running" || e.taskStatus(liveRun.Task.ID) != "running" {
+		t.Fatal("rejected cancelled report mutated live run or task")
 	}
 }

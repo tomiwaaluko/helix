@@ -5,6 +5,104 @@
 
 ---
 
+## 2026-12-26 08:38 -05:00 — Antigravity → next session (S5.3 cancellation propagation)
+
+**Task plan position:** Implemented S5.3 (cancellation reaches running workers, section 3 of
+`docs/s5-plan.md`) on branch `t3/s5-3-cancellation-running-workers` from `origin/master`
+(`b04e6b5`).
+
+**Shipped:**
+- Proto & stubs: added `repeated TaskRef cancel_tasks = 2;` to `HeartbeatResponse` in
+  `proto/helix/v1/orchestrator.proto` and regenerated `gen/go/helix/v1/orchestrator.pb.go` and
+  `worker/helix/v1/orchestrator_pb2.py` with the committed toolchain versions (`protoc` 3.21.12,
+  `protoc-gen-go` v1.36.11, `protoc-gen-go-grpc` 1.6.2, `grpcio-tools` 1.81.1 / protobuf 6.33.5)
+  with zero version-only churn.
+- Orchestrator store & gRPC: added `Store.NonLiveTasks` (`internal/store/leases.go`) to return
+  non-live, missing, or attempt-superseded `in_flight_tasks` refs on `Heartbeat`
+  (`internal/grpc/server.go`, `internal/grpc/leases.go`); updated `validateReportedStatus`,
+  `completeTaskCode`, and `CompleteTask` (`internal/grpc/validate.go`, `internal/store/errors.go`,
+  `internal/store/pg.go`) so worker `status="cancelled"` returns `"superseded"` on non-live or
+  superseded attempts and `InvalidArgument` (`ErrInvalidStatus`) if the current attempt is still live.
+- Python worker & trainer: updated `RemoteEngine` (`worker/helix/runtime/remote_engine.py`) to
+  include active in-flight tasks in `HeartbeatRequest.in_flight_tasks`, cancel matching in-flight
+  handler tasks on `HeartbeatResponse.cancel_tasks`, and report `status="cancelled"` (while
+  preserving shutdown nak semantics). Updated `train_embedding` (`worker/helix/rag/trainer/train.py`)
+  to use `SentenceTransformerTrainer` with `_StopTrainingCallback` (`TrainerCallback`) and
+  `stop_event`, and `_run_finetune_job` (`worker/helix/worker/__main__.py`) to cooperatively set
+  `stop_training`, shield training and cleanup from repeated cancellations while holding
+  `_TRAINING_SLOTS` until the training thread exits, and remove `output_dir`. Wired pre-`set_alias`
+  re-claim (`_reclaim_task` → `_TaskCtx.reclaim` → `promote_candidate(..., before_promote=...)` in
+  `worker/helix/rag/promotion/promote.py`).
+- Docs & tests: updated `docs/api.md`, `docs/architecture.md`, and `CHANGELOG.md`; added Go unit,
+  Postgres+NATS integration, and Python unit tests.
+
+**Verification:**
+- `gofmt -l cmd internal gen` (empty), `go vet ./cmd/... ./internal/... ./gen/...`,
+  `go vet -tags integration ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run ./cmd/... ./internal/... ./gen/...`,
+  `golangci-lint run --build-tags integration ./cmd/... ./internal/... ./gen/...` (0 issues).
+- `go test -count=1 ./cmd/... ./internal/... ./gen/...` passed across all packages.
+- Integration suites against throwaway `postgres:15` and `nats:2.10` (`-js`) containers
+  (`go test -tags integration ./cmd/orchestrator/ ./internal/store/... -count=1 -timeout 240s -v`):
+  all `cmd/orchestrator` and `internal/store` tests passed including `TestNonLiveTasksAndCancelledCompletion`
+  and `TestTaskLeaseJetStreamDuplicateAndRecovery`; containers removed afterwards.
+- Worker checks: `ruff format --check .`, `ruff check .`, `mypy --strict helix/` passed (52 files);
+  `pytest` on `test_remote_engine_ack.py`, `test_remote_engine_leases.py`, `test_trainer.py`,
+  `test_promotion.py` passed (139 passed), `test_finetune_worker.py` passed (57 passed, 2 pre-existing
+  Windows path assertions deselected), and full `tests/ --ignore=tests/integration` (with the 2
+  Windows path tests deselected) had 540 passed, 104 skipped, 1 pre-existing Windows CRLF failure in
+  `tests/test_cli.py::test_cli_finetune_full_loop`.
+
+**Next:** S5.4b (`HELIX_TASKS` stream limits) after S5.3 merges.
+
+**Open questions and gotchas:** `SentenceTransformer.fit` only attaches its `callback` argument when
+`evaluator` is provided and does not set `control.should_training_stop`, so `_default_train_fn`
+uses `SentenceTransformerTrainer` with a `TrainerCallback`. `validateReportedStatus` now permits
+`"cancelled"` to reach `store.CompleteTask` so cancelled/superseded tasks return `"superseded"` as
+planned while `ErrInvalidStatus` prevents a live task from being self-cancelled via `CompleteTask`.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+b04e6b5 Add task leases and recover abandoned dispatches (S5.2c) (#48)
+On branch t3/s5-3-cancellation-running-workers
+Your branch is up to date with 'origin/master'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   CHANGELOG.md
+	modified:   docs/api.md
+	modified:   docs/architecture.md
+	modified:   gen/go/helix/v1/orchestrator.pb.go
+	modified:   internal/grpc/leases.go
+	modified:   internal/grpc/leases_test.go
+	modified:   internal/grpc/server.go
+	modified:   internal/grpc/server_test.go
+	modified:   internal/grpc/validate.go
+	modified:   internal/grpc/validate_test.go
+	modified:   internal/store/errors.go
+	modified:   internal/store/leases.go
+	modified:   internal/store/leases_integration_test.go
+	modified:   internal/store/pg.go
+	modified:   internal/store/store.go
+	modified:   internal/testutil/mock.go
+	modified:   proto/helix/v1/orchestrator.proto
+	modified:   worker/helix/rag/promotion/promote.py
+	modified:   worker/helix/rag/trainer/train.py
+	modified:   worker/helix/runtime/remote_engine.py
+	modified:   worker/helix/v1/orchestrator_pb2.py
+	modified:   worker/helix/worker/__main__.py
+	modified:   worker/tests/test_finetune_worker.py
+	modified:   worker/tests/test_promotion.py
+	modified:   worker/tests/test_remote_engine_leases.py
+	modified:   worker/tests/test_trainer.py
+
+no changes added to commit (use "git add <file>..." to update what will be committed)
+```
+
+---
+
 ## 2026-12-26 07:51 -05:00 — Antigravity → next session (PR #48 optional proto scalars)
 
 **Task plan position:** Fixed the open Codex review finding on PR #48 (`t3/task-leases-sweeper`

@@ -114,3 +114,48 @@ func (s *postgresStore) RenewTaskLeases(ctx context.Context, workerID string, re
 	}
 	return nil
 }
+
+// NonLiveTasks returns the subset of refs whose task or run is no longer live
+// (missing, terminal, or superseded by a newer attempt), preserving input order.
+func (s *postgresStore) NonLiveTasks(ctx context.Context, refs []TaskRef) ([]TaskRef, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(refs))
+	attempts := make([]int, 0, len(refs))
+	for _, ref := range refs {
+		ids = append(ids, ref.TaskID)
+		attempts = append(attempts, ref.AttemptNumber)
+	}
+	rows, err := s.pool.Query(ctx, `
+		WITH refs AS (
+			SELECT ord, id::uuid AS task_id, attempt
+			FROM unnest($1::text[], $2::int[]) WITH ORDINALITY AS u(id, attempt, ord)
+		)
+		SELECT refs.task_id::text, refs.attempt
+		FROM refs
+		LEFT JOIN tasks t ON t.id = refs.task_id
+		LEFT JOIN runs r ON r.id = t.run_id
+		WHERE t.id IS NULL
+		   OR r.id IS NULL
+		   OR r.status NOT IN ('pending', 'running')
+		   OR t.status IN ('succeeded', 'failed', 'cancelled', 'dead')
+		   OR t.attempt <> refs.attempt
+		ORDER BY refs.ord`, ids, attempts)
+	if err != nil {
+		return nil, fmt.Errorf("store: check non-live tasks: %w", err)
+	}
+	defer rows.Close()
+	var nonLive []TaskRef
+	for rows.Next() {
+		var ref TaskRef
+		if err := rows.Scan(&ref.TaskID, &ref.AttemptNumber); err != nil {
+			return nil, fmt.Errorf("store: scan non-live task: %w", err)
+		}
+		nonLive = append(nonLive, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate non-live tasks: %w", err)
+	}
+	return nonLive, nil
+}

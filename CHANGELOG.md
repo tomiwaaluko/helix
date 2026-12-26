@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Propagated run and task cancellations to running workers through `HeartbeatResponse.cancel_tasks` (S5.3). Workers cancel matching in-flight handlers within one heartbeat, cooperatively stop threaded embedding training via a `SentenceTransformerTrainer` callback while holding the training slot until the thread exits, clean up the checkpoint directory, report `status="cancelled"` (`superseded` on non-live or superseded attempts, `InvalidArgument` if the current attempt is still live), and re-claim via `ClaimTask` before swapping `corpus.active`.
+
 - Added opt-in per-task claims and heartbeat renewals: `HELIX_TASK_LEASES` on the orchestrator and `HELIX_WORKER_TASK_LEASES=1` on workers, both off by default. Lease enforcement recovers expired and unclaimed deliveries through the outbox and fails runs and linked jobs when the retry budget is exhausted (S5.2c).
 
 - Task results and checkpoints are accepted only for a task's current attempt and, on a claimed task, only from the worker that holds the claim, in every lease mode. Cancelling a run closes its claimed attempt. A claim must come from a registered worker (`tasks.claimed_by` references `workers`); a worker the orchestrator no longer knows registers again. Workers retry a claim whose response was lost and replace a heartbeat stream that stops answering.

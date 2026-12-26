@@ -903,3 +903,32 @@ async def test_promotion_lock_survives_redis_blip_after_the_swap(fail_on: str) -
     assert swapped
     if fail_on == "reacquire":
         assert lock.renewals >= 2, "renewer must keep retrying after a blip"
+
+
+async def test_promote_candidate_aborts_swap_when_before_promote_returns_false(
+    corpus: str, tmp_path: Path
+) -> None:
+    import asyncio
+
+    coll = candidate_collection("job-cancel")
+    adapter = _StubAdapter()
+    store = await _make_store(tmp_path, job_id="job-cancel")
+    try:
+        result = await promote_candidate(
+            "ckpt",
+            corpus,
+            _CANARY,
+            "job-cancel",
+            checkpoint_uri="ckpt",
+            adapter=adapter,  # type: ignore[arg-type]
+            store=store,
+            index_fn=_make_index_fn(),
+            retrieve_fn=_make_retrieve_fn([_NEG_ID], [_GOLD_ID], coll),
+            before_promote=lambda: asyncio.sleep(0, result=False),
+        )
+    finally:
+        await store.__aexit__(None, None, None)
+
+    assert result.status == "archived"
+    assert result.metrics["reason"] == "cancelled"
+    assert adapter.aliases == {}

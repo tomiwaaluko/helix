@@ -228,3 +228,51 @@ async def test_embedding_job_lifecycle(tmp_path: Path) -> None:
 async def test_get_embedding_job_missing_returns_none(tmp_path: Path) -> None:
     async with SqliteStore(tmp_path / "helix.db") as store:
         assert await store.get_embedding_job("nope") is None
+
+
+def test_stop_training_callback_sets_should_training_stop_when_signalled() -> None:
+    import threading
+
+    from transformers import TrainerControl, TrainerState, TrainingArguments
+
+    from helix.rag.trainer.train import _StopTrainingCallback
+
+    stop_event = threading.Event()
+    cb = _StopTrainingCallback(stop_event)
+    args = TrainingArguments(output_dir="unused")
+    state = TrainerState()
+    control = TrainerControl()
+
+    cb.on_step_end(args, state, control)
+    assert control.should_training_stop is False
+
+    stop_event.set()
+    cb.on_step_end(args, state, control)
+    assert control.should_training_stop is True
+
+    control2 = TrainerControl()
+    cb.on_step_begin(args, state, control2)
+    assert control2.should_training_stop is True
+
+
+def test_train_embedding_respects_pre_set_stop_event(tmp_path: Path) -> None:
+    import threading
+    from unittest.mock import MagicMock, patch
+
+    triplets = build_triplets([_case()], _CORPUS)
+    stop_event = threading.Event()
+    stop_event.set()
+    model = MagicMock(max_seq_length=512)
+    trainer = MagicMock()
+
+    with (
+        patch("helix.rag.trainer.train.load_model", return_value=model),
+        patch(
+            "sentence_transformers.sentence_transformer.trainer.SentenceTransformerTrainer",
+            return_value=trainer,
+        ),
+    ):
+        train_embedding(triplets, tmp_path / "out", stop_event=stop_event)
+
+    trainer.train.assert_not_called()
+    model.save.assert_not_called()

@@ -284,3 +284,127 @@ async def test_a_heartbeat_outage_does_not_register_again(monkeypatch: pytest.Mo
     await _beat(h, streams, monkeypatch)
     assert h.stub.registrations == 0
     assert set(streams.opened[1]) == {"worker-1"}
+
+
+# ── cancellation propagation (S5.3) ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("task_leases", [True, False])
+async def test_cancel_during_slow_handler_stops_it_and_reports_cancelled(
+    task_leases: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(remote_engine, "_HEARTBEAT_RECONNECT_S", 0)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow() -> dict[str, str]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return {}
+
+    h = Harness(slow, task_leases=task_leases, heartbeat_interval_s=0.01)
+    h.stub.lease_disposition = "granted"
+
+    async def cancel_on_second_beat(
+        requests: AsyncIterator[orchestrator_pb2.HeartbeatRequest],
+    ) -> AsyncIterator[orchestrator_pb2.HeartbeatResponse]:
+        seen = 0
+        async for req in requests:
+            seen += 1
+            if seen >= 2 and req.in_flight_tasks:
+                yield orchestrator_pb2.HeartbeatResponse(cancel_tasks=list(req.in_flight_tasks))
+            else:
+                yield orchestrator_pb2.HeartbeatResponse()
+
+    async def complete_task(
+        request: orchestrator_pb2.CompleteTaskRequest, **_: Any
+    ) -> orchestrator_pb2.CompleteTaskResponse:
+        h.stub.attempts.append(request.result)
+        h.events.append("reported")
+        h.stub.results.append(request.result)
+        return orchestrator_pb2.CompleteTaskResponse(disposition="superseded")
+
+    h.stub.Heartbeat = cancel_on_second_beat  # type: ignore[method-assign]
+    h.stub.CompleteTask = complete_task  # type: ignore[method-assign]
+    h.engine._running = True
+    hb = asyncio.create_task(h.engine._heartbeat_loop())
+    try:
+        delivery = asyncio.create_task(h.engine._process(h.msg()))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(delivery, timeout=2)
+    finally:
+        h.engine._running = False
+        hb.cancel()
+        await asyncio.gather(hb, return_exceptions=True)
+
+    assert cancelled.is_set()
+    assert h.events == ["handler", "reported", "ack"]
+    assert h.stub.results[0].status == "cancelled"
+    assert not h.engine._heartbeat_request().in_flight_tasks
+
+
+async def test_cancel_before_claim_never_starts_handler() -> None:
+    h = Harness(task_leases=True, claim_retry_delays=())
+    h.stub.lease_disposition = "superseded"
+    await h.engine._process(h.msg())
+    assert h.runs == 0
+    assert h.events == ["ack"]
+    assert h.stub.results == []
+
+
+async def test_cancel_response_ignores_other_attempts_and_already_reporting_tasks() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler() -> dict[str, str]:
+        started.set()
+        await release.wait()
+        return {"answer": "ok"}
+
+    h = Harness(handler, task_leases=True)
+    h.stub.lease_disposition = "granted"
+    delivery = asyncio.create_task(h.engine._process(h.msg()))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    # Wrong attempt number must not cancel the active attempt 1.
+    h.engine._cancel_in_flight("task-1", 2)
+    await asyncio.sleep(0.02)
+    assert ("task-1", 1) in h.engine._active_handlers
+
+    release.set()
+    await delivery
+    assert h.stub.results[0].status == "succeeded"
+
+
+async def test_reclaim_before_promote_checks_claim_with_task_owner() -> None:
+    from helix.runtime.remote_engine import _current_task
+
+    reclaim_results: list[bool] = []
+
+    async def handler() -> dict[str, str]:
+        ctx = _current_task.get()
+        assert ctx is not None and ctx.reclaim is not None
+        reclaim_results.append(await ctx.reclaim())
+        reclaim_results.append(await ctx.reclaim())
+        return {}
+
+    h = Harness(handler, task_leases=True, claim_retry_delays=())
+    h.stub.claim_errors = []
+    # First ClaimTask grants the task; first reclaim returns granted; second returns superseded.
+    dispositions = ["granted", "granted", "superseded"]
+
+    async def claim_seq(
+        request: orchestrator_pb2.ClaimTaskRequest, **_: Any
+    ) -> orchestrator_pb2.ClaimTaskResponse:
+        h.stub.claims.append(request)
+        return orchestrator_pb2.ClaimTaskResponse(disposition=dispositions.pop(0), lease_seconds=30)
+
+    h.stub.ClaimTask = claim_seq  # type: ignore[method-assign]
+    await h.engine._process(h.msg())
+    assert reclaim_results == [True, False]
+    assert len(h.stub.claims) == 3
+    assert all(c.worker_id == "worker-1" for c in h.stub.claims)

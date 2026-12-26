@@ -18,10 +18,13 @@ needs reproducible candidates).
 
 from __future__ import annotations
 
+import math
+import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from os import PathLike
 from pathlib import Path
+from typing import Any
 
 from helix.rag.trainer.triplets import Triplet
 from helix.tools.model_policy import load_model
@@ -127,13 +130,67 @@ def _normalize_nomic_checkpoint(output_dir: str) -> int:
     return rewritten
 
 
+class _StopTrainingCallback:
+    """Checks *stop_event* on trainer step boundaries without eager transformers import."""
+
+    def __init__(self, stop_event: threading.Event) -> None:
+        self._stop_event = stop_event
+
+    def on_epoch_begin(self, args: object, state: object, control: Any, **_: object) -> None:
+        if self._stop_event.is_set():
+            control.should_training_stop = True
+
+    def on_step_begin(self, args: object, state: object, control: Any, **_: object) -> None:
+        if self._stop_event.is_set():
+            control.should_training_stop = True
+
+    def on_step_end(self, args: object, state: object, control: Any, **_: object) -> None:
+        if self._stop_event.is_set():
+            control.should_training_stop = True
+
+    def as_trainer_callback(self) -> Any:
+        from transformers import TrainerCallback
+
+        hook = self
+
+        class _Hook(TrainerCallback):
+            def on_epoch_begin(
+                self, args: object, state: object, control: Any, **kwargs: object
+            ) -> None:
+                hook.on_epoch_begin(args, state, control, **kwargs)
+
+            def on_step_begin(
+                self, args: object, state: object, control: Any, **kwargs: object
+            ) -> None:
+                hook.on_step_begin(args, state, control, **kwargs)
+
+            def on_step_end(
+                self, args: object, state: object, control: Any, **kwargs: object
+            ) -> None:
+                hook.on_step_end(args, state, control, **kwargs)
+
+        return _Hook()
+
+
 def _default_train_fn(
-    base_model: str, triplets: list[Triplet], output_dir: str, config: TrainConfig
+    base_model: str,
+    triplets: list[Triplet],
+    output_dir: str,
+    config: TrainConfig,
+    *,
+    stop_event: threading.Event | None = None,
 ) -> None:
     """Real backend: sentence-transformers MultipleNegativesRankingLoss fit + save."""
-    from sentence_transformers import InputExample, SentenceTransformer
+    from datasets import Dataset  # type: ignore[import-untyped]  # datasets has no py.typed
+    from sentence_transformers import SentenceTransformer
     from sentence_transformers.losses import MultipleNegativesRankingLoss
-    from torch.utils.data import DataLoader
+    from sentence_transformers.sentence_transformer.trainer import SentenceTransformerTrainer
+    from sentence_transformers.sentence_transformer.training_args import (
+        SentenceTransformerTrainingArguments,
+    )
+
+    if stop_event is not None and stop_event.is_set():
+        return
 
     _seed_everything(config.seed)
 
@@ -150,23 +207,40 @@ def _default_train_fn(
     # <=512 tokens) so a stray long passage cannot balloon training memory; this is
     # a no-op for in-distribution passages but bounds the worst case on the CPU box.
     model.max_seq_length = min(model.max_seq_length or _MAX_TRAIN_SEQ_LEN, _MAX_TRAIN_SEQ_LEN)
-    examples = [InputExample(texts=t.to_texts()) for t in triplets]
-    # A list of InputExample is the canonical sentence-transformers map-style
-    # dataset (supports __getitem__/__len__); torch's stub only accepts Dataset.
-    loader: DataLoader[InputExample] = DataLoader(
-        examples,  # type: ignore[arg-type]  # list[InputExample] satisfies __getitem__/__len__
-        shuffle=True,
-        batch_size=config.batch_size,
+    texts = [t.to_texts() for t in triplets]
+    dataset = Dataset.from_dict(
+        {f"sentence_{idx}": list(col) for idx, col in enumerate(zip(*texts, strict=False))}
     )
     loss = MultipleNegativesRankingLoss(model)
-    warmup_steps = int(len(loader) * config.epochs * config.warmup_ratio)
-    model.fit(
-        train_objectives=[(loader, loss)],
-        epochs=config.epochs,
+    steps_per_epoch = math.ceil(len(triplets) / config.batch_size)
+    warmup_steps = int(steps_per_epoch * config.epochs * config.warmup_ratio)
+    args = SentenceTransformerTrainingArguments(
+        output_dir=output_dir,
+        num_train_epochs=config.epochs,
+        per_device_train_batch_size=config.batch_size,
+        learning_rate=config.lr,
         warmup_steps=warmup_steps,
-        optimizer_params={"lr": config.lr},
-        show_progress_bar=False,
+        weight_decay=0.01,
+        max_grad_norm=1.0,
+        seed=config.seed,
+        save_strategy="no",
+        eval_strategy="no",
+        disable_tqdm=True,
+        report_to="none",
     )
+    callbacks = [_StopTrainingCallback(stop_event).as_trainer_callback()] if stop_event else None
+    trainer = SentenceTransformerTrainer(
+        model=model,
+        args=args,
+        train_dataset=dataset,
+        loss=loss,
+        callbacks=callbacks,
+    )
+    if stop_event is not None and stop_event.is_set():
+        return
+    trainer.train()
+    if stop_event is not None and stop_event.is_set():
+        return
     # create_model_card=False: we never consume the HF model card for an internal
     # checkpoint, so skip its "Computing widget examples" inference pass. (The peak
     # memory that OOM-killed early runs was the fit itself — see _train_batch_size /
@@ -182,6 +256,7 @@ def train_embedding(
     base_model: str = DEFAULT_BASE_MODEL,
     config: TrainConfig | None = None,
     train_fn: TrainFn | None = None,
+    stop_event: threading.Event | None = None,
 ) -> TrainResult:
     """Fine-tune ``base_model`` on ``triplets`` and save to ``output_dir``.
 
@@ -195,8 +270,10 @@ def train_embedding(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    backend = train_fn or _default_train_fn
-    backend(base_model, triplets, str(out), cfg)
+    if train_fn is not None:
+        train_fn(base_model, triplets, str(out), cfg)
+    else:
+        _default_train_fn(base_model, triplets, str(out), cfg, stop_event=stop_event)
 
     return TrainResult(
         base_model=base_model,

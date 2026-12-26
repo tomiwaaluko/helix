@@ -173,6 +173,7 @@ func TestCompleteTask_StoreError_StatusSaysWhetherARetryCanSucceed(t *testing.T)
 		"NUL in JSONB":             {pgError("22P05"), codes.InvalidArgument},
 		"worker ID is not a UUID":  {pgError("22P02"), codes.InvalidArgument},
 		"invalid byte in a string": {pgError("22021"), codes.InvalidArgument},
+		"cancelled on live task":   {fmt.Errorf("store: %w", store.ErrInvalidStatus), codes.InvalidArgument},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := startServer(t, &testutil.MockStore{

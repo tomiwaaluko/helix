@@ -22,6 +22,7 @@ import shutil
 import signal
 import sys
 import tarfile
+import threading
 import traceback
 import uuid
 from pathlib import Path
@@ -50,7 +51,7 @@ from helix.rag.promotion.promote import (
 from helix.rag.retriever import HybridRetriever
 from helix.rag.trainer.train import DEFAULT_TRAIN_CONFIG, TrainResult, train_embedding
 from helix.rag.trainer.triplets import build_triplets
-from helix.runtime.remote_engine import RemoteEngine, emit_task_checkpoint
+from helix.runtime.remote_engine import RemoteEngine, _current_task, emit_task_checkpoint
 from helix.tools.blob import BlobStore, BlobStoreConfigError
 from helix.tools.bm25 import BM25Index
 from helix.tools.llm_cache import LLMCache
@@ -211,6 +212,7 @@ async def _promote_job(
             span_logger=span_logger,
         )
         async with promotion_lock(corpus_alias, redis):
+            task_ctx = _current_task.get()
             result = await promote_candidate(
                 checkpoint_dir=output_dir,
                 corpus_path=str(corpus_path),
@@ -224,6 +226,7 @@ async def _promote_job(
                 active_alias=corpus_alias,
                 canary_uses=canary_uses,
                 canary_sha256=eval_sha256,
+                before_promote=task_ctx.reclaim if task_ctx is not None else None,
             )
             try:
                 await prune_candidates(adapter, alias=corpus_alias)
@@ -324,47 +327,80 @@ async def _run_finetune_job(
         }
 
     await emit_task_checkpoint("training", config=DEFAULT_TRAIN_CONFIG.to_dict())
-    async with _TRAINING_SLOTS:
-        # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
-        train_result: TrainResult = await asyncio.to_thread(
-            train_embedding, triplets, output_dir, config=DEFAULT_TRAIN_CONFIG
-        )
-        logger.info(
-            "finetune_job %s: trained %d triplets → %s",
-            job_id,
-            train_result.triplets_count,
-            output_dir,
-        )
-
-        # Upload before the canary: a promoted candidate must be loadable by every research
-        # worker, so without an artifact store (S3 unset) promote_candidate refuses the swap.
-        artifact_uri = await _upload_artifact(output_dir, job_id)
-
-        # Phase 3: promote with the same hybrid canary as `helix finetune`.
-        # The promotion outcome is returned; Postgres finetune_jobs is updated by
-        # the orchestrator's CompleteTask hook, not from here.
-        await emit_task_checkpoint("evaluating")
-        try:
-            promote_result = await _promote_job(
-                job_id=job_id,
-                output_dir=output_dir,
-                eval_path=eval_path,
-                corpus_path=corpus_path,
-                corpus_alias=corpus_alias,
-                bm25_path=data.bm25,
-                models_dir=data.models,
-                checkpoint_uri=artifact_uri,
-                redis=redis,
-                span_logger=span_logger,
-                gate=gate,
-                canary_uses=canary_uses,
+    stop_training = threading.Event()
+    try:
+        async with _TRAINING_SLOTS:
+            # Training runs for minutes to hours; off the event loop so heartbeats keep flowing.
+            # Shield the training future so repeated cancellations cannot release the slot before
+            # the training thread has actually exited.
+            train_fut = asyncio.create_task(
+                asyncio.to_thread(
+                    train_embedding,
+                    triplets,
+                    output_dir,
+                    config=DEFAULT_TRAIN_CONFIG,
+                    stop_event=stop_training,
+                )
             )
-        except BaseException as exc:
-            # The traceback pins _promote_job's frame and with it the canary models.
-            traceback.clear_frames(exc.__traceback__)
-            raise
-        finally:
-            _release_models()
+            cancelled = False
+            while not train_fut.done():
+                try:
+                    await asyncio.shield(train_fut)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    stop_training.set()
+            if cancelled:
+                if not train_fut.cancelled():
+                    train_fut.exception()
+                _release_models()
+                raise asyncio.CancelledError
+            train_result: TrainResult = train_fut.result()
+            logger.info(
+                "finetune_job %s: trained %d triplets → %s",
+                job_id,
+                train_result.triplets_count,
+                output_dir,
+            )
+
+            # Upload before the canary: a promoted candidate must be loadable by every research
+            # worker, so without an artifact store (S3 unset) promote_candidate refuses the swap.
+            artifact_uri = await _upload_artifact(output_dir, job_id)
+
+            # Phase 3: promote with the same hybrid canary as `helix finetune`.
+            # The promotion outcome is returned; Postgres finetune_jobs is updated by
+            # the orchestrator's CompleteTask hook, not from here.
+            await emit_task_checkpoint("evaluating")
+            try:
+                promote_result = await _promote_job(
+                    job_id=job_id,
+                    output_dir=output_dir,
+                    eval_path=eval_path,
+                    corpus_path=corpus_path,
+                    corpus_alias=corpus_alias,
+                    bm25_path=data.bm25,
+                    models_dir=data.models,
+                    checkpoint_uri=artifact_uri,
+                    redis=redis,
+                    span_logger=span_logger,
+                    gate=gate,
+                    canary_uses=canary_uses,
+                )
+            except BaseException as exc:
+                # The traceback pins _promote_job's frame and with it the canary models.
+                traceback.clear_frames(exc.__traceback__)
+                raise
+            finally:
+                _release_models()
+    except asyncio.CancelledError:
+        cleanup = asyncio.create_task(asyncio.to_thread(shutil.rmtree, output_dir, True))
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001
+                break
+        raise
 
     before = promote_result.metrics.get("before", {}).get("mean", 0.0)
     after = promote_result.metrics.get("after", {}).get("mean", 0.0)
