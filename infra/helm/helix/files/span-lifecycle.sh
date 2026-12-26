@@ -26,8 +26,10 @@ done
 # Span keys are <year>/<month>/<day>/<span_id>.bin. S3 lifecycle prefixes are literal,
 # so the leading "2" covers every dated key until the year 3000 and never artifacts/.
 # mc reads and replaces the entire configuration on each edit. Skip the write when
-# the rule is already in place, and run this job separately from other lifecycle edits.
+# a rule with this filter exists, whatever its days or status: an operator may have
+# lengthened or disabled it, and a second rule would expire payloads at 90 days.
+# Run this job separately from other lifecycle edits.
 filter="\{\"And\":\{\"Prefix\":\"2\",\"Tags\":\[\{$tag\}\]\}\}"
-if ! printf '%s\n' "$rules" | grep -Eq "\{$expiration\"[^\"]+\",\"Filter\":$filter,\"Status\":\"Enabled\"\}"; then
+if ! printf '%s\n' "$rules" | grep -Eq "\"Filter\":$filter"; then
     mc ilm rule add --prefix 2 --tags helix-retention=span-payload --expire-days 90 "$target"
 fi

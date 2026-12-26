@@ -5,6 +5,26 @@
 
 ---
 
+## 2026-12-26 07:00 -05:00 — Claude Code → next session (PR #47 re-review fix)
+
+**Task plan position:** One blocker from the re-review of `823df7f` fixed on `s5-4a-retention`.
+
+**Shipped:** Lifecycle setup no longer adds a 90-day rule beside a Helix rule an operator
+lengthened or disabled. `check-span-lifecycle.sh` covers both and failed before the fix.
+Doc corrections for the tagging rationale, worker locking and `REMOVE TTL`.
+
+**Next:** CI and Codex review on the new head, then merge. Then PR #48.
+
+**Open:** Janitor backlog (see `ISSUES.md`). Worker pruning stays off once #48 adds
+`claimed_by` without a foreign key.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+823df7f (PR head)
+M ISSUES.md, infra/helm/README.md, infra/helm/ci/check-span-lifecycle.sh, infra/helm/helix/files/span-lifecycle.sh
+```
+
 ## 2026-12-26 06:19 -05:00 — Devin → next session (S5.4a review fixes, PR #47)
 
 **Task plan position:** S5.4a review findings fixed on PR #47 (`s5-4a-retention`), with

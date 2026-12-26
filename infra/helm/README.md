@@ -223,7 +223,8 @@ calendar date of its `start_time`. What ClickHouse deletes after the upgrade, an
 
 Before upgrading the collector, export any `llm_calls` or `retrievals` rows older than
 90 days that you need. To keep a longer period, set it on both tables first. The
-collector will leave it in place:
+collector will leave it in place. `REMOVE TTL` does not opt out: the next collector
+start adds the 90-day TTL back.
 
 ```sql
 ALTER TABLE llm_calls MODIFY TTL toStartOfDay(start_time) + INTERVAL 180 DAY
@@ -273,6 +274,11 @@ and is deleted asynchronously by MinIO. The rule cannot match `artifacts/` or
 untagged objects. If a previous setup installed the tag-only rule, run the updated
 job before relying on this protection. Use `mc ilm rule ls` to review any separate
 operator-managed rules.
+
+To keep payloads longer, change the days on that rule with
+`mc ilm rule edit --id <rule-id> --expire-days <days>`. Setup leaves any rule with
+the same prefix and tag as it finds it, including a disabled one. Match the
+ClickHouse TTL, or stored `prompt_uri` values will point at deleted blobs.
 
 `mc ilm rule add` and `rm` read and replace the bucket's entire lifecycle
 configuration, and S3 has no conditional write for it. The setup job makes no

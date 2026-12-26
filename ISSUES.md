@@ -572,8 +572,8 @@
 - **Root cause:** S5.2c looks up the current attempt's envelope for redispatch and lease
   recovery. The worker reference must likewise survive while a task is claimed.
 - **Fix:** Prune superseded published attempts and published history of terminal tasks.
-  Keep the latest envelope while its task is live. Worker pruning briefly shares the
-  tasks table lock so a concurrent claim cannot commit during the ownership check.
+  Keep the latest envelope while its task is live. Worker pruning locks candidate worker
+  rows and requires a foreign key once tasks carry an owner.
 - **Guard:** Postgres integration tests retain the live task's current envelope,
   unpublished and recent outbox rows, and a stale worker with a claimed task.
 
@@ -1437,7 +1437,8 @@
   needs tagging permission for an inline tagged upload.
 - **Root cause:** A tag-only lifecycle filter applies across the bucket. The client
   assigns a new ID for each add and replaces the full configuration for each edit.
-  S3 authorizes the object write and its tagging separately.
+  The pinned MinIO accepts tags sent inline with `PutObject` without that
+  permission, so the lifecycle prefix is what protects `artifacts/`.
 - **Fix:** The shared setup script replaces the legacy rule with one rule that requires
   both the key prefix `2` (dated span keys start with the year) and the span tag. It
   makes no write on repeat setup. The upgrade guide says lifecycle writers must not
@@ -1472,6 +1473,17 @@
   worker and the orchestrator logs a warning.
 - **Guard:** Postgres integration holds a claim transaction open through the janitor
   run, checks rejection of a pruned owner and covers a lease schema without the FK.
+
+### The Postgres retention janitor cannot clear a large backlog (open)
+
+- **Date / session:** 2026-12-26, Devin review of S5.4a
+- **Symptom:** With 400k eligible checkpoints and 800k outbox rows, each pass deleted
+  about 33k checkpoints, hit its deadline and deleted no outbox rows.
+- **Root cause:** One 30 s deadline covers all three tables, the pass runs daily, and
+  there is no index on `checkpoints.updated_at` or `task_outbox.published_at`.
+- **Fix:** Not done. It needs a migration for the indexes and a deadline per table.
+  It fails safe (tables grow, a warning is logged).
+- **Watch for:** more than about 30k checkpointed tasks a day.
 
 ### Default embedder fails to load on transformers 5 (5.17 and later)
 

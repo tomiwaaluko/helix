@@ -9,8 +9,9 @@ mc ilm rule add --prefix operator/ --expire-days 180 "$target"
 mc ilm rule add --tags helix-retention=span-payload --expire-days 90 "$target"
 
 sh "$setup" "$target"
-(
-    # Fail immediately if a second setup attempts any lifecycle write.
+
+# Fail immediately if a repeat setup attempts any lifecycle write.
+repeat_setup() (
     mc() {
         if [ "$*" != "ilm rule ls --json $target" ]; then
             echo "unexpected mc command on repeat setup: $*" >&2
@@ -21,6 +22,18 @@ sh "$setup" "$target"
     set -- "$target"
     . "$setup"
 )
+repeat_setup
+
+# An operator may lengthen or disable the Helix rule. Setup must not add a
+# second rule that would expire payloads earlier than the operator chose.
+helix_id=$(mc ilm rule ls --json "$target" |
+    grep -oE '"ID":"[a-z0-9]{20}","Filter":\{"And":\{"Prefix":"2"' |
+    cut -d'"' -f4)
+mc ilm rule edit --id "$helix_id" --expire-days 180 "$target"
+repeat_setup
+mc ilm rule edit --id "$helix_id" --disable "$target"
+repeat_setup
+mc ilm rule edit --id "$helix_id" --enable "$target"
 
 span=2026/12/26/payload.bin
 artifact=artifacts/checkpoint.tar.gz
