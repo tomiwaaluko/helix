@@ -49,7 +49,7 @@ type finalization struct {
 
 	embeddingStatus  string // embedding_jobs.status: promoted, archived or failed
 	embeddingMetrics []byte // embedding_jobs.metrics, without the reached_evaluating marker
-	embeddingConfig  []byte // embedding_jobs.config, "{}" when there is none
+	embeddingConfig  []byte // nil preserves the stored config
 	promoted         bool   // sets embedding_jobs.promoted_at
 }
 
@@ -103,9 +103,8 @@ func planFinalization(outputJSON []byte, taskStatus string) (p finalization, ok 
 		return finalization{}, false, fmt.Errorf("finetune store: marshal embedding metrics: %w", err)
 	}
 
-	p.embeddingConfig = []byte("{}")
-	if p.typed && len(p.out.Config) > 0 && !isJSONNull(p.out.Config) {
-		p.embeddingConfig = p.out.Config
+	if p.typed {
+		p.embeddingConfig = trainingConfig(p.out.Config)
 	}
 	return p, true, nil
 }
@@ -135,10 +134,9 @@ func isJSONNull(raw json.RawMessage) bool { return bytes.Equal(bytes.TrimSpace(r
 // metrics and the promotion flag. It is recorded whenever it can be read, even from an output
 // that is otherwise unusable.
 //
-// The metrics fields (config, gate, paired, deltas) are opaque on purpose: any valid JSON value is
-// stored as the worker sent it and the store does not check its shape. The fields it does use are
-// validated: counts must be integers in 0..maxIntegerColumn, recalls must be numbers (float64),
-// strings must be strings.
+// The gate, paired and deltas metrics are opaque JSON. The config is filtered separately
+// when planning the embedding job write. Counts must be integers in 0..maxIntegerColumn,
+// recalls must be numbers (float64), and strings must be strings.
 func (p *finalization) parseOutput(outputJSON []byte) string {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(outputJSON, &fields); err != nil {
@@ -350,7 +348,7 @@ func finalizeSucceededTask(ctx context.Context, tx pgx.Tx, runID string, p final
 		       metrics        = $4::jsonb || CASE WHEN $8::boolean
 		                                          THEN jsonb_build_object('reached_evaluating', ej.status = 'evaluating')
 		                                          ELSE '{}'::jsonb END,
-		       config         = $5,
+		       config         = COALESCE($5::jsonb, ej.config),
 		       artifact_uri   = COALESCE($6, ej.artifact_uri),
 		       promoted_at    = CASE WHEN $7::boolean THEN now() ELSE NULL END
 		FROM   finetune_jobs fj

@@ -241,15 +241,6 @@ func (r *recordingJobs) FinalizeFinetuneJob(_ context.Context, taskID string) er
 	return r.err
 }
 
-// phaseOnlyJobs is the embedding-job side the server still uses: checkpoint phases. A completion
-// must not reach it, so any call to it from CompleteTask is a failure.
-type phaseOnlyJobs struct{ phases []string }
-
-func (p *phaseOnlyJobs) UpdateEmbeddingJobPhase(_ context.Context, taskID, phase string) error {
-	p.phases = append(p.phases, taskID+":"+phase)
-	return nil
-}
-
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
 func completeRequest(taskID, status, output string) *helixv1.CompleteTaskRequest {
@@ -267,8 +258,8 @@ func disposing(disposition string) *testutil.MockStore {
 // The linked finetune and embedding jobs are resolved from the task, through its run, by the
 // store. The server passes only the task ID.
 func TestCompleteTask_Accepted_FinalizesFromTheTask(t *testing.T) {
-	jobs, phases := &recordingJobs{}, &phaseOnlyJobs{}
-	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs).WithEmbeddingJobs(phases)
+	jobs := &recordingJobs{}
+	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithFinetuneJobs(jobs)
 	const output = `{"job_id":"some-other-job","outcome":"mystery","triplets":4}`
 
 	resp, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", output))
@@ -278,9 +269,6 @@ func TestCompleteTask_Accepted_FinalizesFromTheTask(t *testing.T) {
 	want := []string{"task-1"}
 	if !reflect.DeepEqual(jobs.calls, want) {
 		t.Errorf("finalizations = %+v, want %+v", jobs.calls, want)
-	}
-	if len(phases.phases) != 0 {
-		t.Errorf("a completion touched the checkpoint phase path: %v", phases.phases)
 	}
 }
 
@@ -368,7 +356,7 @@ func TestCompleteTask_StoreError_DoesNotFinalize(t *testing.T) {
 }
 
 func TestCompleteTask_WithoutFinetuneJobs_JustAccepts(t *testing.T) {
-	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger()).WithEmbeddingJobs(&phaseOnlyJobs{})
+	srv := grpcserver.NewServer(disposing("accepted"), nil, quietLogger())
 	resp, err := srv.CompleteTask(context.Background(), completeRequest("task-1", "succeeded", `{"outcome":"promoted"}`))
 	if err != nil || resp.GetDisposition() != "accepted" {
 		t.Fatalf("CompleteTask = %v, %v; want accepted", resp, err)
@@ -405,28 +393,5 @@ func TestCompleteTask_FinalizationSurvivesARequestCancel(t *testing.T) {
 	}
 	if !jobs.ran || jobs.ctxErr != nil || !jobs.deadline {
 		t.Errorf("finalizer ran=%v ctx.Err=%v hasDeadline=%v; want a live, bounded context", jobs.ran, jobs.ctxErr, jobs.deadline)
-	}
-}
-
-// Only the worker's in-progress phases reach embedding_jobs; a terminal status sent as a phase
-// would block the outcome written at completion.
-func TestCheckpoint_ForwardsOnlyInProgressPhases(t *testing.T) {
-	phases := &phaseOnlyJobs{}
-	ms := &testutil.MockStore{
-		UpsertCheckpointFn: func(context.Context, string, int, []byte) error { return nil },
-	}
-	srv := grpcserver.NewServer(ms, nil, quietLogger()).WithEmbeddingJobs(phases)
-	for _, phase := range []string{"mining", "promoted", "training", "archived", "failed", "queued", "bogus", "", "evaluating"} {
-		_, err := srv.Checkpoint(context.Background(), &helixv1.CheckpointRequest{
-			TaskId: "task-1",
-			State:  []byte(fmt.Sprintf(`{"phase":%q}`, phase)),
-		})
-		if err != nil {
-			t.Fatalf("Checkpoint(%q): %v", phase, err)
-		}
-	}
-	want := []string{"task-1:mining", "task-1:training", "task-1:evaluating"}
-	if !reflect.DeepEqual(phases.phases, want) {
-		t.Errorf("forwarded phases = %v, want %v", phases.phases, want)
 	}
 }

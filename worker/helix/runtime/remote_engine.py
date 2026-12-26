@@ -111,23 +111,24 @@ class _TaskCtx:
 _current_task: ContextVar[_TaskCtx | None] = ContextVar("_current_task", default=None)
 
 
-async def emit_task_checkpoint(phase: str) -> None:
+async def emit_task_checkpoint(phase: str, *, config: dict[str, object] | None = None) -> None:
     """Emit a phase-progress checkpoint from inside a running workflow handler.
 
-    Calls the gRPC Checkpoint RPC with ``{"phase": phase}`` as state.  The
-    orchestrator's Checkpoint handler may use this to update intermediate
-    embedding-job statuses.  No-op (and never raises) when called outside a
-    remote-engine task context.
+    Sends the phase and any training config as JSON state so the orchestrator
+    can update the linked jobs. Does nothing outside a remote-engine task context.
     """
     ctx = _current_task.get()
     if ctx is None:
         return
+    state: dict[str, object] = {"phase": phase}
+    if config is not None:
+        state["config"] = config
     try:
         await ctx.stub.Checkpoint(
             orchestrator_pb2.CheckpointRequest(
                 task_id=ctx.task_id,
                 attempt_number=ctx.attempt,
-                state=json.dumps({"phase": phase}).encode(),
+                state=json.dumps(state).encode(),
             )
         )
     except Exception:  # noqa: BLE001

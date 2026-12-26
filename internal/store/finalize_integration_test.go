@@ -27,7 +27,7 @@ import (
 // server is the real gRPC server over the real stores, the path a worker's result takes.
 func (e *env) server() *grpcserver.Server {
 	return grpcserver.NewServer(e.s, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).
-		WithFinetuneJobs(e.fjs).WithEmbeddingJobs(e.ejs)
+		WithFinetuneJobs(e.fjs)
 }
 
 // complete sends one worker result through CompleteTask and returns the disposition.
@@ -304,7 +304,7 @@ func TestFinalize_TheExactOutcomeKeyDecidesStatusPromotionAndStoredOutcome(t *te
 	}
 }
 
-// config, gate, paired and deltas are opaque: any valid JSON is stored as sent.
+// gate, paired and deltas are opaque: any valid JSON is stored as sent.
 func TestFinalize_MetricsFieldsStayOpaqueJSON(t *testing.T) {
 	e := newEnv(t)
 	srv, w := e.server(), e.worker()
@@ -315,8 +315,8 @@ func TestFinalize_MetricsFieldsStayOpaqueJSON(t *testing.T) {
 	}
 	if e.ejStatus(sub.Job.ID) != "promoted" || e.ejField(sub.Job.ID, `metrics->>'gate'`) != "false" ||
 		e.ejField(sub.Job.ID, `metrics->>'paired'`) != "5" || e.ejField(sub.Job.ID, `jsonb_typeof(metrics->'deltas')`) != "object" ||
-		e.ejField(sub.Job.ID, `jsonb_typeof(config)`) != "array" {
-		t.Errorf("embedding=%s metrics=%s config=%s; want promoted with the worker's values unchanged",
+		e.ejField(sub.Job.ID, `config`) != "{}" {
+		t.Errorf("embedding=%s metrics=%s config=%s; want promoted with the worker's metrics and an empty config",
 			e.ejStatus(sub.Job.ID), e.ejMetrics(sub.Job.ID), e.ejField(sub.Job.ID, `config`))
 	}
 }
@@ -358,6 +358,168 @@ func TestFinalize_OutputWithoutAJobIDStillFinalizesTheLinkedJobs(t *testing.T) {
 	}
 	if e.fjStatus(sub.Job.ID) != "archived" || e.ejStatus(sub.Job.ID) != "archived" {
 		t.Errorf("finetune=%s embedding=%s, want archived/archived", e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID))
+	}
+}
+
+func TestFinetuneCheckpoint_AdvancesBothJobsAndRecordsTrainingConfig(t *testing.T) {
+	e := newEnv(t)
+	srv, sub := e.server(), e.submit(true)
+	for _, step := range []struct{ state, finetune, embedding, batchSize string }{
+		{`{"phase":"mining","config":{"batch_size":99}}`, "mining", "mining", "<null>"},
+		{`{"phase":"training","config":1e1000000}`, "training", "training", "<null>"},
+		{`{"phase":"training","config":{"batch_size":4}}`, "training", "training", "4"},
+		{`{"phase":"training","config":null}`, "training", "training", "4"},
+		{`{"phase":"evaluating"}`, "promoting", "evaluating", "4"},
+		{`{"phase":"training","config":{"batch_size":64}}`, "promoting", "evaluating", "4"},
+		{`{"phase":"mining"}`, "promoting", "evaluating", "4"},
+	} {
+		if _, err := srv.Checkpoint(e.ctx, &helixv1.CheckpointRequest{
+			TaskId: sub.Task.ID, AttemptNumber: 1, State: []byte(step.state),
+		}); err != nil {
+			t.Fatalf("Checkpoint(%s): %v", step.state, err)
+		}
+		fj, ej, batchSize := e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID), e.ejField(sub.Job.ID, `config->>'batch_size'`)
+		if fj != step.finetune || ej != step.embedding || batchSize != step.batchSize {
+			t.Errorf("after %s: statuses %s/%s, batch_size %s, want %s/%s, batch_size %s",
+				step.state, fj, ej, batchSize, step.finetune, step.embedding, step.batchSize)
+		}
+	}
+}
+
+func TestFinetuneCheckpoint_BackfillsConfigAfterEvaluating(t *testing.T) {
+	for _, tc := range []struct{ name, finetune, embedding, config string }{
+		{"active", "promoting", "evaluating", `{"batch_size": 4}`},
+		{"terminal embedding", "promoting", "archived", `{}`},
+		{"terminal finetune", "cancelled", "evaluating", `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			srv, sub := e.server(), e.submit(true)
+			checkpoint := func(state string) {
+				t.Helper()
+				if _, err := srv.Checkpoint(e.ctx, &helixv1.CheckpointRequest{
+					TaskId: sub.Task.ID, AttemptNumber: 1, State: []byte(state),
+				}); err != nil {
+					t.Fatalf("Checkpoint(%s): %v", state, err)
+				}
+			}
+			checkpoint(`{"phase":"evaluating"}`)
+			if tc.finetune != "promoting" {
+				e.exec(`UPDATE finetune_jobs SET status = $2 WHERE id = $1`, sub.Job.ID, tc.finetune)
+			}
+			if tc.embedding != "evaluating" {
+				e.setEmbedding(sub.Job.ID, tc.embedding, "")
+			}
+			checkpoint(`{"phase":"training","config":{"batch_size":4}}`)
+			checkpoint(`{"phase":"training","config":{"batch_size":64}}`)
+			fj, ej, cfg := e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID), e.ejField(sub.Job.ID, "config")
+			if fj != tc.finetune || ej != tc.embedding || cfg != tc.config {
+				t.Errorf("finetune=%s embedding=%s config=%s; want %s/%s with %s", fj, ej, cfg, tc.finetune, tc.embedding, tc.config)
+			}
+		})
+	}
+}
+
+func TestEmbeddingJob_ListAndDetailFilterLegacyConfig(t *testing.T) {
+	e := newEnv(t)
+	sub := e.submit(true)
+	e.exec(`UPDATE embedding_jobs SET config = '{"batch_size":4,"api_token":"test-secret"}' WHERE finetune_job_id = $1`, sub.Job.ID)
+	jobs, err := e.ejs.ListEmbeddingJobs(e.ctx)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ListEmbeddingJobs returned %d jobs, err = %v", len(jobs), err)
+	}
+	detail, err := e.ejs.GetEmbeddingJob(e.ctx, jobs[0].ID)
+	if err != nil {
+		t.Fatalf("GetEmbeddingJob: %v", err)
+	}
+	if list, detail := string(jobs[0].Config), string(detail.Config); list != `{"batch_size":4}` || detail != list {
+		t.Errorf("config in list = %s, detail = %s; want only batch_size 4 in both", list, detail)
+	}
+}
+
+func TestFinetuneCheckpoint_PersistsOnlyTrainingHyperparameters(t *testing.T) {
+	e := newEnv(t)
+	srv, sub := e.server(), e.submit(true)
+	const state = `{"phase":"training","config":{"lr":0.00002,"batch_size":4,"epochs":3,"loss":"info_nce","negatives_per_query":4,"warmup_ratio":0.1,"seed":0,"api_token":"test-secret"}}`
+	if _, err := srv.Checkpoint(e.ctx, &helixv1.CheckpointRequest{
+		TaskId: sub.Task.ID, AttemptNumber: 1, State: []byte(state),
+	}); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	const want = `{"lr":0.00002,"batch_size":4,"epochs":3,"loss":"info_nce","negatives_per_query":4,"warmup_ratio":0.1,"seed":0}`
+	if got := e.str(`SELECT (config = $2::jsonb)::text FROM embedding_jobs WHERE finetune_job_id = $1`, sub.Job.ID, want); got != "true" {
+		t.Errorf("stored config = %s, want %s", e.ejField(sub.Job.ID, "config"), want)
+	}
+	if got := e.str(`SELECT convert_from(state, 'UTF8') FROM checkpoints WHERE task_id = $1`, sub.Task.ID); got != state {
+		t.Errorf("stored checkpoint = %q, want original state", got)
+	}
+}
+
+func TestFinetuneCheckpoint_ProjectionFailureRollsBackTheCheckpoint(t *testing.T) {
+	e := newEnv(t)
+	srv, sub := e.server(), e.submit(true)
+	e.exec(`ALTER TABLE embedding_jobs ADD CHECK (status <> 'training')`)
+	before := e.snapshot(sub.Run.ID)
+	_, err := srv.Checkpoint(e.ctx, &helixv1.CheckpointRequest{
+		TaskId: sub.Task.ID, AttemptNumber: 1, State: []byte(`{"phase":"training","config":{"batch_size":4}}`),
+	})
+	if status.Code(err) != codes.Internal {
+		t.Errorf("Checkpoint err = %v, want Internal", err)
+	}
+	if after := e.snapshot(sub.Run.ID); after != before {
+		t.Errorf("rejected checkpoint changed state\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+func TestFinetuneCheckpoint_BackfillsAnExistingPhaseWithoutRegression(t *testing.T) {
+	e := newEnv(t)
+	sub := e.submit(true)
+	e.setEmbedding(sub.Job.ID, "training", "")
+	for _, step := range []struct{ phase, finetune string }{
+		{"mining", "pending"},
+		{"promoted", "pending"},
+		{"training", "training"},
+		{"failed", "training"},
+	} {
+		if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(fmt.Sprintf(`{"phase":%q}`, step.phase))); err != nil {
+			t.Fatalf("UpsertCheckpoint(%q): %v", step.phase, err)
+		}
+		if fj, ej := e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID); fj != step.finetune || ej != "training" {
+			t.Errorf("after %q: statuses %s/%s, want %s/training", step.phase, fj, ej, step.finetune)
+		}
+	}
+}
+
+func TestFinalize_TrainingConfigSurvivesUnlessCompletionSuppliesIt(t *testing.T) {
+	for _, tc := range []struct{ name, status, output, batchSize string }{
+		{"omitted", "succeeded", `{"outcome":"archived"}`, "4"},
+		{"null", "succeeded", `{"outcome":"archived","config":null}`, "4"},
+		{"explicit", "succeeded", `{"outcome":"archived","config":{"batch_size":8,"api_token":"test-secret"}}`, "8"},
+		{"unknown fields only", "succeeded", `{"outcome":"archived","config":{"api_token":"test-secret"}}`, "4"},
+		{"empty output", "succeeded", ``, "4"},
+		{"failed", "failed", ``, "4"},
+		{"cancelled", "cancelled", ``, "4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			srv, w, sub := e.server(), e.worker(), e.submit(true)
+			if err := e.s.UpsertCheckpoint(e.ctx, sub.Task.ID, 1, []byte(`{"phase":"training","config":{"batch_size":4}}`)); err != nil {
+				t.Fatalf("UpsertCheckpoint: %v", err)
+			}
+			if tc.status == "cancelled" {
+				if err := e.s.CancelRun(e.ctx, sub.Run.ID); err != nil {
+					t.Fatalf("CancelRun: %v", err)
+				}
+			} else if d := e.complete(srv, sub.Task.ID, w, tc.status, tc.output); d != "accepted" {
+				t.Fatalf("disposition = %q, want accepted", d)
+			}
+			if got := e.ejField(sub.Job.ID, `config->>'batch_size'`); got != tc.batchSize {
+				t.Errorf("batch_size = %s, want %s", got, tc.batchSize)
+			}
+			if got := e.ejField(sub.Job.ID, `config ? 'api_token'`); got != "false" {
+				t.Errorf("completion stored an unexpected config field: %s", e.ejField(sub.Job.ID, "config"))
+			}
+		})
 	}
 }
 
@@ -719,7 +881,7 @@ func TestFinalize_LockOrderAgreesWithCancelAndPhaseUpdates(t *testing.T) {
 	cancel := cancelAsync(e, sub.Run.ID)
 	e.waitBlocked(2)
 	phase := async(e, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, e.ejs.UpdateEmbeddingJobPhase(ctx, sub.Task.ID, "evaluating")
+		return struct{}{}, e.s.UpsertCheckpoint(ctx, sub.Task.ID, 1, []byte(`{"phase":"evaluating"}`))
 	})
 	e.waitBlocked(3)
 	release()
@@ -731,7 +893,7 @@ func TestFinalize_LockOrderAgreesWithCancelAndPhaseUpdates(t *testing.T) {
 		t.Fatalf("CancelRun err = %v, want ErrAlreadyTerminal", r.err)
 	}
 	if r := await(t, phase); r.err != nil {
-		t.Fatalf("UpdateEmbeddingJobPhase: %v", r.err)
+		t.Fatalf("UpsertCheckpoint: %v", r.err)
 	}
 	if e.fjStatus(sub.Job.ID) != "promoted" || e.ejStatus(sub.Job.ID) != "promoted" {
 		t.Errorf("finetune=%s embedding=%s, want promoted/promoted", e.fjStatus(sub.Job.ID), e.ejStatus(sub.Job.ID))
