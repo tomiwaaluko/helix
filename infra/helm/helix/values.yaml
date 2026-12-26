@@ -13,6 +13,7 @@ fixVolumeOwnership: true
 # Keep the three application image tags on the same release. Helm CI checks that they can be
 # pulled anonymously.
 orchestrator:
+  retentionEnabled: true
   image:
     repository: ghcr.io/tomiwaaluko/helix-orchestrator
     tag: "0.2.0"

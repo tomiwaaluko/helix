@@ -336,6 +336,8 @@ Workflows are registered at worker startup by importing the module containing `@
 | GET | `/api/v1/spans/{span_id}` | Single span detail, with blobs inlined when under 64KB. |
 
 The dashboard hydrates blobs lazily on click.
+Run records remain available after their spans, LLM calls and retrievals expire at 90 days.
+Tagged offloaded payloads also expire 90 days after upload. [Data retention](data-model.md#data-retention)
 
 ### Datasets
 

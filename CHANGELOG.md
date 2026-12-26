@@ -4,6 +4,8 @@
 
 - Task results and checkpoints are accepted only for a task's current attempt and, on a claimed task, only from the worker that holds the claim, in every lease mode. Cancelling a run closes its claimed attempt. A claim must come from a registered worker (`tasks.claimed_by` references `workers`); a worker the orchestrator no longer knows registers again. Workers retry a claim whose response was lost and replace a heartbeat stream that stops answering.
 
+- Added 90-day retention for ClickHouse LLM calls, retrievals, and tagged dated span blobs, plus daily batched cleanup of old Postgres checkpoints, published outbox history, and idle worker records (S5.4a). Collector restarts preserve operator TTLs, and the upgrade guide documents what expires when and the partition-by-partition catch-up for older data. The MinIO lifecycle rule matches only tagged dated span keys, so model artifacts never expire. Worker cleanup takes row locks instead of a table lock and requires `tasks.claimed_by` to have a validated, immediate foreign key to `workers` (satisfied by the lease migration, so worker cleanup is active on the migrated schema). Each Postgres table has its own cleanup time budget, and the orchestrator warns when one runs out with rows left. The pinned sandbox pack retains its full restore evidence.
+
 - Finetune checkpoints commit with both job updates. A delayed training checkpoint can fill an empty config without rewinding job status, and embedding jobs expose only the stock worker's training hyperparameters (S5 §5).
 
 - Run submissions return 400 for unroutable workflow names or keyed submitter names longer than 512 bytes. The outbox records invalid legacy pools without attempting a JetStream publish.

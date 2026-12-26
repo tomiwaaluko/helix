@@ -77,6 +77,7 @@ PG_ORDER = {
     "embedding_jobs": "id",
 }
 CH_PACK_TABLES = ("spans", "llm_calls", "retrievals", "eval_events")
+CH_TTL_TABLES = ("spans", "llm_calls", "retrievals")
 CH_ORDER = {
     "spans": "trace_id, span_id",
     "llm_calls": "trace_id, span_id",

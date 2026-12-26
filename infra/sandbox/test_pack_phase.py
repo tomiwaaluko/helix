@@ -354,6 +354,13 @@ class FakeLive:
 
     def ch(self, sql: str, **kw: Any) -> dict[str, Any]:
         self.queries.append(sql)
+        if "create_table_query" in sql:
+            return {
+                "data": [
+                    {"name": t, "create_table_query": f"CREATE TABLE {t} ENGINE = MergeTree"}
+                    for t in canonical.CH_PACK_TABLES
+                ]
+            }
         if "FROM llm_calls" in sql and "sum(" in sql:
             return {"data": [{"total": self.total}]}
         if sql.startswith("SELECT trace_id, span_id, toString(cost_usd)"):
@@ -404,7 +411,7 @@ def test_the_phase_passes_on_a_perfect_restore():
     ctx, rec = make_ctx(good_live(), FakeClient(run_output()))
     verify.phase_pack(ctx)
     assert rec.failures == 0, [r for r in rec.records if not r["ok"]]
-    assert len(rec.records) == 6
+    assert len(rec.records) == 7
 
 
 def test_the_tables_the_pack_never_writes_are_rechecked_empty():

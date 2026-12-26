@@ -108,6 +108,8 @@ type Store interface {
 
 	OutboxStore
 
+	PruneRetention(ctx context.Context) (RetentionResult, error)
+
 	// GetRun retrieves a run by ID, populating TaskIDs. An unknown or malformed ID wraps ErrNotFound.
 	GetRun(ctx context.Context, runID string) (Run, error)
 

@@ -25,6 +25,30 @@
 
 ## Local sandbox
 
+### Postgres appeared ready before its TCP listener started
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** On a fresh rehearsal, the orchestrator started migrations as the
+  Postgres container stopped its temporary server, then exited with connection refused.
+- **Root cause:** The Unix-socket probe reported the temporary initdb server healthy.
+  The orchestrator connects over TCP, which that server does not serve.
+- **Fix:** The shared Compose healthcheck polls loopback TCP, which only the final
+  server opens. Both the smoke and pack stacks inherit the probe.
+- **Guard:** The sandbox static checks require the TCP probe.
+
+### The demo pack outlives telemetry retention
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** A pack starts with all fixture timestamps less than 72 hours old but a
+  long-running demo would gradually lose spans, LLM calls and retrievals as TTL merges run.
+- **Root cause:** The pinned timestamp offsets are rebased at restore, so the expiration
+  clock starts then. Rebasing only delays deletion.
+- **Fix:** Verify the production TTLs as part of schema compatibility, then remove them
+  from the isolated pack tables before their first insert. The sandbox disables the
+  Postgres janitor. The smoke stack keeps its ClickHouse TTLs.
+- **Guard:** The restore gate rejects a pack table whose TTL is still active and the live
+  verifier checks for TTLs again. The pinned pack bytes and original Postgres target stay fixed.
+
 ### An additive Postgres migration blocked the pinned pack restore
 
 - **Date / session:** 2026-12-25, Codex (S5.2b)
@@ -575,15 +599,30 @@
   never renew it, because its heartbeat failed.
 - **Root cause:** `CancelRun` cleared the claim but not the attempt row the claim had
   opened. `tasks.claimed_by` was a bare UUID, and `ClaimTask` never looked at `workers`.
-- **Fix:** `CancelRun` closes the running attempt as `cancelled`. The still-unmerged lease
-  migration declares `claimed_by UUID REFERENCES workers(id)` (immediate, no cascade) with
-  `tasks_claimed_by_idx`, and `ClaimTask` locks the worker row `FOR KEY SHARE` before the run
-  and task. A missing worker is `ErrWorkerNotRegistered`, `FAILED_PRECONDITION` on the wire,
-  and the worker registers again. Worker pruning (S5.4a, PR #47) relies on the constraint.
+- **Fix:** `CancelRun` closes the running attempt as `cancelled`. The lease migration
+  (`migrations/202612240002_task_leases.up.sql`) declares `claimed_by UUID REFERENCES workers(id)`
+  (immediate, no cascade) with `tasks_claimed_by_idx`, and `ClaimTask` locks the worker row
+  `FOR KEY SHARE` before the run and task. A missing worker is `ErrWorkerNotRegistered`,
+  `FAILED_PRECONDITION` on the wire, and the worker registers again. Worker pruning
+  (S5.4a, merged in PR #47) relies on this constraint, so worker pruning is enabled on the
+  migrated schema.
 - **Guard:** `TestCancelRunClosesTheClaimedAttempt`, `TestTaskLeaseOwnerMustBeARegisteredWorker`
   (constraint shape, a claim racing a worker delete, and a refused delete of a claim's owner).
 - **Watch for:** a new path that takes a task out of `running` without clearing `claimed_by`:
   the foreign key then blocks that worker's deletion.
+
+### Lease recovery needs the live task's last outbox envelope
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** Pruning every seven-day-old published envelope would leave a live task
+  without its recovery input after a long orchestrator outage.
+- **Root cause:** S5.2c looks up the current attempt's envelope for redispatch and lease
+  recovery. The worker reference must likewise survive while a task is claimed.
+- **Fix:** Prune superseded published attempts and published history of terminal tasks.
+  Keep the latest envelope while its task is live. Worker pruning locks candidate worker
+  rows and requires a foreign key once tasks carry an owner.
+- **Guard:** Postgres integration tests retain the live task's current envelope,
+  unpublished and recent outbox rows, and a stale worker with a claimed task.
 
 ### Dotted workflow names can leave committed tasks unroutable
 
@@ -1363,6 +1402,10 @@
 - **Root cause:** Both targets invoke `npm install`. The local npm 11.6.2 re-resolved some optional dependencies and updated peer metadata.
 - **Fix:** Restored the lockfile after the checks. For direct web checks, `npm ci` installs from the committed lockfile.
 - **Guard:** The web CI job uses `npm ci`.
+- **S5.4a follow-up:** `next lint` generated an untracked `web/next-env.d.ts` that the
+  sandbox build-context check rejected. Remove the generated file before rehearsing.
+  `golangci-lint run ./...` also picked up third-party Go files under `web/node_modules`.
+  Lint `./cmd/...`, `./internal/...` and `./gen/...` directly when web dependencies are present.
 
 ### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
 
@@ -1517,6 +1560,77 @@
 ---
 
 ## Third-party bugs / traps
+
+### A tag-only MinIO rule can expire model artifacts
+
+- **Date / session:** 2026-12-26, Codex (S5.4a)
+- **Symptom:** A tagged object could expire under `artifacts/`. Repeated identical
+  `mc ilm rule add` commands generated different rule IDs. The worker's S3 user also
+  needs tagging permission for an inline tagged upload.
+- **Root cause:** A tag-only lifecycle filter applies across the bucket. The client
+  assigns a new ID for each add and replaces the full configuration for each edit.
+  The pinned MinIO accepts tags sent inline with `PutObject` without that
+  permission, so the lifecycle prefix is what protects `artifacts/`.
+- **Fix:** The shared setup script replaces the legacy rule with one rule that requires
+  both the key prefix `2` (dated span keys start with the year) and the span tag. It
+  makes no write on repeat setup. The upgrade guide says lifecycle writers must not
+  overlap on a bucket. The app policy scopes `s3:PutObjectTagging` to dated span keys.
+- **Guard:** `infra/helm/ci/check-span-lifecycle.sh` runs in the `compose-auth` job on
+  the pinned images. It checks expiration headers for tagged dated payloads, tagged
+  artifacts, untagged dated blobs and an unrelated operator rule. It also rejects any
+  lifecycle write on a second setup.
+
+### A ClickHouse TTL added at startup can leave old parts behind and reset overrides
+
+- **Date / session:** 2026-12-26, Codex (S5.4a review)
+- **Symptom:** Old parts can stay past 90 days. A collector restart reset operator TTLs to 90 days.
+- **Root cause:** The startup ALTER deliberately suppresses the materialization mutation.
+  It previously ran even when the table already had a TTL.
+- **Fix:** Read the existing table TTL before applying the default. The upgrade guide
+  documents explicit catch-up, one daily partition at a time, for pre-upgrade parts.
+  It also says that an ordinary merge of pre-upgrade parts deletes their expired rows.
+- **Guard:** ClickHouse integration covers a longer TTL across restarts, startup
+  without metadata for old parts, and one-partition materialization.
+
+### Worker retention needs to coordinate with incoming task claims
+
+- **Date / session:** 2026-12-26, Codex (S5.4a review)
+- **Symptom:** The old task-table lock delayed unrelated writes. A later claim could
+  still reference a worker already deleted by the janitor.
+- **Root cause:** Task writers have no worker constraint on the initial lease schema.
+  A table lock can order the writes but cannot validate the reference after deletion.
+- **Fix:** Lock bounded sets of worker rows, skip locked rows and recheck references
+  before deleting. On a lease schema, enable worker pruning only when an immediate,
+  validated foreign key guards `tasks.claimed_by`. Otherwise the pass deletes no
+  worker and the orchestrator logs a warning. `migrations/202612240002_task_leases.up.sql`
+  adds that foreign key, so worker pruning is enabled (`WorkersSkipped = false`) on the
+  migrated schema.
+- **Guard:** Postgres integration holds a claim transaction open through the janitor
+  run, checks rejection of a pruned owner and covers a lease schema without the FK.
+
+### The Postgres retention janitor cannot clear a large backlog (open)
+
+- **Date / session:** 2026-12-26, Devin review of S5.4a. Budgets fixed the same day, Devin.
+- **Symptom:** With 400k eligible checkpoints and 800k outbox rows, each pass deleted
+  about 33k checkpoints, hit its deadline and deleted no outbox rows.
+- **Root cause:** One 30 s deadline covered all three tables, the pass runs daily, and
+  there is no index on `checkpoints.updated_at` or `task_outbox.published_at`.
+- **Fix:** Half done. Checkpoints, `task_outbox` and workers each get their own 30 s
+  budget (`internal/store/retention.go`), so a checkpoint backlog no longer starves the
+  other two. The budget is checked between batches under a 2-minute pass deadline,
+  because pgx closes a connection whose context ends mid-query. A table that stops at
+  its budget after a full batch sets its `Backlog` flag on `RetentionResult` and the
+  orchestrator logs a warning. The rest waits for the next daily pass.
+  The indexes are not done, on purpose: PR #48 carries migration `202612240002`, and a
+  higher-numbered migration merged first would make golang-migrate skip it on existing
+  databases. Add them in a follow-up migration once PR #47 and PR #48 are both merged.
+  Until then a pass still clears about as many checkpoints as before.
+- **Guard:** `TestPruneRetentionGivesEachTableItsOwnBudget` (Postgres integration) slows
+  every checkpoint batch past the budget. It expects one checkpoint batch, the backlog
+  flag, and the outbox and workers pruned. It fails with one shared deadline.
+- **Watch for:** the "ran out of time" retention warning on every pass, or more than
+  about 30k checkpointed tasks a day. One statement that outlasts the pass deadline
+  still ends the pass for all three tables.
 
 ### Default embedder fails to load on transformers 5 (5.17 and later)
 

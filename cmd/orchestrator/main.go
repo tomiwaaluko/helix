@@ -208,6 +208,14 @@ func main() {
 		}
 	}()
 
+	retentionDone := make(chan struct{})
+	go func() {
+		defer close(retentionDone)
+		if cfg.RetentionEnabled {
+			runRetention(ctx, pg, log)
+		}
+	}()
+
 	<-ctx.Done()
 	log.Info("shutting down")
 
@@ -222,6 +230,7 @@ func main() {
 	<-reconcileDone
 	<-outboxDone
 	<-leaseSweepDone
+	<-retentionDone
 }
 
 func sweepTaskLeases(ctx context.Context, sweeper *store.TaskLeaseSweeper, log *slog.Logger) {
@@ -236,6 +245,33 @@ func sweepTaskLeases(ctx context.Context, sweeper *store.TaskLeaseSweeper, log *
 			if err := sweeper.Sweep(ctx); err != nil && ctx.Err() == nil {
 				log.WarnContext(ctx, "task lease sweep failed", "err", err)
 			}
+		}
+	}
+}
+
+func runRetention(ctx context.Context, pg store.Store, log *slog.Logger) {
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		result, err := pg.PruneRetention(ctx)
+		if result.Acquired {
+			log.InfoContext(ctx, "postgres retention pass", "checkpoints", result.Checkpoints,
+				"outbox", result.Outbox, "workers", result.Workers)
+		}
+		if result.CheckpointsBacklog || result.OutboxBacklog || result.WorkersBacklog {
+			log.WarnContext(ctx, "postgres retention ran out of time with eligible rows left; the next pass continues",
+				"checkpoints", result.CheckpointsBacklog, "outbox", result.OutboxBacklog, "workers", result.WorkersBacklog)
+		}
+		if result.WorkersSkipped {
+			log.WarnContext(ctx, "postgres retention kept idle workers: tasks.claimed_by needs a validated, immediate foreign key to workers(id)")
+		}
+		if err != nil && ctx.Err() == nil {
+			log.WarnContext(ctx, "postgres retention pass failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }
