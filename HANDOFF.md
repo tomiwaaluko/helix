@@ -5,6 +5,40 @@
 
 ---
 
+## 2026-12-25 19:55 -0500 — Codex → next session (S5.2b)
+
+**Task plan position:** S5.2b is implemented on top of `4841142` (PR #44).
+
+**Shipped:** Both submission routes commit the task outbox with the resource.
+The inline and periodic publishers use the same row lock and JetStream message
+ID. Idempotency replays return the original resource, and a cross-route key
+conflict returns 409 before creating rows or counting a canary use.
+
+**Verification:** Go unit and integration tests, the eight Postgres/NATS outbox
+cases under the race detector, repository Go lint, Go vet, holdout integrity,
+Ruff, mypy, and all 128 web tests passed. Root Go lint picked up Go files in
+`web/node_modules`, so Go lint was rerun over `cmd`, `internal` and `gen`.
+The worker unit run reached the known Windows canary newline hash mismatch.
+The full worker integration target stopped at the missing staged training
+dataset. The live-stack subset passed 14 tests with the two worker-dependent
+tests deselected.
+
+**Next:** Review the focused PR and confirm CI before landing S5.2b. Task claims
+and leases follow in S5.2c.
+
+**Open questions and gotchas:** Enable keyed clients after all orchestrators
+support the header. The relay may still dispatch a task after cancellation until
+workers claim tasks. JetStream deduplication uses the configured duplicate
+window.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+86f6a13 Persist task dispatch and idempotent submissions
+On branch t3/transactional-task-outbox
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 19:34 -0500 — Codex → next session (S5.2a)
 
 **Task plan position:** S5.2a is implemented on top of the S5.4c merge (#43).
