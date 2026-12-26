@@ -5,6 +5,39 @@
 
 ---
 
+## 2026-12-26 10:08 -05:00 — Codex CLI → next session (PR #50 review fixes)
+
+**Task plan position:** S5.3 review fixes are ready for PR #50. S5.4b remains next.
+
+**Shipped:** The pre-swap heartbeat checks the exact task attempt regardless of lease
+mode. Each execution owns its checkpoint directory, S3 key and Qdrant collection.
+Cancellation waits for training and upload, takes precedence over a training error and
+cleans the checkpoint before releasing the slot. Heartbeats track duplicate handlers
+individually. Serving loads both legacy and execution-specific artifacts.
+
+**Verification:** Regression tests failed on the original head for all five findings
+and pass after the fixes. Ruff lint and format checks and `go test ./internal/minio` passed.
+The targeted worker suite passed 280 tests after excluding three failures reproduced on
+`abe8a14` (two Windows path assertions and one safetensors mmap error), plus five cases
+whose test sets the holdout unlock variable. Strict mypy reported the same two errors at
+both heads, in `rate_limit.py:84` and `train.py:117`, with the installed libraries.
+
+**Next:** Check PR CI and review before merging. Upgrade serving readers before
+enabling a writer that publishes execution-specific checkpoints.
+
+**Open questions and gotchas:** Cancellation can still race with the Qdrant swap after
+the final heartbeat. See D6 in `docs/s5-plan.md`.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+ea9dc33 Fence fine-tune promotion and isolate cancelled executions
+HEAD detached from abe8a14
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-26 09:20 -05:00 — Claude Code → next session (PR #50 slot fix and master merge)
 
 **Task plan position:** S5.3 is PR #50, open. S5.4b (`HELIX_TASKS` limits) is not started.
