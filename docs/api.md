@@ -45,7 +45,7 @@ service Orchestrator {
 
 - **RegisterWorker** returns a worker_id, the pools the worker is assigned to, and a lease duration.
 - **Heartbeat** is bidi-streaming. Workers push load metrics every 5s; the orchestrator returns dispatch hints and drain signals. Connection loss past `lease_duration` marks the worker dead and reassigns its in-flight tasks.
-- **CompleteTask** is **idempotent on `(task_id, attempt_number)`**. Workers may retry it freely after partial network failure. The response indicates whether the result was accepted or superseded. A result is superseded, and writes nothing, when its task is already succeeded, failed, cancelled or dead, or its run is already succeeded, failed or cancelled (e.g., the run was canceled).
+- **CompleteTask** is how workers report task results. It is **idempotent on `(task_id, attempt_number)`**. Workers may retry it freely after partial network failure. The response indicates whether the result was accepted or superseded. A result is superseded, and writes nothing, when its task is already succeeded, failed, cancelled or dead, or its run is already succeeded, failed or cancelled (e.g., the run was canceled).
 - **Checkpoint** persists progress for a long-running task. Stored to Postgres; visibility timeout extends automatically.
 - **GetWorkflow** returns the materialized DAG for the run a task belongs to, used by workers that branch on prior task outputs.
 

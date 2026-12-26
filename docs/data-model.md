@@ -463,22 +463,8 @@ Published by the orchestrator. Consumed by workers in the target pool.
 }
 ```
 
-### `helix.events.completion`
-
-Published by workers. Consumed by the orchestrator.
-
-```json
-{
-  "task_id": "uuid",
-  "attempt_number": 1,
-  "worker_id": "uuid",
-  "status": "succeeded",
-  "output": {},
-  "error": null,
-  "span_id": "...",
-  "duration_ms": 1842
-}
-```
+Workers report task results to the orchestrator through the gRPC `CompleteTask` call.
+See the [gRPC API](api.md#orchestrator-service) for the completion contract.
 
 ### `helix.events.heartbeat`
 

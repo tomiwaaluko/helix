@@ -1131,6 +1131,14 @@
 - **Watch for:** a trusted-looking ancestor check added back above the open of the marker; or a broad
   `except OSError` that returns host (an unreadable path is not confirmed absence).
 
+### Local Make checks can rewrite the web lockfile
+
+- **Date / session:** 2026-12-25, Codex CLI (S5.4c)
+- **Symptom:** `make lint` and `make test` changed `web/package-lock.json` with no manifest edits.
+- **Root cause:** Both targets invoke `npm install`. The local npm 11.6.2 re-resolved some optional dependencies and updated peer metadata.
+- **Fix:** Restored the lockfile after the checks. For direct web checks, `npm ci` installs from the committed lockfile.
+- **Guard:** The web CI job uses `npm ci`.
+
 ### Windows host: baseline worker tests fail, and descriptor-relative reads cannot run
 
 - **Date / session:** 2026-12-20, Devin (S1.7 phase A)

@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Removed the unused NATS completion subscriber. Workers report results through gRPC `CompleteTask`.
 - Documented the approved S5 plan for durable dispatch, task leases, cancellation and retention.
 
 - Helm now defaults to the published 0.2.0 orchestrator, collector and worker images.
