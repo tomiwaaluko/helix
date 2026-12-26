@@ -139,6 +139,10 @@ type Store interface {
 	// RenewTaskLeases extends the worker's still-live leases for the supplied attempts.
 	RenewTaskLeases(ctx context.Context, workerID string, tasks []TaskRef) error
 
+	// NonLiveTasks returns the subset of tasks whose task or run is no longer live
+	// (missing, terminal, or superseded by a newer attempt).
+	NonLiveTasks(ctx context.Context, tasks []TaskRef) ([]TaskRef, error)
+
 	// IsWorkerDraining returns true if the worker's status is "draining".
 	// An unknown worker wraps ErrWorkerNotRegistered.
 	IsWorkerDraining(ctx context.Context, workerID string) (bool, error)

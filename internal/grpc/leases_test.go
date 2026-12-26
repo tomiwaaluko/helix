@@ -229,3 +229,60 @@ func TestHeartbeatRejectsUnsetTaskRefFields(t *testing.T) {
 		})
 	}
 }
+
+func TestHeartbeatReturnsCancelTasksForNonLiveRefs(t *testing.T) {
+	const liveTaskID = "2b224ff4-61fe-44d0-8e60-9e5b0c827552"
+	for _, leases := range []bool{false, true} {
+		t.Run(fmt.Sprintf("leases=%t", leases), func(t *testing.T) {
+			client := startServerWithLeases(t, &testutil.MockStore{
+				NonLiveTasksFn: func(_ context.Context, refs []store.TaskRef) ([]store.TaskRef, error) {
+					if len(refs) != 2 {
+						return nil, fmt.Errorf("got %d refs, want 2", len(refs))
+					}
+					return []store.TaskRef{{TaskID: leaseTaskID, AttemptNumber: 1}}, nil
+				},
+			}, leases)
+			stream, err := client.Heartbeat(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.Send(&helixv1.HeartbeatRequest{
+				WorkerId: leaseWorkerID,
+				InFlightTasks: []*helixv1.TaskRef{
+					{TaskId: proto.String(leaseTaskID), AttemptNumber: proto.Int32(1)},
+					{TaskId: proto.String(liveTaskID), AttemptNumber: proto.Int32(2)},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := stream.Recv()
+			if err != nil {
+				t.Fatalf("Recv: %v", err)
+			}
+			got := resp.GetCancelTasks()
+			if len(got) != 1 || got[0].GetTaskId() != leaseTaskID || got[0].GetAttemptNumber() != 1 {
+				t.Fatalf("CancelTasks = %v, want [{%s, 1}]", got, leaseTaskID)
+			}
+		})
+	}
+}
+
+func TestHeartbeatNonLiveTasksFailureReturnsUnavailable(t *testing.T) {
+	stream, err := startServerWithLeases(t, &testutil.MockStore{
+		NonLiveTasksFn: func(context.Context, []store.TaskRef) ([]store.TaskRef, error) {
+			return nil, errors.New("db down")
+		},
+	}, true).Heartbeat(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&helixv1.HeartbeatRequest{
+		WorkerId:      leaseWorkerID,
+		InFlightTasks: []*helixv1.TaskRef{{TaskId: proto.String(leaseTaskID), AttemptNumber: proto.Int32(1)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Recv: %v, want Unavailable", err)
+	}
+}

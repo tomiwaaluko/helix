@@ -36,6 +36,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from helix.rag.promotion.promote import CANDIDATE_PREFIX
+from helix.runtime.threads import to_thread_to_completion
 from helix.tools.blob import BlobStore
 from helix.tools.embedder import Embedder
 from helix.tools.qdrant_adapter import QdrantAdapter
@@ -124,7 +125,7 @@ class EmbedderResolver:
         else:
             embedder = self._build(await self._checkpoint_dir(str(uri)))
         # Cold loads take tens of seconds: keep the event loop (heartbeats) free.
-        await asyncio.to_thread(embedder.load)
+        await to_thread_to_completion(embedder.load)
         return embedder
 
     async def _checkpoint_dir(self, uri: str) -> str:

@@ -16,7 +16,7 @@ func completeTaskCode(err error) codes.Code {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		return codes.NotFound
-	case store.IsDataError(err):
+	case errors.Is(err, store.ErrInvalidStatus), store.IsDataError(err):
 		return codes.InvalidArgument
 	default:
 		return codes.Unavailable
@@ -25,9 +25,9 @@ func completeTaskCode(err error) codes.Code {
 
 func validateReportedStatus(s string) error {
 	switch store.TaskStatus(s) {
-	case store.TaskStatusSucceeded, store.TaskStatusFailed:
+	case store.TaskStatusSucceeded, store.TaskStatusFailed, store.TaskStatusCancelled:
 		return nil
 	}
-	return status.Errorf(codes.InvalidArgument, "status %q not allowed: a worker may report only %q or %q",
-		s, store.TaskStatusSucceeded, store.TaskStatusFailed)
+	return status.Errorf(codes.InvalidArgument, "status %q not allowed: a worker may report only %q, %q, or %q",
+		s, store.TaskStatusSucceeded, store.TaskStatusFailed, store.TaskStatusCancelled)
 }

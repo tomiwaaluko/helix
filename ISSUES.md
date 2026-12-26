@@ -665,6 +665,20 @@
 
 ## Worker
 
+### Cancelling an awaited `asyncio.to_thread` leaves the thread running
+
+- **Date / session:** 2026-12-26, Claude Code (PR #50 review)
+- **Symptom:** a fine-tune cancelled during model download, load or evaluation released the training
+  slot and deleted its temporary directory while the thread was still using both, so a second task
+  could start on the same memory.
+- **Root cause:** cancellation ends the awaiter, not the thread. Only the training loop had a
+  cooperative stop.
+- **Fix:** `worker/helix/runtime/threads.py` (`to_thread_to_completion`) waits for the thread before
+  re-raising `CancelledError`; used for every threaded model call in the fine-tune path.
+- **Guard:** `test_cancel_during_model_warmup_holds_slot_until_the_thread_exits`.
+- **Watch for:** a new `asyncio.to_thread` call inside a task that holds a slot, lock or temporary
+  directory.
+
 ### A worker that always claimed could not start work while the orchestrator was down
 
 - **Date / session:** 2026-12-26, Devin (review of PR #48)

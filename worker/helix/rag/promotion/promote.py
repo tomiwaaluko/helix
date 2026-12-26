@@ -60,6 +60,7 @@ from helix.rag.promotion.stats import (
     sign_test_p,
 )
 from helix.runtime.sqlite_store import SqliteStore
+from helix.runtime.threads import to_thread_to_completion
 from helix.tools.qdrant_adapter import Point, QdrantAdapter
 
 # (corpus_path, collection_name) -> None — create + populate a Qdrant collection
@@ -379,7 +380,7 @@ def _make_default_index_fn(
         ]
         # Corpus embedding is minutes of CPU/GPU work: keep the event loop (heartbeats) free.
         vectors = (
-            await asyncio.to_thread(embedder.embed_documents, [c.text for c in chunks])
+            await to_thread_to_completion(embedder.embed_documents, [c.text for c in chunks])
             if chunks
             else []
         )
@@ -444,6 +445,7 @@ async def promote_candidate(
     active_alias: str = ACTIVE_ALIAS,
     canary_uses: int | None = None,
     canary_sha256: str | None = None,
+    before_promote: Callable[[], Awaitable[bool]] | None = None,
 ) -> PromoteResult:
     """Index the candidate checkpoint, canary-eval on dev examples, and promote if better.
 
@@ -526,6 +528,10 @@ async def promote_candidate(
             cfg.gate.max_canary_uses,
         )
     promoted = passed and checkpoint_uri is not None
+    aborted = False
+    if promoted and before_promote is not None and not await before_promote():
+        promoted = False
+        aborted = True
     status = "promoted" if promoted else "archived"
 
     if promoted:
@@ -537,7 +543,9 @@ async def promote_candidate(
         "delta_mean": round(delta, 6),
         **gate_metrics,
     }
-    if not passed:
+    if aborted:
+        metrics["reason"] = "cancelled"
+    elif not passed:
         checks = gate_metrics["gate"]["checks"]
         metrics["reason"] = (
             "canary_too_small"

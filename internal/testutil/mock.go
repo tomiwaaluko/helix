@@ -22,6 +22,7 @@ type MockStore struct {
 	UpdateHeartbeatFn  func(ctx context.Context, workerID string) error
 	ClaimTaskFn        func(ctx context.Context, workerID string, task store.TaskRef) (string, error)
 	RenewTaskLeasesFn  func(ctx context.Context, workerID string, tasks []store.TaskRef) error
+	NonLiveTasksFn     func(ctx context.Context, tasks []store.TaskRef) ([]store.TaskRef, error)
 	IsWorkerDrainingFn func(ctx context.Context, workerID string) (bool, error)
 	CompleteTaskFn     func(ctx context.Context, result store.TaskResult) (string, error)
 	UpsertCheckpointFn func(ctx context.Context, taskID string, attempt int, workerID string, state []byte) error
@@ -118,6 +119,13 @@ func (m *MockStore) RenewTaskLeases(ctx context.Context, workerID string, tasks 
 		return m.RenewTaskLeasesFn(ctx, workerID, tasks)
 	}
 	return nil
+}
+
+func (m *MockStore) NonLiveTasks(ctx context.Context, tasks []store.TaskRef) ([]store.TaskRef, error) {
+	if m.NonLiveTasksFn != nil {
+		return m.NonLiveTasksFn(ctx, tasks)
+	}
+	return nil, nil
 }
 
 func (m *MockStore) IsWorkerDraining(ctx context.Context, workerID string) (bool, error) {

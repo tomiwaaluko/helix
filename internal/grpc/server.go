@@ -107,11 +107,22 @@ func (s *Server) Heartbeat(stream grpc.BidiStreamingServer[helixv1.HeartbeatRequ
 			return workerError(drainErr, "check draining")
 		}
 
-		if err := s.renewTaskLeases(ctx, workerID, req.GetInFlightTasks()); err != nil {
+		refs, err := parseTaskRefs(req.GetInFlightTasks())
+		if err != nil {
+			return err
+		}
+		if err := s.renewTaskLeases(ctx, workerID, refs); err != nil {
+			return err
+		}
+		cancelTasks, err := s.nonLiveTaskRefs(ctx, refs)
+		if err != nil {
 			return err
 		}
 
-		if sendErr := stream.Send(&helixv1.HeartbeatResponse{Drain: draining}); sendErr != nil {
+		if sendErr := stream.Send(&helixv1.HeartbeatResponse{
+			Drain:       draining,
+			CancelTasks: cancelTasks,
+		}); sendErr != nil {
 			return status.Errorf(codes.Unavailable, "heartbeat send: %v", sendErr)
 		}
 

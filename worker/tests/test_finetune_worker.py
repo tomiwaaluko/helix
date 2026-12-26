@@ -617,7 +617,7 @@ async def test_run_finetune_job_trains_with_shared_config(
 ) -> None:
     stub = MagicMock(Checkpoint=AsyncMock())
 
-    def _train(triplets: Any, output_dir: str, *, config: TrainConfig) -> TrainResult:
+    def _train(triplets: Any, output_dir: str, *, config: TrainConfig, **_: Any) -> TrainResult:
         assert config is DEFAULT_TRAIN_CONFIG
         payload = json.loads(stub.Checkpoint.await_args.args[0].state)
         assert payload == {"phase": "training", "config": config.to_dict()}
@@ -968,3 +968,353 @@ async def test_canary_models_are_released_before_the_training_slot(
 
     assert len(refs) == 3
     assert alive_at_release == [0]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_training_sets_stop_flag_holds_slot_and_cleans_dir(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """Cancelling during training sets stop_event, shields slot until thread exits, cleans dir."""
+    data = _data(tmp_path)
+    training_entered = threading.Event()
+    allow_thread_exit = threading.Event()
+    observed_stop_events: list[threading.Event] = []
+    job_b_entered = asyncio.Event()
+
+    def _blocking_train(
+        triplets: Any, output_dir: str, *, config: Any = None, stop_event: Any = None
+    ) -> TrainResult:
+        if len(observed_stop_events) == 0:
+            assert stop_event is not None
+            observed_stop_events.append(stop_event)
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            (Path(output_dir) / "partial.bin").write_bytes(b"partial")
+            training_entered.set()
+            assert allow_thread_exit.wait(timeout=5)
+            assert stop_event.is_set()
+            return _TRAIN_RESULT
+        return _TRAIN_RESULT
+
+    async def _run_b() -> dict[str, Any]:
+        job_b_entered.set()
+        return await _run_finetune_job(
+            job_id=_JOB_B,
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=data,
+            span_logger=span_logger,
+        )
+
+    with (
+        _stub_pipeline(_blocking_train),
+        patch("helix.worker.__main__._TRAINING_SLOTS", asyncio.Semaphore(1)),
+    ):
+        task_a = asyncio.create_task(
+            _run_finetune_job(
+                job_id=_JOB_A,
+                train_split="train",
+                eval_split="eval",
+                ch_http_url="http://localhost:8123",
+                data=data,
+                span_logger=span_logger,
+            )
+        )
+        assert await asyncio.to_thread(training_entered.wait, 2)
+
+        task_b = asyncio.create_task(_run_b())
+        await asyncio.sleep(0.05)
+
+        # Repeated cancels must signal stop_event without releasing the slot early.
+        task_a.cancel()
+        await asyncio.sleep(0.02)
+        task_a.cancel()
+        await asyncio.sleep(0.05)
+
+        assert observed_stop_events[0].is_set()
+        assert not task_a.done()
+        assert not task_b.done()
+        # Job B is queued at _TRAINING_SLOTS (not inside _run_finetune_job's training).
+        assert job_b_entered.is_set()
+        assert not (tmp_path / _JOB_B).exists()
+
+        allow_thread_exit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task_a
+        result_b = await task_b
+
+    assert not (tmp_path / _JOB_A).exists()
+    assert result_b["outcome"] == "promoted"
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_model_warmup_holds_slot_until_the_thread_exits(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """Cancelling cannot stop a thread: the slot and checkpoint stay until it returns."""
+    import threading
+
+    import helix.cli as cli_mod
+
+    warming, finish = threading.Event(), threading.Event()
+    slot = asyncio.Semaphore(1)
+    data = _data(tmp_path)
+    output_dir = data.models / _JOB_A
+
+    def _warm(*_: Any) -> None:
+        warming.set()
+        finish.wait(10)
+
+    def _train(
+        triplets: Any, out: str, *, config: Any = None, stop_event: Any = None
+    ) -> TrainResult:
+        Path(out).mkdir(parents=True, exist_ok=True)
+        return _TRAIN_RESULT
+
+    class _Resolver:
+        async def resolve(self) -> None:
+            pass
+
+    with (
+        _stub_pipeline(_train),
+        patch.object(cli_mod, "_build_resolver", lambda *a, **kw: _Resolver()),
+        patch.object(cli_mod, "_build_candidate_embedder", lambda *a: object()),
+        patch.object(cli_mod, "_build_reranker", lambda: object()),
+        patch("helix.worker.__main__._warm_models", new=_warm),
+        patch("helix.worker.__main__._TRAINING_SLOTS", slot),
+    ):
+        task = asyncio.create_task(
+            _run_finetune_job(
+                job_id=_JOB_A,
+                train_split="train",
+                eval_split="eval",
+                ch_http_url="http://localhost:8123",
+                data=data,
+                span_logger=span_logger,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(warming.wait, 10)
+            for _ in range(2):  # a repeated cancel must not break the wait either
+                task.cancel()
+                await asyncio.sleep(0.05)
+                assert not task.done()
+                assert slot.locked()
+                assert output_dir.is_dir()
+        finally:
+            finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not slot.locked()
+    assert not output_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_cancel_at_evaluating_before_gate_leaves_alias_unchanged(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """Cancelling while evaluating before set_alias leaves the Qdrant alias untouched."""
+    from test_remote_engine_ack import Harness
+
+    from helix.runtime import remote_engine
+    from helix.v1 import orchestrator_pb2
+
+    data = _data(tmp_path)
+    eval_started = asyncio.Event()
+    swapped: list[tuple[str, str]] = []
+
+    class _Adapter:
+        def __init__(self, *, collection_alias: str = "corpus.active", **_: Any) -> None:
+            self.alias = collection_alias
+
+        async def __aenter__(self) -> _Adapter:
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            pass
+
+        async def alias_target(self, alias: str) -> str:
+            return "corpus.base"
+
+        async def first_payload(self, collection: str) -> None:
+            return None
+
+        async def set_alias(self, alias: str, collection: str) -> None:
+            swapped.append((alias, collection))
+
+    async def _slow_promote(**kwargs: Any) -> PromoteResult:
+        eval_started.set()
+        await asyncio.Event().wait()
+        return _PROMOTE_RESULT
+
+    def _train(
+        triplets: Any, output_dir: str, *, config: Any = None, stop_event: Any = None
+    ) -> TrainResult:
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        (Path(output_dir) / "weights.bin").write_bytes(b"ok")
+        return _TRAIN_RESULT
+
+    async def _handler(**kw: Any) -> dict[str, Any]:
+        return await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=data,
+            span_logger=span_logger,
+        )
+
+    h = Harness(task_leases=True, heartbeat_interval_s=0.01)
+    h.engine.register_workflow("finetune_job", _handler, at_most_once=True)
+    h.stub.lease_disposition = "granted"
+
+    async def _hb(
+        requests: Any,
+    ) -> AsyncIterator[orchestrator_pb2.HeartbeatResponse]:
+        async for req in requests:
+            if eval_started.is_set() and req.in_flight_tasks:
+                yield orchestrator_pb2.HeartbeatResponse(cancel_tasks=list(req.in_flight_tasks))
+            else:
+                yield orchestrator_pb2.HeartbeatResponse()
+
+    async def _complete(
+        request: orchestrator_pb2.CompleteTaskRequest, **_: Any
+    ) -> orchestrator_pb2.CompleteTaskResponse:
+        h.events.append("reported")
+        h.stub.results.append(request.result)
+        return orchestrator_pb2.CompleteTaskResponse(disposition="superseded")
+
+    h.stub.Heartbeat = _hb  # type: ignore[method-assign]
+    h.stub.CompleteTask = _complete  # type: ignore[method-assign]
+
+    from helix.v1 import types_pb2
+
+    msg = h.msg(workflow="finetune_job")
+    env = types_pb2.TaskEnvelope(
+        task_id="task-1",
+        run_id="run-1",
+        workflow_name="finetune_job",
+        attempt_number=1,
+        input_json=b"{}",
+    )
+    msg.data = env.SerializeToString()
+
+    with (
+        _stub_pipeline(_train),
+        patch("helix.worker.__main__.QdrantAdapter", _Adapter),
+        patch("helix.worker.__main__.promote_candidate", side_effect=_slow_promote),
+        patch.object(remote_engine, "_HEARTBEAT_RECONNECT_S", 0),
+    ):
+        h.engine._running = True
+        hb_task = asyncio.create_task(h.engine._heartbeat_loop())
+        try:
+            await asyncio.wait_for(h.engine._process(msg), timeout=3)
+        finally:
+            h.engine._running = False
+            hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
+
+    assert swapped == []
+    assert not (tmp_path / _JOB_A).exists()
+    assert h.stub.results[0].status == "cancelled"
+    assert h.events == ["reported", "ack"]
+
+
+@pytest.mark.asyncio
+async def test_pre_swap_reclaim_superseded_aborts_set_alias_through_promote_job(
+    tmp_path: Any, span_logger: SpanLogger
+) -> None:
+    """Before set_alias, _promote_job re-claims via ClaimTask; superseded aborts the swap."""
+    from test_remote_engine_ack import Harness
+
+    from helix.rag.promotion.promote import candidate_collection
+    from helix.v1 import orchestrator_pb2, types_pb2
+
+    data = _data(tmp_path)
+    (tmp_path / "datasets" / "eval.jsonl").write_text("\n".join([json.dumps(_EXAMPLE)] * 2) + "\n")
+    swapped: list[tuple[str, str]] = []
+    coll = candidate_collection(_JOB_A)
+
+    class _Adapter:
+        def __init__(self, *, collection_alias: str = "corpus.active", **_: Any) -> None:
+            self.alias = collection_alias
+
+        async def __aenter__(self) -> _Adapter:
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            pass
+
+        async def alias_target(self, alias: str) -> str:
+            return "corpus.base"
+
+        async def first_payload(self, collection: str) -> None:
+            return None
+
+        async def set_alias(self, alias: str, collection: str) -> None:
+            swapped.append((alias, collection))
+
+    async def _index(corpus: str, collection: str) -> None:
+        return None
+
+    async def _retrieve(query: str, collection: str, k: int) -> list[str]:
+        return ["doc-wash"] if collection == coll else ["wrong"]
+
+    def _train(
+        triplets: Any, output_dir: str, *, config: Any = None, stop_event: Any = None
+    ) -> TrainResult:
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        return _TRAIN_RESULT
+
+    async def _handler(**kw: Any) -> dict[str, Any]:
+        return await _run_finetune_job(
+            job_id=_JOB_A,
+            train_split="train",
+            eval_split="eval",
+            ch_http_url="http://localhost:8123",
+            data=data,
+            span_logger=span_logger,
+            gate=GateConfig(min_n=1, min_effect=0.0, alpha=0.99),
+        )
+
+    h = Harness(task_leases=True, claim_retry_delays=())
+    h.engine.register_workflow("finetune_job", _handler, at_most_once=True)
+    dispositions = ["granted", "superseded"]
+
+    async def _claim(
+        request: orchestrator_pb2.ClaimTaskRequest, **_: Any
+    ) -> orchestrator_pb2.ClaimTaskResponse:
+        h.stub.claims.append(request)
+        return orchestrator_pb2.ClaimTaskResponse(disposition=dispositions.pop(0), lease_seconds=30)
+
+    h.stub.ClaimTask = _claim  # type: ignore[method-assign]
+    msg = h.msg(workflow="finetune_job")
+    msg.data = types_pb2.TaskEnvelope(
+        task_id="task-1",
+        run_id="run-1",
+        workflow_name="finetune_job",
+        attempt_number=1,
+        input_json=b"{}",
+    ).SerializeToString()
+
+    with (
+        patch("helix.worker.__main__.mine_from_clickhouse", AsyncMock(return_value=[_CASE])),
+        patch("helix.worker.__main__.build_triplets", return_value=[_TRIPLET]),
+        patch("helix.worker.__main__.train_embedding", side_effect=_train),
+        patch("helix.worker.__main__.QdrantAdapter", _Adapter),
+        patch("helix.cli._build_embedder", return_value=MagicMock()),
+        patch("helix.cli._build_candidate_embedder", return_value=MagicMock()),
+        patch("helix.cli._build_reranker", return_value=MagicMock()),
+        patch("helix.worker.__main__._warm_models"),
+        patch("helix.worker.__main__.build_promotion_backends", return_value=(_index, _retrieve)),
+        patch("helix.worker.__main__.prune_candidates", new_callable=AsyncMock),
+        patch("helix.worker.__main__._upload_artifact", AsyncMock(return_value="s3://b/a.tar.gz")),
+    ):
+        await h.engine._process(msg)
+
+    assert swapped == []
+    assert len(h.stub.claims) == 2
+    assert h.stub.results[0].status == "succeeded"
+    assert json.loads(h.stub.results[0].output_json)["outcome"] == "archived"
+    assert json.loads(h.stub.results[0].output_json)["reason"] == "cancelled"

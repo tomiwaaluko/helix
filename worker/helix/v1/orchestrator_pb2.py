@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from helix.v1 import types_pb2 as helix_dot_v1_dot_types__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1bhelix/v1/orchestrator.proto\x12\x08helix.v1\x1a\x14helix/v1/types.proto\"T\n\x15RegisterWorkerRequest\x12\x0c\n\x04pool\x18\x01 \x01(\t\x12\x14\n\x0c\x63\x61pabilities\x18\x02 \x03(\t\x12\x17\n\x0fmax_concurrency\x18\x03 \x01(\x05\"B\n\x16RegisterWorkerResponse\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x15\n\rlease_seconds\x18\x02 \x01(\x05\"v\n\x10HeartbeatRequest\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x11\n\tin_flight\x18\x02 \x01(\x05\x12\x10\n\x08\x63\x61pacity\x18\x03 \x01(\x05\x12*\n\x0fin_flight_tasks\x18\x04 \x03(\x0b\x32\x11.helix.v1.TaskRef\"\"\n\x11HeartbeatResponse\x12\r\n\x05\x64rain\x18\x01 \x01(\x08\";\n\x13\x43ompleteTaskRequest\x12$\n\x06result\x18\x01 \x01(\x0b\x32\x14.helix.v1.TaskResult\"+\n\x14\x43ompleteTaskResponse\x12\x13\n\x0b\x64isposition\x18\x01 \x01(\t\"q\n\x11\x43heckpointRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x16\n\x0e\x61ttempt_number\x18\x02 \x01(\x05\x12\r\n\x05state\x18\x03 \x01(\x0c\x12\x16\n\tworker_id\x18\x04 \x01(\tH\x00\x88\x01\x01\x42\x0c\n\n_worker_id\"\x14\n\x12\x43heckpointResponse\"\x8a\x01\n\x10\x43laimTaskRequest\x12\x14\n\x07task_id\x18\x01 \x01(\tH\x00\x88\x01\x01\x12\x1b\n\x0e\x61ttempt_number\x18\x02 \x01(\x05H\x01\x88\x01\x01\x12\x16\n\tworker_id\x18\x03 \x01(\tH\x02\x88\x01\x01\x42\n\n\x08_task_idB\x11\n\x0f_attempt_numberB\x0c\n\n_worker_id\"k\n\x11\x43laimTaskResponse\x12\x18\n\x0b\x64isposition\x18\x01 \x01(\tH\x00\x88\x01\x01\x12\x1a\n\rlease_seconds\x18\x02 \x01(\x05H\x01\x88\x01\x01\x42\x0e\n\x0c_dispositionB\x10\n\x0e_lease_seconds2\x8b\x03\n\x0cOrchestrator\x12S\n\x0eRegisterWorker\x12\x1f.helix.v1.RegisterWorkerRequest\x1a .helix.v1.RegisterWorkerResponse\x12H\n\tHeartbeat\x12\x1a.helix.v1.HeartbeatRequest\x1a\x1b.helix.v1.HeartbeatResponse(\x01\x30\x01\x12M\n\x0c\x43ompleteTask\x12\x1d.helix.v1.CompleteTaskRequest\x1a\x1e.helix.v1.CompleteTaskResponse\x12G\n\nCheckpoint\x12\x1b.helix.v1.CheckpointRequest\x1a\x1c.helix.v1.CheckpointResponse\x12\x44\n\tClaimTask\x12\x1a.helix.v1.ClaimTaskRequest\x1a\x1b.helix.v1.ClaimTaskResponseB6Z4github.com/tomiwaaluko/helix/gen/go/helix/v1;helixv1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1bhelix/v1/orchestrator.proto\x12\x08helix.v1\x1a\x14helix/v1/types.proto\"T\n\x15RegisterWorkerRequest\x12\x0c\n\x04pool\x18\x01 \x01(\t\x12\x14\n\x0c\x63\x61pabilities\x18\x02 \x03(\t\x12\x17\n\x0fmax_concurrency\x18\x03 \x01(\x05\"B\n\x16RegisterWorkerResponse\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x15\n\rlease_seconds\x18\x02 \x01(\x05\"v\n\x10HeartbeatRequest\x12\x11\n\tworker_id\x18\x01 \x01(\t\x12\x11\n\tin_flight\x18\x02 \x01(\x05\x12\x10\n\x08\x63\x61pacity\x18\x03 \x01(\x05\x12*\n\x0fin_flight_tasks\x18\x04 \x03(\x0b\x32\x11.helix.v1.TaskRef\"K\n\x11HeartbeatResponse\x12\r\n\x05\x64rain\x18\x01 \x01(\x08\x12\'\n\x0c\x63\x61ncel_tasks\x18\x02 \x03(\x0b\x32\x11.helix.v1.TaskRef\";\n\x13\x43ompleteTaskRequest\x12$\n\x06result\x18\x01 \x01(\x0b\x32\x14.helix.v1.TaskResult\"+\n\x14\x43ompleteTaskResponse\x12\x13\n\x0b\x64isposition\x18\x01 \x01(\t\"q\n\x11\x43heckpointRequest\x12\x0f\n\x07task_id\x18\x01 \x01(\t\x12\x16\n\x0e\x61ttempt_number\x18\x02 \x01(\x05\x12\r\n\x05state\x18\x03 \x01(\x0c\x12\x16\n\tworker_id\x18\x04 \x01(\tH\x00\x88\x01\x01\x42\x0c\n\n_worker_id\"\x14\n\x12\x43heckpointResponse\"\x8a\x01\n\x10\x43laimTaskRequest\x12\x14\n\x07task_id\x18\x01 \x01(\tH\x00\x88\x01\x01\x12\x1b\n\x0e\x61ttempt_number\x18\x02 \x01(\x05H\x01\x88\x01\x01\x12\x16\n\tworker_id\x18\x03 \x01(\tH\x02\x88\x01\x01\x42\n\n\x08_task_idB\x11\n\x0f_attempt_numberB\x0c\n\n_worker_id\"k\n\x11\x43laimTaskResponse\x12\x18\n\x0b\x64isposition\x18\x01 \x01(\tH\x00\x88\x01\x01\x12\x1a\n\rlease_seconds\x18\x02 \x01(\x05H\x01\x88\x01\x01\x42\x0e\n\x0c_dispositionB\x10\n\x0e_lease_seconds2\x8b\x03\n\x0cOrchestrator\x12S\n\x0eRegisterWorker\x12\x1f.helix.v1.RegisterWorkerRequest\x1a .helix.v1.RegisterWorkerResponse\x12H\n\tHeartbeat\x12\x1a.helix.v1.HeartbeatRequest\x1a\x1b.helix.v1.HeartbeatResponse(\x01\x30\x01\x12M\n\x0c\x43ompleteTask\x12\x1d.helix.v1.CompleteTaskRequest\x1a\x1e.helix.v1.CompleteTaskResponse\x12G\n\nCheckpoint\x12\x1b.helix.v1.CheckpointRequest\x1a\x1c.helix.v1.CheckpointResponse\x12\x44\n\tClaimTask\x12\x1a.helix.v1.ClaimTaskRequest\x1a\x1b.helix.v1.ClaimTaskResponseB6Z4github.com/tomiwaaluko/helix/gen/go/helix/v1;helixv1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -40,19 +40,19 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_HEARTBEATREQUEST']._serialized_start=217
   _globals['_HEARTBEATREQUEST']._serialized_end=335
   _globals['_HEARTBEATRESPONSE']._serialized_start=337
-  _globals['_HEARTBEATRESPONSE']._serialized_end=371
-  _globals['_COMPLETETASKREQUEST']._serialized_start=373
-  _globals['_COMPLETETASKREQUEST']._serialized_end=432
-  _globals['_COMPLETETASKRESPONSE']._serialized_start=434
-  _globals['_COMPLETETASKRESPONSE']._serialized_end=477
-  _globals['_CHECKPOINTREQUEST']._serialized_start=479
-  _globals['_CHECKPOINTREQUEST']._serialized_end=592
-  _globals['_CHECKPOINTRESPONSE']._serialized_start=594
-  _globals['_CHECKPOINTRESPONSE']._serialized_end=614
-  _globals['_CLAIMTASKREQUEST']._serialized_start=617
-  _globals['_CLAIMTASKREQUEST']._serialized_end=755
-  _globals['_CLAIMTASKRESPONSE']._serialized_start=757
-  _globals['_CLAIMTASKRESPONSE']._serialized_end=864
-  _globals['_ORCHESTRATOR']._serialized_start=867
-  _globals['_ORCHESTRATOR']._serialized_end=1262
+  _globals['_HEARTBEATRESPONSE']._serialized_end=412
+  _globals['_COMPLETETASKREQUEST']._serialized_start=414
+  _globals['_COMPLETETASKREQUEST']._serialized_end=473
+  _globals['_COMPLETETASKRESPONSE']._serialized_start=475
+  _globals['_COMPLETETASKRESPONSE']._serialized_end=518
+  _globals['_CHECKPOINTREQUEST']._serialized_start=520
+  _globals['_CHECKPOINTREQUEST']._serialized_end=633
+  _globals['_CHECKPOINTRESPONSE']._serialized_start=635
+  _globals['_CHECKPOINTRESPONSE']._serialized_end=655
+  _globals['_CLAIMTASKREQUEST']._serialized_start=658
+  _globals['_CLAIMTASKREQUEST']._serialized_end=796
+  _globals['_CLAIMTASKRESPONSE']._serialized_start=798
+  _globals['_CLAIMTASKRESPONSE']._serialized_end=905
+  _globals['_ORCHESTRATOR']._serialized_start=908
+  _globals['_ORCHESTRATOR']._serialized_end=1303
 # @@protoc_insertion_point(module_scope)

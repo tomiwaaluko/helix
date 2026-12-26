@@ -19,11 +19,11 @@ func TestCompleteTask_StatusAllowList(t *testing.T) {
 	}{
 		{"succeeded", codes.OK},
 		{"failed", codes.OK},
+		{"cancelled", codes.OK},
 		{"", codes.InvalidArgument},
 		{"running", codes.InvalidArgument},
 		{"pending", codes.InvalidArgument},
 		{"ready", codes.InvalidArgument},
-		{"cancelled", codes.InvalidArgument},
 		{"dead", codes.InvalidArgument},
 		{"SUCCEEDED", codes.InvalidArgument},
 	}
