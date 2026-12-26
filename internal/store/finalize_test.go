@@ -419,3 +419,17 @@ func TestTrainingConfig_FiltersWrongTypesAndUnknownFields(t *testing.T) {
 		}
 	}
 }
+
+func TestReadableTrainingConfig_KeepsSeedLabels(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{`{"synthetic":true,"provenance":"authored","epochs":1,"api_token":"test"}`,
+			`{"epochs":1,"provenance":"authored","synthetic":true}`},
+		{`{"synthetic":"test","provenance":"test"}`, `{}`},
+		{`{}`, `{}`},
+		{`[1,2]`, `{}`},
+	} {
+		if got := string(readableTrainingConfig([]byte(tc.raw))); got != tc.want {
+			t.Errorf("readableTrainingConfig(%s) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

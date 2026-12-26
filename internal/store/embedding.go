@@ -313,9 +313,24 @@ func trainingConfig(raw json.RawMessage) json.RawMessage {
 }
 
 // readableTrainingConfig applies the same allowlist to rows written before it was enforced.
+// Reads also keep the labels that mark seeded rows as synthetic, which workers cannot write.
 func readableTrainingConfig(raw json.RawMessage) json.RawMessage {
-	if config := trainingConfig(raw); config != nil {
-		return config
+	config := map[string]json.RawMessage{}
+	if training := trainingConfig(raw); training != nil {
+		// training is a marshalled object, so this cannot fail.
+		_ = json.Unmarshal(training, &config)
 	}
-	return json.RawMessage("{}")
+	var stored map[string]any
+	if json.Unmarshal(raw, &stored) == nil {
+		if synthetic, ok := stored["synthetic"].(bool); ok {
+			config["synthetic"], _ = json.Marshal(synthetic)
+		}
+		switch provenance := stored["provenance"]; provenance {
+		case "authored", "authored-state", "offline-replay":
+			config["provenance"], _ = json.Marshal(provenance)
+		}
+	}
+	// Every value is valid JSON built above.
+	result, _ := json.Marshal(config)
+	return result
 }

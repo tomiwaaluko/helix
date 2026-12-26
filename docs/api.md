@@ -227,6 +227,9 @@ The embedding job list and detail return the stock worker's training hyperparame
 A checkpoint or completion config can contain a subset of these fields. Unknown fields and
 values of the wrong type are omitted.
 
+Reads also return two labels on seeded rows: `synthetic` (boolean) and `provenance`
+(`authored`, `authored-state` or `offline-replay`). Checkpoints and results cannot write them.
+
 A superseded completion, a cancelled job and a job already finalized are left unchanged. If the
 write after the completion's commit fails, the task is complete and the jobs stay in flight.
 The orchestrator retries from committed task state every 30 seconds once the run has been
