@@ -1,6 +1,8 @@
 ## Unreleased
 
-- Added opt-in per-task claims and heartbeat renewals. Lease enforcement recovers expired and unclaimed deliveries through the outbox and fails runs and linked jobs when the retry budget is exhausted (S5.2c).
+- Added opt-in per-task claims and heartbeat renewals: `HELIX_TASK_LEASES` on the orchestrator and `HELIX_WORKER_TASK_LEASES=1` on workers, both off by default. Lease enforcement recovers expired and unclaimed deliveries through the outbox and fails runs and linked jobs when the retry budget is exhausted (S5.2c).
+
+- Task results and checkpoints are accepted only for a task's current attempt and, on a claimed task, only from the worker that holds the claim, in every lease mode. Cancelling a run closes its claimed attempt. A claim must come from a registered worker (`tasks.claimed_by` references `workers`); a worker the orchestrator no longer knows registers again. Workers retry a claim whose response was lost and replace a heartbeat stream that stops answering.
 
 - Finetune checkpoints commit with both job updates. A delayed training checkpoint can fill an empty config without rewinding job status, and embedding jobs expose only the stock worker's training hyperparameters (S5 §5).
 

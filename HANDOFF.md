@@ -5,6 +5,69 @@
 
 ---
 
+## 2026-12-26 06:55 -05:00 — Devin → next session (PR #48 review fixes)
+
+**Task plan position:** S5.2c review fixes on PR #48, on top of `4157459` (master merged
+into the PR head `bd8620b`). Code is in `2ce9c43` (orchestrator) and `3709f63` (worker, Helm, CI).
+
+**Shipped:** `CompleteTask` and `Checkpoint` are fenced by attempt, and by owner on a claimed
+task, in every lease mode. `CheckpointRequest.worker_id` is field 4. `CancelRun` closes the
+claimed attempt. `tasks.claimed_by` references `workers(id)` in the unmerged lease migration,
+`ClaimTask` locks the worker row, and an unknown worker gets `FAILED_PRECONDITION` and
+registers again. Worker claims are opt-in (`HELIX_WORKER_TASK_LEASES=1`, Helm
+`worker.taskLeases`). The worker retries a claim that failed with an outage code under the
+same ID and replaces a heartbeat stream that stops answering. The rollout text in
+`docs/api.md` is corrected. CI's `worker-nats-integration` job now starts Postgres and an
+`enforce` orchestrator and runs the worker-kill lease case (about 37 s).
+
+**Verification:** Stubs regenerated with the pinned toolchain; a clean tree regenerates with
+no diff. `gofmt`, `golangci-lint` (0 issues), `go vet -tags integration`, Go unit tests, and
+the Go integration suites for `cmd/orchestrator`, `internal/store`, `internal/grpc`,
+`internal/api` and `internal/dispatch` passed against Postgres 15 and JetStream 2.10. Each new
+Go and Python test was run against the code with its fix removed and failed. Ruff and strict
+mypy passed on the changed worker files; mypy on the whole package reports two existing
+errors in `rate_limit.py` and `train.py` under this machine's Python 3.14 packages. The worker
+unit suite on Windows: 521 passed, 104 skipped, and four failures that also fail on `4157459`
+(three path and newline cases and one safetensors file-mapping case). The two tests that set
+`HELIX_HOLDOUT_UNLOCK` were deselected, and `make lint` was not run, because this session was
+barred from the holdout checks. Live: all seven `test_redelivery.py` cases on Windows against
+a real `enforce` orchestrator (six passed, the SIGTERM case skipped), and the remote engine
+unit files plus `test_redelivery.py` without the lease case on Linux Python 3.12 (114 passed).
+Helm 3.14 lint and render passed for default and production values. 164 sandbox restore and
+pack tests passed. The temporary containers and network were removed.
+
+**Next:** Review PR #48 again. PR #47 (S5.4a) can now require the `claimed_by` foreign key
+before it deletes workers. It will conflict with this branch in `cmd/orchestrator/main.go`
+and `internal/config/config.go`; nothing here pre-empts that.
+
+**Open questions and gotchas:** A previous agent's draft added `HeartbeatResponse.renewed_tasks`
+(field 3) so that a worker could see a lost lease. It is not in this branch: the worker has
+no safe way to stop a handler yet, and S5.3's `cancel_tasks` (field 2) is the planned signal.
+Until S5.3, a handler whose lease was re-granted runs on; its result and checkpoints are
+refused, but side effects outside the store are not. `off` fences too, so a task left
+claimed at rollback accepts only its owner's result until an `enforce` replica sweeps it.
+A worker with leases on starts no task while the orchestrator is unreachable. The CI change
+could not be run on GitHub from this session; the same steps passed locally.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+3709f63 Make worker task leases opt-in and keep a claimed lease alive
+On branch t3/fix-task-lease-review-findings-1
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   AGENTS.md
+	modified:   CHANGELOG.md
+	modified:   ISSUES.md
+	modified:   docs/api.md
+	modified:   docs/architecture.md
+	modified:   docs/data-model.md
+	modified:   docs/s5-plan.md
+
+no changes added to commit (use "git add" and/or "git commit -a")
+```
+
 ## 2026-12-26 05:20 -05:00 — Codex CLI → next session (S5.2c)
 
 **Task plan position:** S5.2c is complete on `2056c97` (PR #45). The implementation
@@ -42,6 +105,7 @@ b2e460d Add task leases and recover abandoned dispatches (S5.2c)
 On branch t3/task-leases-sweeper
 nothing to commit, working tree clean
 ```
+
 ## 2026-12-26 04:38 -05:00 — Codex CLI → next session (PR #46)
 
 **Task plan position:** S5 §5 review fixes complete in `5d1a5b4`, based on PR #46 head `f82a354`.

@@ -73,24 +73,29 @@ CREATE TABLE tasks (
   output          JSONB,
   attempts        INT NOT NULL DEFAULT 0,
   attempt         INT NOT NULL DEFAULT 1,
-  claimed_by      UUID,
+  claimed_by      UUID REFERENCES workers(id),
   lease_expires_at TIMESTAMPTZ,
   UNIQUE (run_id, node_id)
 );
 CREATE INDEX tasks_run_idx    ON tasks (run_id);
 CREATE INDEX tasks_status_idx ON tasks (status) WHERE status IN ('ready', 'running');
 CREATE INDEX tasks_lease_idx ON tasks (lease_expires_at) WHERE status = 'running';
+CREATE INDEX tasks_claimed_by_idx ON tasks (claimed_by) WHERE claimed_by IS NOT NULL;
 ```
 
 `attempt` is the current dispatch number, also used in the task envelope and outbox key.
 It advances on recovery and on unclaimed redispatch. `attempts` counts completed or expired
 executions. A ready task taking a lease becomes running and records the owning worker and expiry.
+`claimed_by` is set only while the task is running. Its foreign key is immediate and has no
+cascade, so a worker that owns a claim cannot be deleted, and a claim by a worker with no row
+is refused. Completions and checkpoints are accepted only for the current `attempt` and, on a
+claimed task, only from `claimed_by`.
 
 ### `task_attempts`
 
 Each claimed execution gets a running row. Completion fills in that row, including the
-finish time and result status. An expired execution is recorded as failed. Legacy completions
-can still insert a row directly.
+finish time and result status. An expired execution is recorded as failed, and cancelling
+the run closes a running row as cancelled. Legacy completions can still insert a row directly.
 
 ```sql
 CREATE TABLE task_attempts (
