@@ -13,7 +13,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +24,88 @@ import (
 
 	ch "github.com/tomiwaaluko/helix/internal/clickhouse"
 )
+
+func TestRetentionUpgradePreservesOverridesAndSupportsPartitionCatchUp(t *testing.T) {
+	dsn := os.Getenv("CLICKHOUSE_URL")
+	if dsn == "" {
+		t.Skip("CLICKHOUSE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	admin, err := ch.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
+	database := fmt.Sprintf("retention_test_%d", time.Now().UnixNano())
+	if err := admin.Exec(ctx, "CREATE DATABASE "+database); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := admin.Exec(context.Background(), "DROP DATABASE "+database+" SYNC"); err != nil {
+			t.Error(err)
+		}
+	})
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed.Path = "/" + database
+	conn, err := ch.Open(ctx, parsed.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if err := conn.Exec(ctx, query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	const schema = ` (start_time DateTime64(9, 'UTC')) ENGINE = MergeTree
+		PARTITION BY toYYYYMMDD(start_time) ORDER BY start_time`
+	exec("CREATE TABLE llm_calls" + schema)
+	exec("CREATE TABLE retrievals" + schema + " TTL toStartOfDay(start_time) + INTERVAL 180 DAY")
+	exec(`INSERT INTO llm_calls SETTINGS async_insert = 0
+		SELECT now('UTC') - toIntervalDay(age) FROM (SELECT arrayJoin([120, 10]) AS age)`)
+
+	// Model a collector rollout and restart against the same ClickHouse schema.
+	for range 2 {
+		if err := ch.RunDDL(ctx, conn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for table, ttl := range map[string]string{"llm_calls": "90", "retrievals": "180"} {
+		var ddl string
+		if err := conn.QueryRow(ctx, "SHOW CREATE TABLE "+table).Scan(&ddl); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(ddl, "\nTTL toStartOfDay(start_time) + toIntervalDay("+ttl+")") {
+			t.Fatalf("%s: expected %s-day TTL, got %s", table, ttl, ddl)
+		}
+	}
+	var oldPart string
+	err = conn.QueryRow(ctx, `SELECT min(partition_id) FROM system.parts
+		WHERE database = currentDatabase() AND table = 'llm_calls' AND active
+		HAVING count() = 2 AND countIf(delete_ttl_info_min = toDateTime(0)) = 2`).Scan(&oldPart)
+	if err != nil {
+		t.Fatalf("startup should leave both pre-existing partitions unmaterialized: %v", err)
+	}
+	exec("ALTER TABLE llm_calls MATERIALIZE TTL IN PARTITION ID ? SETTINGS mutations_sync = 1", oldPart)
+	var kept, expired uint64
+	err = conn.QueryRow(ctx, `SELECT countIf(start_time > now() - INTERVAL 90 DAY),
+		countIf(start_time <= now() - INTERVAL 90 DAY) FROM llm_calls`).Scan(&kept, &expired)
+	if err != nil || kept != 1 || expired != 0 {
+		t.Fatalf("after partition catch-up: kept=%d expired=%d err=%v", kept, expired, err)
+	}
+	var untouched uint64
+	err = conn.QueryRow(ctx, `SELECT count() FROM system.parts
+		WHERE database = currentDatabase() AND table = 'llm_calls' AND active AND rows > 0
+		  AND delete_ttl_info_min = toDateTime(0)`).Scan(&untouched)
+	if err != nil || untouched != 1 {
+		t.Fatalf("catch-up should leave the other partition alone: parts=%d err=%v", untouched, err)
+	}
+}
 
 // openTestConn opens a real ClickHouse connection and runs DDL.
 // The test is skipped when CLICKHOUSE_URL is not set.

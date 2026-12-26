@@ -7,8 +7,10 @@ import (
 )
 
 func TestRetentionDDLMatchesMigration(t *testing.T) {
-	const ttl = " MODIFY TTL toStartOfDay(start_time) + INTERVAL 90 DAY\nSETTINGS materialize_ttl_after_modify = 0"
-	expected := []string{"ALTER TABLE llm_calls" + ttl, "ALTER TABLE retrievals" + ttl}
+	var collector []string
+	for _, table := range retentionTables {
+		collector = append(collector, "ALTER TABLE "+table+retentionDDL)
+	}
 	raw, err := os.ReadFile("../../migrations/clickhouse/202612240001_retention.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -30,8 +32,7 @@ func TestRetentionDDLMatchesMigration(t *testing.T) {
 			t.Fatal("eval_events must not expire")
 		}
 	}
-	if strings.Join(retentionDDL, ";") != strings.Join(expected, ";") ||
-		strings.Join(migration, ";") != strings.Join(expected, ";") {
-		t.Fatalf("retention DDL differs: collector = %q, migration = %q", retentionDDL, migration)
+	if strings.Join(collector, ";") != strings.Join(migration, ";") {
+		t.Fatalf("retention DDL differs: collector = %q, migration = %q", collector, migration)
 	}
 }
