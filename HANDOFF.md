@@ -5,6 +5,31 @@
 
 ---
 
+## 2026-12-26 04:21 -05:00 — Codex → next session (S5 §5)
+
+**Task plan position:** S5 §5 phase and training-config work implemented on `origin/master` at `4841142`.
+
+**Shipped:** The three checkpoint phases advance both job statuses in one transaction and persist
+`TrainConfig` at training. Terminal updates with no config preserve the stored value. The existing
+gRPC whitelist was already present on master. The store now enforces the same restriction.
+
+**Verification:** Formatting, Ruff, strict mypy with a typed dependency overlay, Go unit tests and
+integration-tagged vet, Postgres 15 orchestrator/store integration tests, and 127 web tests plus
+web lint and typecheck passed. The worker checkpoint test passed. The full Windows Python run had
+495 passed, 104 skipped, and three baseline failures reproduced on `origin/master`.
+
+**Next:** Review the PR and check its CI before merging. PR #45 can land independently.
+
+**Open questions:** None. The temporary Postgres container was removed.
+
+`git log -1 --oneline` and `git status` before this entry:
+
+```
+2ba8834 Persist finetune phases and training configuration
+On branch t3/finetune-phase-config
+nothing to commit, working tree clean
+```
+
 ## 2026-12-25 19:34 -0500 — Codex → next session (S5.2a)
 
 **Task plan position:** S5.2a is implemented on top of the S5.4c merge (#43).
