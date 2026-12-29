@@ -1397,6 +1397,20 @@
 
 ## Environment & tooling
 
+### BRIGHT documentation checks on Windows
+
+- **Date / session:** 2026-12-29, Codex in T3 Code
+- **Symptom:** `make lint` timed out downloading an npm dependency. An
+  overlapping `make test` stopped in `web-install` with `ENOTEMPTY`.
+  Direct Python checks found missing pytest and mypy in the standalone Python
+  interpreter. The experiment virtual environment lacked `nats` for test collection.
+- **Root cause:** npm registry access timed out, and both Make targets attempted
+  to install dashboard dependencies in the same worktree. The Python
+  environments had different subsets of worker dependencies.
+- **Fix:** Ran Go tests, Ruff and the holdout integrity check directly.
+- **Guard:** Run web dependency installation serially and use a Python
+  environment with worker development and runtime dependencies for full checks.
+
 ### `make proto` needs tools that are not on PATH on the Windows host
 
 - **Date / session:** 2026-12-26, Devin (review of PR #48)

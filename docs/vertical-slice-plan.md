@@ -905,6 +905,9 @@ research hypothesis needs harder ground to stand on.
 
 ### BRIGHT biology experiment (2026-06-13/14)
 
+See the separate [December full-corpus biology run](bright-full-corpus.md) for
+the paired canary results with all distractors included.
+
 **Setup:** 10,372-doc corpus (372 gold + 10k sampled distractors). 103 biology queries from
 xlangai/BRIGHT. Base recall@10 measured using the same HybridRetriever (dense + BM25 + BGE
 reranker) as the HotpotQA canary.
