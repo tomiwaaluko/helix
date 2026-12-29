@@ -5,6 +5,35 @@
 
 ---
 
+## 2026-12-29 18:26 -05:00 — Codex in T3 Code → next session
+
+**Task plan position:** Full-corpus BRIGHT biology results verified and documented
+in [the experiment report](docs/bright-full-corpus.md). The historical BRIGHT
+results are retained. The original experiment checkout was preserved.
+
+**Checks:** Recomputed the paired interval and sign test and verified the
+split, collection counts, and local promotion. Formatting, Go unit tests,
+Ruff and holdout integrity passed. Full Make lint and test targets encountered
+the [Windows dependency blockers](ISSUES.md#bright-documentation-checks-on-windows).
+
+**Next:** Review the documentation PR. The run establishes one paired biology
+comparison on a previously used canary. The mining contribution remains open.
+
+`git log -1 --oneline` before this handoff:
+
+```
+c526a8e Document the full-corpus BRIGHT biology experiment
+```
+
+`git status` before this handoff:
+
+```
+On branch t3/document-and-publish-bright-results
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-26 11:45 -05:00 — Claude Code (T3 captain) → next session (S5 plan merged)
 
 **Task plan position:** Every step of `docs/s5-plan.md` is merged, ending with PR #51 (`7ffb89b`).
