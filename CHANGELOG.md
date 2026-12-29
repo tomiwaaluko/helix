@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Documented the full-corpus BRIGHT biology experiment, its paired recall@10
+  results, and the local reproduction procedure.
+
 - In lease enforcement mode, bounded the `HELIX_TASKS` JetStream stream to seven days and 1 GiB by default (S5.4b). Orchestrator startup reconciles the stream in place and preserves durable consumers. In `off` and `claim`, startup clears both limits so dispatches stay available without outbox recovery. The last successful startup sets the limits when replicas disagree on mode or cap. The orchestrator binds its listeners and opens its stores before it configures the stream, so a replica that cannot start does not apply limits.
 - Propagated run and task cancellations to every matching in-flight worker handler through `HeartbeatResponse.cancel_tasks` (S5.3). Before swapping `corpus.active`, workers recheck any enabled lease and send a final heartbeat in every lease mode. Each fine-tune execution has its own checkpoint directory, artifact and candidate collection. Cancellation wins over a training error after the stop signal, and the worker waits for training and upload threads and removes the checkpoint before releasing its slot. Serving can load both legacy and execution-specific checkpoints.
 - Added `migrations/202612260001_retention_indexes.up.sql` with supporting indexes for the Postgres retention janitor (`checkpoints_updated_at_idx` on `checkpoints (updated_at, task_id)` and partial index `task_outbox_published_idx` on `task_outbox (published_at, id) WHERE published_at IS NOT NULL`) and bumped `PG_RESTORE_VERSION` to `202612260001`.
