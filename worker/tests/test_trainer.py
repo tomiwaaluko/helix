@@ -1,11 +1,11 @@
 """Unit tests for the embedding trainer: triplet construction, train loop, jobs.
 
-The training backend is stubbed, so these run without the 0.5 GB model or any
-gradient descent.
+Training tests use a stub backend or a tiny offline encoder.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pytest
@@ -138,6 +138,176 @@ def test_train_config_to_dict_round_trips() -> None:
     assert d["lr"] == 2e-5
     assert d["loss"] == "info_nce"
     assert d["negatives_per_query"] == 4
+
+
+def _stub_encoder(monkeypatch: pytest.MonkeyPatch, vocab: list[str], *layers):
+    from sentence_transformers import SentenceTransformer
+    from sentence_transformers.sentence_transformer.modules import BoW
+
+    bow = BoW(vocab)
+    bow.max_seq_length = 8192
+    model = SentenceTransformer(modules=[bow, *layers], device="cpu")
+    monkeypatch.setattr("helix.rag.trainer.train.load_model", lambda *args, **kwargs: model)
+    monkeypatch.setattr(model, "save", lambda *args, **kwargs: None)
+    return model
+
+
+@pytest.mark.parametrize(
+    ("counts", "batch_size"),
+    [((1, 3, 2), 2), ((0, 2, 1), 2), ((0, 2, 1), 1), ((2, 2, 2), 2), ((0, 0, 0), 2)],
+)
+def test_default_trainer_preserves_negative_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, counts: tuple[int, ...], batch_size: int
+) -> None:
+    from datasets import Dataset
+    from sentence_transformers.sentence_transformer.losses import MultipleNegativesRankingLoss
+    from sentence_transformers.sentence_transformer.trainer import SentenceTransformerTrainer
+
+    rows = [
+        [f"q{i}", f"p{i}", *(f"n{i}_{j}" for j in range(count))] for i, count in enumerate(counts)
+    ]
+    triplets = [Triplet(query, positive, tuple(negatives)) for query, positive, *negatives in rows]
+    vocab = [text for row in rows for text in row]
+    model = _stub_encoder(monkeypatch, vocab)
+
+    def decode(trainer: SentenceTransformerTrainer, batch) -> list[list[str]]:
+        features, _ = trainer.collect_features(batch)
+        return [
+            [vocab[i] for i in feature["sentence_embedding"].argmax(dim=1)] for feature in features
+        ]
+
+    def inspect_batches(trainer: SentenceTransformerTrainer) -> None:
+        batches = [decode(trainer, batch) for batch in trainer.get_train_dataloader()]
+        assert sorted(anchor for anchors, *_ in batches for anchor in anchors) == [
+            row[0] for row in rows
+        ]
+        assert [len(batch[0]) for batch in batches] == [
+            min(batch_size, len(rows) - start) for start in range(0, len(rows), batch_size)
+        ]
+        for batch in batches:
+            originals = [rows[int(anchor[1:])] for anchor in batch[0]]
+            assert batch == [
+                [row[rank] for row in originals if rank < len(row)]
+                for rank in range(max(map(len, originals)))
+            ]
+
+        if len(set(counts)) == 1:
+            legacy = SentenceTransformerTrainer(
+                model=model,
+                args=trainer.args,
+                train_dataset=Dataset.from_dict(
+                    {f"sentence_{i}": list(col) for i, col in enumerate(zip(*rows, strict=True))}
+                ),
+                loss=MultipleNegativesRankingLoss(model),
+            )
+            assert batches == [decode(legacy, batch) for batch in legacy.get_train_dataloader()]
+
+    monkeypatch.setattr(SentenceTransformerTrainer, "train", inspect_batches)
+    train_embedding(triplets, tmp_path, config=TrainConfig(batch_size=batch_size, seed=21))
+    assert model.max_seq_length == 512
+
+
+def test_default_trainer_rejects_router_without_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sentence_transformers import SentenceTransformer
+    from sentence_transformers.sentence_transformer.modules import BoW, Router
+    from sentence_transformers.sentence_transformer.trainer import SentenceTransformerTrainer
+
+    query_encoder = BoW(["q", "p", "n"])
+    document_encoder = BoW(["p", "n", "q"])
+    query_encoder.max_seq_length = document_encoder.max_seq_length = 8192
+    router = Router.for_query_document([query_encoder], [document_encoder])
+    model = SentenceTransformer(modules=[router], device="cpu")
+    monkeypatch.setattr("helix.rag.trainer.train.load_model", lambda *args, **kwargs: model)
+    monkeypatch.setattr(model, "save", lambda *args, **kwargs: None)
+
+    def unexpected_train(trainer: SentenceTransformerTrainer) -> None:
+        (batch,) = trainer.get_train_dataloader()
+        features, _ = trainer.collect_features(batch)
+        pytest.fail(
+            f"Unmapped Router reached training with routes {[f.get('task') for f in features]}"
+        )
+
+    monkeypatch.setattr(SentenceTransformerTrainer, "train", unexpected_train)
+    with pytest.raises(ValueError, match="did not provide a `router_mapping`"):
+        train_embedding([Triplet("q", "p", ("n",))], tmp_path)
+
+
+def test_default_trainer_mixed_counts_match_infonce_loss_and_gradient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+    from sentence_transformers.sentence_transformer.modules import Dense
+    from sentence_transformers.sentence_transformer.trainer import SentenceTransformerTrainer
+
+    triplets = [
+        Triplet("q0", "p0", ("n0", "n5")),
+        Triplet("q1", "p1", ("n1",)),
+        Triplet("q2", "p2", ("n2",)),
+        Triplet("q3", "p3", ("n3",)),
+        Triplet("q4", "p4", ("n4", "n6")),
+    ]
+    batch_size = len(triplets)
+    vocab = [*(t.query for t in triplets), *(t.positive for t in triplets)]
+    vocab.extend(f"n{i}" for i in range(7))
+    vectors = torch.tensor(
+        [
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [-1.0, 0.0],
+            [0.0, -1.0],
+            [0.6, 0.8],
+            [0.8, 0.6],
+            [0.6, 0.8],
+            [-0.8, 0.6],
+            [0.6, -0.8],
+            [0.8, 0.6],
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [0.6, -0.8],
+            [-0.8, -0.6],
+            [-0.6, 0.8],
+            [0.8, -0.6],
+            [-1.0, 0.0],
+        ]
+    )
+    dense = Dense(
+        len(vocab), 2, bias=False, activation_function=None, init_weight=vectors.T.clone()
+    )
+    model = _stub_encoder(monkeypatch, vocab, dense)
+
+    expected_loss = 0.0
+    expected_grad = torch.zeros_like(vectors)
+    for query in range(batch_size):
+        candidates = vectors[batch_size:]
+        # The vectors are unit length, so cos(q, d) = q · d and its gradient
+        # with respect to q is d - cos(q, d) * q. Each query sees every positive
+        # and explicit negative in its softmax denominator.
+        cosines = [vectors[query].dot(doc).item() for doc in candidates]
+        numerators = [math.exp(20 * cosine) for cosine in cosines]
+        denominator = sum(numerators)
+        expected_loss += (math.log(denominator) - 20 * cosines[query]) / batch_size
+        for index, (cosine, numerator) in enumerate(zip(cosines, numerators, strict=True)):
+            doc = batch_size + index
+            scale = 20 * (numerator / denominator - (query == index)) / batch_size
+            expected_grad[query] += scale * (vectors[doc] - cosine * vectors[query])
+            expected_grad[doc] += scale * (vectors[query] - cosine * vectors[doc])
+
+    def check_training_step(trainer: SentenceTransformerTrainer) -> None:
+        (batch,) = trainer.get_train_dataloader()
+        features, _ = trainer.collect_features(batch)
+        assert [len(feature["sentence_embedding"]) for feature in features] == [5, 5, 5, 2]
+        assert trainer.loss.mini_batch_size == 4
+        loss = trainer.compute_loss(model, batch)
+        loss.backward()
+        assert loss.item() == pytest.approx(expected_loss, abs=1e-6)
+        torch.testing.assert_close(
+            dense.linear.weight.grad.T.cpu(), expected_grad, atol=1e-5, rtol=1e-5
+        )
+
+    monkeypatch.setattr(SentenceTransformerTrainer, "train", check_training_step)
+    train_embedding(triplets, tmp_path, config=TrainConfig(batch_size=batch_size))
 
 
 # ---------------------------------------------------------------------------

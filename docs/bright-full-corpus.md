@@ -49,8 +49,14 @@ python -m helix.cli finetune --corpus data/bright_corpus.jsonl \
 - Mining used Gemini 2.5 Flash through LiteLLM. All 52 examples were scored
   with zero skips. The miner produced 96 failure cases and 96 training
   triplets. Nomic Embed Text v1.5 was trained with InfoNCE, three epochs,
-  batch size 4, learning rate 2e-5, warmup ratio 0.1, up to four negatives
-  per query and seed 0.
+  batch size 4, learning rate 2e-5, warmup ratio 0.1 and seed 0. The training
+  config allowed up to four negatives per query.
+- A replay of the local mining rows and spans found 89 triplets with four
+  negatives and seven with three. The trainer used three per triplet and
+  dropped 89 of 377 negatives (23.6%). The published recall scores measure
+  that checkpoint. The effect of retaining the extra negatives on recall
+  remains unmeasured. The source rows are available only in the local run
+  artifacts. The June runs were outside this audit.
 - Both canary arms used the same corpus, BM25 index and
   `BAAI/bge-reranker-base`. The baseline used the original Nomic encoder and
   `corpus.bright`. The candidate used the saved checkpoint and a fresh dense

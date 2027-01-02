@@ -1127,6 +1127,31 @@
 
 ## Fine-tune loop
 
+### Mixed triplets silently dropped hard negatives
+
+- **Date / session:** 2027-01-02, Codex in T3 Code
+- **Symptom:** A single short triplet could reduce the number of hard negatives used for every
+  training row. For example, 14 of 373 BRIGHT economics cases had one negative, so the old trainer
+  would reduce the whole dataset to one per row even with `negatives_per_query=4`.
+- **Root cause:** `_default_train_fn` used `zip(*texts, strict=False)` to transpose the whole
+  dataset, and `zip` stops at the shortest row.
+- **Fix:** Store variable-length rows and collate each batch by rank, including only existing
+  texts. Cached InfoNCE uses the complete candidate pool while bounding encoder activation memory.
+- **Guard:** `test_default_trainer_preserves_negative_columns` exercises the real dataloader,
+  including uniform counts and seeded order, zero negatives, partial batches and batch size one.
+  `test_default_trainer_mixed_counts_match_infonce_loss_and_gradient` checks the loss and gradients
+  against hand-calculated InfoNCE, including a negative rank split across two encoder replays.
+- **Published results:** Earlier fine-tuning results, including the [full-corpus biology
+  run](docs/bright-full-corpus.md) at `ad4d347`, used the old trainer. Replaying that job's
+  local-only mining rows and spans reproduced 96 triplets from 52 scored examples. Of these,
+  89 had four negatives and seven had three. The trainer used three for all 96 and dropped 89
+  of 377 negatives (23.6%). The published scores measure that checkpoint. The effect on recall
+  remains unmeasured. The June runs were outside this audit.
+- **Router regression during review:** Passing a collator instance skipped the library's
+  `router_mapping` validation and sent all inputs to the model's default route. Registering
+  the collator class on the trainer restores library validation. An offline two-route model
+  guards the fail-fast behavior in `test_default_trainer_rejects_router_without_mapping`.
+
 ### The planned economics control reused every mined negative
 
 - **Date / session:** 2026-12-31, BRIGHT economics study
@@ -1589,6 +1614,9 @@
   `origin/master` under Windows Python 3.12. The local `httpx` 0.29.0 and Click 8.5.1 installs
   lacked `py.typed`. Strict mypy passed with typed `httpx` 0.28.1 and Click 8.1.8 on a temporary
   `PYTHONPATH` overlay.
+- **2027-01-02 follow-up (Codex):** The checkpoint test still failed with safetensors 0.7.0
+  on Windows. The trainer suite passed with the worker lock's safetensors 0.8.0 on an overlay.
+  Strict mypy passed with that overlay and the lock's Redis 8.2.1.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.
@@ -2276,11 +2304,14 @@
   the worker use `DEFAULT_TRAIN_CONFIG`; guarded by
   `test_cli_and_worker_share_promotion_backends_and_train_config` and
   `test_run_finetune_job_trains_with_shared_config`.
+- **Update (2027-01-02, Codex):** Cached InfoNCE bounds encoder activations to at most four
+  texts per replay. Tokenized inputs, cached embeddings and gradients, and similarity scores
+  still grow as the candidate pool grows. The RSS figures above are for the uncached fit.
 - **Watch for:** a training-phase death with no traceback near `Computing widget examples`, or
   `status` stuck at `training` with an empty checkpoint dir → check `dmesg` for an OOM kill
-  before assuming a code bug. Raising `--batch-size` or `negatives_per_query` re-inflates peak
-  memory linearly. Re-mining is avoidable: mined `failure_cases` persist in SQLite and the LLM
-  cache is warm, so a re-run's mining phase is cache-dominated and fast.
+  before assuming a code bug. Raising `--batch-size` or `negatives_per_query` increases the
+  candidate pool and its memory use. Re-mining is avoidable: mined `failure_cases` persist in
+  SQLite and the LLM cache is warm, so a re-run's mining phase is cache-dominated and fast.
 
 
 ### Mining eval was all-or-nothing under provider errors

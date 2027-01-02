@@ -1,7 +1,7 @@
 """Embedding fine-tune loop — InfoNCE over mined contrastive triplets.
 
 Fine-tunes the base embedding model (Nomic Embed v1.5) with
-MultipleNegativesRankingLoss (the sentence-transformers InfoNCE objective) on
+CachedMultipleNegativesRankingLoss (the sentence-transformers InfoNCE objective) on
 ``(query, gold_passage, hard_negatives)`` triplets, and saves the candidate
 checkpoint to ``output_dir``.
 
@@ -22,6 +22,7 @@ import math
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from itertools import zip_longest
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -33,8 +34,12 @@ DEFAULT_BASE_MODEL = "nomic-ai/nomic-embed-text-v1.5"
 
 # Corpus passages are indexed at <=512 tokens (the chunker's max_tokens), so
 # training never needs the model's 8192-token default. Capping here bounds the
-# per-step activation memory of MultipleNegativesRankingLoss on the CPU box.
+# activation memory on the CPU box. Gradient caching replays at most four texts
+# at a time with gradients, even when the contrastive batch has more candidates.
+# Tokenized inputs, cached embeddings and their gradients, and similarity scores
+# still grow with the candidate pool.
 _MAX_TRAIN_SEQ_LEN = 512
+_MAX_TRAIN_MINI_BATCH_SIZE = 4
 
 
 @dataclass(frozen=True)
@@ -42,10 +47,8 @@ class TrainConfig:
     """Fine-tune hyperparameters (mirrors data-model.md embedding_jobs.config)."""
 
     lr: float = 2e-5
-    # batch_size=4 keeps MultipleNegativesRankingLoss training within the slice's
-    # 15 GB CPU box: peak RSS scales with batch_size * (anchor+positive+negatives) *
-    # seq_len * layers, and 16 OOM-killed the run mid-fit (~16 GB). 4 peaks ~7 GB.
-    # Raise it on a GPU / larger-memory host where headroom allows (ISSUES.md).
+    # This is the contrastive batch size. Encoder activations are bounded by the
+    # smaller of this and _MAX_TRAIN_MINI_BATCH_SIZE.
     batch_size: int = 4
     epochs: int = 3
     loss: str = "info_nce"
@@ -180,10 +183,13 @@ def _default_train_fn(
     *,
     stop_event: threading.Event | None = None,
 ) -> None:
-    """Real backend: sentence-transformers MultipleNegativesRankingLoss fit + save."""
+    """Real backend: sentence-transformers cached InfoNCE fit + save."""
     from datasets import Dataset  # type: ignore[import-untyped]  # datasets has no py.typed
     from sentence_transformers import SentenceTransformer
-    from sentence_transformers.losses import MultipleNegativesRankingLoss
+    from sentence_transformers.sentence_transformer.data_collator import (
+        SentenceTransformerDataCollator,
+    )
+    from sentence_transformers.sentence_transformer.losses import CachedMultipleNegativesRankingLoss
     from sentence_transformers.sentence_transformer.trainer import SentenceTransformerTrainer
     from sentence_transformers.sentence_transformer.training_args import (
         SentenceTransformerTrainingArguments,
@@ -191,6 +197,23 @@ def _default_train_fn(
 
     if stop_event is not None and stop_event.is_set():
         return
+
+    class TripletCollator(SentenceTransformerDataCollator):
+        def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+            # For default query-to-document InfoNCE, the first two groups align
+            # queries and positives. The remaining groups are concatenated into
+            # the candidate pool and can have fewer rows than the query group.
+            batch: dict[str, Any] = {}
+            for rank, texts in enumerate(zip_longest(*(row["texts"] for row in features))):
+                column = f"sentence_{rank}"
+                batch.update(
+                    super().__call__([{column: text} for text in texts if text is not None])
+                )
+            return batch
+
+    class TripletTrainer(SentenceTransformerTrainer):
+        # Let the library construct the collator so it still validates Router mappings.
+        data_collator_class = TripletCollator
 
     _seed_everything(config.seed)
 
@@ -200,18 +223,13 @@ def _default_train_fn(
         constructor=SentenceTransformer,
         host_kwargs={"trust_remote_code": True},
     )
-    # Nomic defaults max_seq_length to 8192. MultipleNegativesRankingLoss retains
-    # backprop activations for every text in the batch (anchor + positive + N
-    # negatives), so peak memory scales with batch_size * texts * seq_len * layers.
-    # Cap the sequence length to the corpus chunk size (passages are indexed at
-    # <=512 tokens) so a stray long passage cannot balloon training memory; this is
-    # a no-op for in-distribution passages but bounds the worst case on the CPU box.
+    # Nomic defaults to 8192 tokens. Cap at the corpus chunk size so a stray long
+    # passage cannot balloon activation memory.
     model.max_seq_length = min(model.max_seq_length or _MAX_TRAIN_SEQ_LEN, _MAX_TRAIN_SEQ_LEN)
-    texts = [t.to_texts() for t in triplets]
-    dataset = Dataset.from_dict(
-        {f"sentence_{idx}": list(col) for idx, col in enumerate(zip(*texts, strict=False))}
+    dataset = Dataset.from_dict({"texts": [triplet.to_texts() for triplet in triplets]})
+    loss = CachedMultipleNegativesRankingLoss(
+        model, mini_batch_size=min(config.batch_size, _MAX_TRAIN_MINI_BATCH_SIZE)
     )
-    loss = MultipleNegativesRankingLoss(model)
     steps_per_epoch = math.ceil(len(triplets) / config.batch_size)
     warmup_steps = int(steps_per_epoch * config.epochs * config.warmup_ratio)
     args = SentenceTransformerTrainingArguments(
@@ -229,7 +247,7 @@ def _default_train_fn(
         report_to="none",
     )
     callbacks = [_StopTrainingCallback(stop_event).as_trainer_callback()] if stop_event else None
-    trainer = SentenceTransformerTrainer(
+    trainer = TripletTrainer(
         model=model,
         args=args,
         train_dataset=dataset,
@@ -242,9 +260,8 @@ def _default_train_fn(
     if stop_event is not None and stop_event.is_set():
         return
     # create_model_card=False: we never consume the HF model card for an internal
-    # checkpoint, so skip its "Computing widget examples" inference pass. (The peak
-    # memory that OOM-killed early runs was the fit itself — see _train_batch_size /
-    # max_seq_length below — not the card; skipping it just trims unused save work.)
+    # checkpoint, so skip its "Computing widget examples" inference pass.
+    # The earlier OOM happened during the fit itself (see ISSUES.md).
     model.save(output_dir, create_model_card=False)
     _normalize_nomic_checkpoint(output_dir)
 
