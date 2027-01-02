@@ -36,6 +36,8 @@ DEFAULT_BASE_MODEL = "nomic-ai/nomic-embed-text-v1.5"
 # training never needs the model's 8192-token default. Capping here bounds the
 # activation memory on the CPU box. Gradient caching replays at most four texts
 # at a time with gradients, even when the contrastive batch has more candidates.
+# Tokenized inputs, cached embeddings and their gradients, and similarity scores
+# still grow with the candidate pool.
 _MAX_TRAIN_SEQ_LEN = 512
 _MAX_TRAIN_MINI_BATCH_SIZE = 4
 
@@ -209,6 +211,10 @@ def _default_train_fn(
                 )
             return batch
 
+    class TripletTrainer(SentenceTransformerTrainer):
+        # Let the library construct the collator so it still validates Router mappings.
+        data_collator_class = TripletCollator
+
     _seed_everything(config.seed)
 
     model = load_model(
@@ -241,11 +247,10 @@ def _default_train_fn(
         report_to="none",
     )
     callbacks = [_StopTrainingCallback(stop_event).as_trainer_callback()] if stop_event else None
-    trainer = SentenceTransformerTrainer(
+    trainer = TripletTrainer(
         model=model,
         args=args,
         train_dataset=dataset,
-        data_collator=TripletCollator(preprocess_fn=model.preprocess),
         loss=loss,
         callbacks=callbacks,
     )
@@ -256,6 +261,7 @@ def _default_train_fn(
         return
     # create_model_card=False: we never consume the HF model card for an internal
     # checkpoint, so skip its "Computing widget examples" inference pass.
+    # The earlier OOM happened during the fit itself (see ISSUES.md).
     model.save(output_dir, create_model_card=False)
     _normalize_nomic_checkpoint(output_dir)
 
