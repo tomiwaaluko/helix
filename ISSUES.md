@@ -1127,6 +1127,25 @@
 
 ## Fine-tune loop
 
+### Mixed triplets silently dropped hard negatives
+
+- **Date / session:** 2027-01-02, Codex in T3 Code
+- **Symptom:** A single short triplet could reduce the number of hard negatives used for every
+  training row. For example, 14 of 373 BRIGHT economics cases had one negative, so the old trainer
+  would reduce the whole dataset to one per row even with `negatives_per_query=4`.
+- **Root cause:** `_default_train_fn` used `zip(*texts, strict=False)` to transpose the whole
+  dataset, and `zip` stops at the shortest row.
+- **Fix:** Store variable-length rows and collate each batch by rank, including only existing
+  texts. Cached InfoNCE uses the complete candidate pool while bounding encoder activation memory.
+- **Guard:** `test_default_trainer_preserves_negative_columns` exercises the real dataloader,
+  including uniform counts and seeded order, zero negatives, partial batches and batch size one.
+  `test_default_trainer_mixed_counts_match_infonce_loss_and_gradient` checks the loss and gradients
+  against hand-calculated InfoNCE.
+- **Published results:** Earlier fine-tuning results, including the [full-corpus biology
+  run](docs/bright-full-corpus.md) at `ad4d347`, used the old trainer. The biology report gives a
+  cap of four negatives and aggregate counts, and `master` has no mined rows or per-triplet
+  counts for that run. Whether biology lost negatives is unknown.
+
 ### Overlapping fine-tunes shared checkpoint, artifact and collection names
 
 - **Date / session:** 2026-12-26, Codex CLI (PR #50 review)
@@ -1564,6 +1583,8 @@
   `origin/master` under Windows Python 3.12. The local `httpx` 0.29.0 and Click 8.5.1 installs
   lacked `py.typed`. Strict mypy passed with typed `httpx` 0.28.1 and Click 8.1.8 on a temporary
   `PYTHONPATH` overlay.
+- **2027-01-02 follow-up (Codex):** The checkpoint test still failed with safetensors 0.7.0
+  on Windows. The trainer suite passed with the worker lock's safetensors 0.8.0 on an overlay.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.

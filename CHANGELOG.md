@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Fixed embedding fine-tuning silently dropping hard negatives when triplets have different counts.
+
 - Documented the full-corpus BRIGHT biology experiment, its paired recall@10
   results, and the local reproduction procedure.
 
