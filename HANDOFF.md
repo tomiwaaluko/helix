@@ -5,6 +5,45 @@
 
 ---
 
+## 2027-01-02 04:39 -05:00 — Codex in T3 Code → next session
+
+**Task plan position:** PR #53 review fixes complete. Trainer-owned collator
+construction restores Sentence Transformers' Router validation. The loss and
+gradient regression now crosses the four-text encoder replay boundary.
+
+**Checks:** The unmapped two-route model reached training before the fix and
+now raises the library's validation error. Ruff format, Ruff lint, strict mypy,
+and all 23 trainer tests passed with the locked trainer libraries.
+
+**Results audit:** Rebuilding the December biology triplets from local-only
+mining artifacts reproduced 89 rows with four negatives and seven with three.
+The old trainer kept three for all 96 rows, dropping 89 of 377 (23.6%). The
+published scores measure that checkpoint. The effect on recall remains
+unmeasured, and the June runs were outside the audit.
+
+**Next and gotchas:** Review the new head and hosted CI. With active dropout,
+gradient caching changes the encoder call schedule and can change seeded
+training results. The Nomic config saved with the December checkpoint sets
+attention, residual and embedding dropout to zero.
+
+`git log -1 --oneline` before this handoff:
+
+```
+4de62df Preserve Router validation and document biology training inputs
+```
+
+`git status` before this handoff:
+
+```
+On branch t3/fix-trainer-negative-trimming
+Your branch is ahead of 'origin/t3/fix-trainer-negative-trimming' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2027-01-02 04:25 -05:00 — Codex in T3 Code → next session
 
 **Task plan position:** Embedding trainer fix and regression tests complete.
@@ -16,8 +55,8 @@ tests, Ruff formatting and lint, and strict mypy passed with the worker's pinned
 libraries where needed. Worker pytest reported 555 passed, 104 skipped, six
 deselected under the sealed-data instructions, and three known Windows failures.
 
-**Next:** Review the PR and hosted CI. The published biology run used the old
-trainer, and the repository lacks the per-triplet counts to determine impact.
+**Next:** Review the PR and hosted CI. The later entry records the biology
+audit from the local mining artifacts.
 
 `git log -1 --oneline` before this handoff:
 
