@@ -44,6 +44,82 @@ nothing to commit, working tree clean
 
 ---
 
+## 2027-01-02 04:37-05:00 — Codex in T3 Code → next session
+
+**Task plan position:** Addressed the review of [PR #54](https://github.com/tomiwaaluko/helix/pull/54).
+The report now distinguishes the original control setup from the later
+random-control attempt. The vertical slice summary records the concentration
+of the gain and the limits of the control. The archive attributes recognize
+the original CRLF bytes during Git whitespace checks.
+
+**Checks:** Confirmed the two setup times from local logs and checkpoint
+directories. Compared all 13 evidence blobs with the prior PR head and
+verified every SHA-256 in the archive README. Plain
+`git diff --cached --check ee993e6` and worker Ruff passed.
+
+**Next:** Review the updated PR. The scores and supporting evidence are
+unchanged. No open implementation questions.
+
+`git log -1 --oneline` before this handoff:
+
+```
+0888562 Record the BRIGHT economics documentation handoff
+```
+
+`git status` before this handoff:
+
+```
+On branch t3/document-bright-economics
+Your branch is up to date with 'origin/t3/document-bright-economics'.
+
+Changes to be committed:
+  (use "git restore --staged <file>..." to unstage)
+	modified:   HANDOFF.md
+	modified:   docs/bright-economics-control.md
+	modified:   docs/experiments/bright-economics-control/.gitattributes
+	modified:   docs/experiments/bright-economics-control/README.md
+	modified:   docs/vertical-slice-plan.md
+```
+
+---
+
+## 2027-01-02 04:26 -05:00 — Codex in T3 Code → next session
+
+**Task plan position:** The finished BRIGHT economics study is documented in
+[the report](docs/bright-economics-control.md), with a
+[byte-verified evidence archive](docs/experiments/bright-economics-control/README.md).
+The change is documentation and archived study files.
+
+**Checks:** Recomputed the means, paired intervals and sign tests, checked all
+153 recalls against the saved economics retrievals, and reproduced the amended
+control digest. The per-question overlap was zero. One corpus document
+appeared in both arms under different questions. Verified evidence hashes,
+links, redaction and script syntax. Worker Ruff passed, and the Git whitespace
+check passed with `-c core.whitespace=cr-at-eol`.
+
+**Next:** Review the PR against master. The study compares mined negatives to
+length-matched random negatives on one seed. The omitted corpus, traces,
+weights and indexes are needed to reproduce the entire run. No open
+implementation questions.
+
+`git log -1 --oneline` before this handoff:
+
+```
+e08f115 Document the BRIGHT economics control experiment
+```
+
+`git status` before this handoff:
+
+```
+On branch t3/document-bright-economics
+Your branch is ahead of 'origin/master' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2027-01-02 04:25 -05:00 — Codex in T3 Code → next session
 
 **Task plan position:** Embedding trainer fix and regression tests complete.
