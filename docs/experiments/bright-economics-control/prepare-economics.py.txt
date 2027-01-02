@@ -1,0 +1,81 @@
+﻿from collections import defaultdict
+import hashlib
+import json
+from pathlib import Path
+import random
+
+from huggingface_hub import hf_hub_download
+import pyarrow.parquet as parquet
+
+REVISION = "8c3fa985016abc6b0e914d82dd01950e0669c0b7"
+SEED = 0
+
+def table(name):
+    path = hf_hub_download("xlangai/BRIGHT", f"{name}/economics-00000-of-00001.parquet", repo_type="dataset", revision=REVISION)
+    return parquet.read_table(path).to_pylist()
+
+def write_jsonl(path, records):
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        for record in records:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+
+docs = [{"id": row["id"].removesuffix(".txt"), "text": row["content"], "source": "bright_economics"} for row in table("documents")]
+questions = table("examples")
+gold = [set(doc.removesuffix(".txt") for doc in row["gold_ids"]) for row in questions]
+doc_ids = {row["id"] for row in docs}
+assert len(doc_ids) == len(docs)
+assert all(ids and ids <= doc_ids for ids in gold)
+assert len({row["id"] for row in questions}) == len(questions)
+groups = []
+remaining = set(range(len(questions)))
+while remaining:
+    group = {min(remaining)}
+    combined = gold[min(remaining)].copy()
+    remaining -= group
+    while shared := {i for i in remaining if gold[i] & combined}:
+        combined.update(*(gold[i] for i in shared))
+        remaining -= shared
+        group |= shared
+    groups.append(sorted(group))
+random.Random(SEED).shuffle(groups)
+choices = {0: []}
+for group in groups:
+    for size, existing in list(choices.items()):
+        if size + len(group) <= 51:
+            choices.setdefault(size + len(group), existing + group)
+assert 51 in choices, "No group-disjoint 51-question split"
+test_ids = set(choices[51])
+train_ids = set(range(len(questions))) - test_ids
+assert not set.union(*(gold[i] for i in test_ids)) & set.union(*(gold[i] for i in train_ids))
+assert not {questions[i]["query"] for i in test_ids} & {questions[i]["query"] for i in train_ids}
+
+def records(indices):
+    for i in sorted(indices):
+        row = questions[i]
+        yield {
+            "id": f"bright_economics_{i:03d}",
+            "input": {"question": row["query"]},
+            "expected_output": {"answer": row.get("gold_answer") or "", "supporting_facts": [{"doc_id": gid, "sent": 0} for gid in sorted(gold[i])]},
+            "metadata": {"domain": "economics", "bright_id": row["id"]},
+        }
+
+out = Path("data")
+out.mkdir(exist_ok=True)
+files = {
+    "corpus": (out / "bright_corpus.jsonl", docs),
+    "train": (out / "bright_economics_train.jsonl", records(train_ids)),
+    "eval": (out / "bright_economics_eval.jsonl", records(test_ids)),
+}
+for path, rows in files.values():
+    write_jsonl(path, rows)
+manifest = {
+    "source_revision": REVISION,
+    "seed": SEED,
+    "documents": len(docs),
+    "train": len(train_ids),
+    "eval": len(test_ids),
+    "group_sizes": sorted(len(group) for group in groups),
+    "sha256": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, (path, _) in files.items()},
+}
+(out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+print(json.dumps(manifest))

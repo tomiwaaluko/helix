@@ -1,0 +1,203 @@
+"""Run run-control-study.py unchanged, apart from three replacements.
+
+Embedding: length-sorted batches of 8 inside 512-passage shards, instead of unsorted batches
+of 64. Each finished shard is saved, so an interrupted index resumes.
+
+Training: saves its full state every SAVE_STEPS steps and resumes from it if interrupted.
+
+Control: random negatives, as set out in amendment-2026-12-31-random-control.md.
+"""
+
+import asyncio
+import importlib.util
+import json
+import os
+import random
+import sys
+from hashlib import sha256
+from heapq import nsmallest
+from pathlib import Path
+from statistics import median
+from uuid import uuid4
+
+import numpy as np
+
+STUDY = Path(__file__).resolve().parent
+SHARD, BATCH = 512, 8
+LENGTH_POOL = 200
+SAVE_STEPS = 10
+AMENDMENT = STUDY / "amendment-2026-12-31-random-control.md"
+
+
+def load_runner():
+    os.chdir(STUDY)
+    sys.path.append(str(STUDY / ".control-study-deps"))
+    # Loaded by path so the runner's own file hash, and so its finished stages, stay valid.
+    spec = importlib.util.spec_from_file_location("study_runner", STUDY / "run-control-study.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    return runner
+
+
+def cached_encode(encode, cache, model_key):
+    cache.mkdir(parents=True, exist_ok=True)
+    done = 0
+
+    def run(texts, _batch_size):
+        nonlocal done
+        key = sha256(json.dumps([model_key, texts]).encode("utf-8")).hexdigest()
+        path = cache / f"{key}.npy"
+        if path.exists():
+            vectors = np.load(path)
+        else:
+            vectors = np.asarray(encode(texts, BATCH), dtype=np.float32)
+            temp = cache / f"{key}.{uuid4().hex}.tmp"
+            with temp.open("xb") as handle:
+                np.save(handle, vectors)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temp.replace(path)
+        if vectors.shape != (len(texts), 768) or not np.isfinite(vectors).all():
+            raise RuntimeError(f"Bad embedding shard {path.name}: {vectors.shape}")
+        done += len(texts)
+        print(f"embedded {done} passages", flush=True)
+        return vectors.tolist()
+
+    return run
+
+
+def latest_state(folder):
+    """Newest complete training state; trainer_state.json is the last file written."""
+    for path in sorted(folder.glob("checkpoint-*"), key=lambda p: -int(p.name.split("-")[1])):
+        try:
+            step = json.loads((path / "trainer_state.json").read_text("utf-8"))["global_step"]
+        except (FileNotFoundError, ValueError):
+            continue
+        print(f"resuming training at step {step}", flush=True)
+        return str(path)
+    return None
+
+
+def make_training_resumable(runner):
+    import torch
+    from sentence_transformers.sentence_transformer import trainer as module
+    from transformers.trainer_utils import SaveStrategy
+
+    class ResumableTrainer(module.SentenceTransformerTrainer):
+        def __init__(self, *, args, train_dataset, **kwargs):
+            # Keyed by data and settings, so one run can never resume another.
+            key = runner.digest([train_dataset.to_list(), runner.asdict(runner.CONFIG)])
+            args.output_dir = str(runner.OUT / f"training-state-{key[:16]}")
+            args.save_strategy = SaveStrategy.STEPS
+            args.save_steps = SAVE_STEPS
+            args.save_total_limit = 1
+            super().__init__(args=args, train_dataset=train_dataset, **kwargs)
+
+        def train(self):
+            return super().train(
+                resume_from_checkpoint=latest_state(Path(self.args.output_dir))
+            )
+
+        # Raw weights: the Nomic checkpoint format renames keys and needs repair on reload.
+        def _save(self, output_dir=None, state_dict=None):
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+            torch.save(self.model.state_dict(), Path(output_dir) / "weights.pt")
+            print(f"saved training step {self.state.global_step}", flush=True)
+
+        def _load_from_checkpoint(self, checkpoint_path, model=None):
+            weights = torch.load(Path(checkpoint_path) / "weights.pt", weights_only=True)
+            self.model.load_state_dict(weights)
+
+    module.SentenceTransformerTrainer = ResumableTrainer
+
+
+def random_control(runner, mined, corpus, gold_ids):
+    """Swap each distinct negative of an anchor for one random document of similar length."""
+    rng = random.Random(0)
+    prefix = runner.DOCUMENT_PREFIX
+    all_gold = {prefix + corpus.get(i, "") for ids in gold_ids.values() for i in ids}
+    documents = [
+        (len(text), doc_id, prefix + text)
+        for doc_id, text in sorted(corpus.items())
+        if text.strip() and prefix + text not in all_gold
+    ]
+    banned = {}
+    for row in mined:
+        banned.setdefault(row.query, set()).update((row.positive, *row.negatives))
+    swaps, control = {}, []
+    for row in mined:
+        for negative in row.negatives:
+            if (row.query, negative) in swaps:
+                continue
+            target = len(negative) - len(prefix)
+            eligible = (d for d in documents if d[2] not in banned[row.query])
+            pool = nsmallest(LENGTH_POOL, eligible, key=lambda d: (abs(d[0] - target), d[1]))
+            swaps[row.query, negative] = rng.choice(pool)[2]
+            banned[row.query].add(swaps[row.query, negative])
+        negatives = tuple(swaps[row.query, negative] for negative in row.negatives)
+        control.append(runner.Triplet(row.query, row.positive, negatives))
+    return control
+
+
+def gold_by_query(runner):
+    from helix.tools.embedder import QUERY_PREFIX
+
+    labels = {e.id: runner.gold(e) for e in runner.helix.load_dataset(runner.TRAIN)}
+    gold_ids = {}
+    for case in runner.read(runner.MINED):
+        gold_ids.setdefault(QUERY_PREFIX + case["query"], set()).update(labels[case["example_id"]])
+    # Questions without a mined case still have labels that must not be drawn.
+    gold_ids[""] = set().union(*labels.values())
+    return gold_ids
+
+
+def describe(runner, mined, control):
+    distinct = {
+        arm: {(row.query, text) for row in rows for text in row.negatives}
+        for arm, rows in (("mined", mined), ("control", control))
+    }
+    return {
+        "amendment": runner.sha256_file(AMENDMENT),
+        "control": "random",
+        "control_digest": runner.digest([runner.asdict(row) for row in control]),
+        "shared_negatives": len(distinct["mined"] & distinct["control"]),
+        "distinct_negatives": {arm: len(values) for arm, values in distinct.items()},
+        "median_negative_characters": {
+            arm: median(len(text) - len(runner.DOCUMENT_PREFIX) for _, text in values)
+            for arm, values in distinct.items()
+        },
+    }
+
+
+def main():
+    runner = load_runner()
+    build_pairs = runner.build_pairs
+
+    async def build_random_pairs(logger, corpus, *args):
+        arms, coverage = await build_pairs(logger, corpus, *args)
+        control = random_control(runner, arms["mined"], corpus, gold_by_query(runner))
+        details = describe(runner, arms["mined"], control)
+        print(f"Random control: {json.dumps(details)}", flush=True)
+        return {**arms, "control": control}, {**coverage, **details}
+
+    def build(checkpoint_dir, span_logger):
+        plain = runner.helix.Embedder(model_name=checkpoint_dir, span_logger=span_logger)
+        weights = runner.sha256_file(Path(checkpoint_dir) / "model.safetensors")
+        encode = cached_encode(plain.load(), runner.OUT / f"embeddings-{weights[:16]}", weights)
+        return runner.helix.Embedder(
+            model_name=checkpoint_dir, batch_size=SHARD, span_logger=span_logger, encode_fn=encode
+        )
+
+    runner.helix._build_candidate_embedder = build
+    runner.build_pairs = build_random_pairs
+    make_training_resumable(runner)
+    runner.OUT.mkdir(exist_ok=True)
+    runner.save(
+        runner.OUT / "wrapper.json",
+        {"wrapper": runner.sha256_file(Path(__file__)), "shard": SHARD, "batch": BATCH},
+    )
+    asyncio.run(runner.main())
+
+
+if __name__ == "__main__":
+    main()

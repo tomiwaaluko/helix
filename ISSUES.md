@@ -1127,6 +1127,31 @@
 
 ## Fine-tune loop
 
+### The planned economics control reused every mined negative
+
+- **Date / session:** 2026-12-31, BRIGHT economics study
+- **Symptom:** All 1,110 mined negative occurrences appeared in their paired
+  control's negative set, and 283 of 296 pairs had identical sets.
+- **Root cause:** The miner and the planned control drew from the same
+  baseline retriever on the same anchors.
+- **Fix:** The [study amendment](docs/experiments/bright-economics-control/amendment-2026-12-31-random-control.md)
+  switched to length-matched random negatives before held-out retrieval.
+- **Guard:** The study wrapper records overlap by training question and
+  passage text. The [results report](docs/bright-economics-control.md)
+  also checks overlap across questions by corpus document ID.
+
+### A memory guard stop discarded 89 minutes of economics control training
+
+- **Date / session:** 2026-12-31, BRIGHT economics study
+- **Symptom:** The memory guard stopped the first random-control attempt at
+  15:17 ET. About 89 minutes of training had no checkpoint to resume from.
+- **Root cause:** The study runner saved weights only after training finished.
+- **Fix:** The [study wrapper](docs/experiments/bright-economics-control/run-control-study-cached.py.txt)
+  saves full training state every 10 steps and resumes from the latest
+  complete save.
+- **Guard:** The study checked that resuming yielded the same final weights
+  as uninterrupted training.
+
 ### Overlapping fine-tunes shared checkpoint, artifact and collection names
 
 - **Date / session:** 2026-12-26, Codex CLI (PR #50 review)

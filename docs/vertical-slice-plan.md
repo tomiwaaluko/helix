@@ -903,6 +903,14 @@ In the meantime the slice has:
 The negative result is a real result. It tells us the system works as built, and that the
 research hypothesis needs harder ground to stand on.
 
+### BRIGHT economics control experiment (2026-12-31)
+
+The [full-corpus economics report](bright-economics-control.md) documents
+a +4.98 percentage point recall@10 gain for mined negatives over a
+length-matched random control on 51 held-out questions and one training seed.
+The paired 95% interval was −0.27 to +11.43 points. The report links the
+archived question scores and explains the scope of the comparison.
+
 ### BRIGHT biology experiment (2026-06-13/14)
 
 See the separate [December full-corpus biology run](bright-full-corpus.md) for

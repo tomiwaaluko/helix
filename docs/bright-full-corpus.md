@@ -69,6 +69,10 @@ launcher, recovery scripts, `gemini-finetune-candidate-only.log` and
 
 ## Interpretation
 
+The [BRIGHT economics control study](bright-economics-control.md) tested a
+separate domain, trainer, and comparison against length-matched random
+negatives.
+
 This is a single local comparison on one BRIGHT domain and one training seed.
 The questions were held out from this job's mining, but the same canary was
 used in earlier Helix experiments. The local reuse counter does not capture

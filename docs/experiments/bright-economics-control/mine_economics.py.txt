@@ -1,0 +1,65 @@
+﻿import asyncio
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+
+from qdrant_client import QdrantClient
+from helix import cli as helix
+
+QDRANT = "data/qdrant"
+TRAIN = "data/bright_economics_train.jsonl"
+CORPUS = "data/bright_corpus.jsonl"
+BM25 = "data/bright_bm25_index.pkl"
+MODEL = "gemini/gemini-2.5-flash"
+
+def verify_base():
+    corpus = helix.load_corpus(CORPUS)
+    client = QdrantClient(path=QDRANT)
+    seen = set()
+    offset = None
+    try:
+        while True:
+            points, offset = client.scroll("corpus.bright", limit=4096, offset=offset, with_payload=["doc_id"], with_vectors=False)
+            seen.update(point.payload["doc_id"] for point in points)
+            if offset is None:
+                break
+        base_alias = {a.alias_name: a.collection_name for a in client.get_aliases().aliases}
+    finally:
+        client.close()
+    if seen != set(corpus) or len(seen) != 50220 or base_alias.get("corpus.active") != "corpus.bright" or not Path(BM25).is_file():
+        raise RuntimeError("Incomplete baseline corpus, BM25 or alias")
+    return corpus
+
+async def mine():
+    corpus = verify_base()
+    dataset = helix.load_dataset(TRAIN)
+    if len(dataset) != 52 or Path("data/mined-cases.json").exists():
+        raise RuntimeError("Unexpected train coverage or mining output already exists")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    spans = f"data/mining-{stamp}.spans.jsonl"
+    logger = helix._span_logger(spans)
+    adapter, retriever = await helix._open_retriever(
+        qdrant_url=helix.DEFAULT_QDRANT_URL, qdrant_path=QDRANT, bm25_path=BM25,
+        span_logger=logger, collection_alias="corpus.bright",
+    )
+    async with helix._build_store("data/mining.db") as store:
+        async with adapter:
+            deps = helix._make_deps(retriever, top_k=10, model=MODEL, span_logger=logger)
+            with helix.using_research_deps(deps):
+                report = await helix.evaluate(
+                    helix._run_workflow, dataset, helix._resolve_scorers("retrieval_recall@10"),
+                    concurrency=1, store=store, eval_id=f"mining-{stamp}",
+                    tolerate_failures=False, reporter=helix.default_reporter(),
+                )
+        rows = await store.get_eval_results(report.eval_id)
+    if len(rows) != 52 or report.examples_skipped:
+        raise RuntimeError("Mining did not score every example")
+    cases = helix.mine_failures(dataset, rows, corpus, spans_path=spans)
+    temp = Path("data/mined-cases.tmp")
+    temp.write_text(json.dumps([asdict(case) for case in cases]), encoding="utf-8")
+    temp.replace("data/mined-cases.json")
+    print(f"Scored {len(rows)} training examples; skipped 0; mined {len(cases)} failures")
+
+if __name__ == "__main__":
+    asyncio.run(mine())
