@@ -1,0 +1,231 @@
+{
+  "verified_at": "2026-12-31T19:24:59.992206-05:00",
+  "results_sha256": "a42bc5b8d66df1a91f532cfd62ad31541df5e5e27703044fa335d2690b51d131",
+  "matches_results": true,
+  "methods": {
+    "questions": 51,
+    "bootstrap_samples": 10000,
+    "bootstrap_seed": 0,
+    "interval": 0.9,
+    "source": "Recall checked against recorded top-10 retrieval hits and frozen labels"
+  },
+  "means": {
+    "base": 0.10528142881084057,
+    "mined": 0.14558643970408677,
+    "control": 0.09578874284756637
+  },
+  "primary": {
+    "before": "control",
+    "after": "mined",
+    "improved": 7,
+    "regressed": 1,
+    "tied": 43,
+    "miss_to_hit": 4,
+    "hit_to_miss": 1,
+    "paired": {
+      "mean": 0.049797696856520385,
+      "ci_low": 0.004435107376283847,
+      "ci_high": 0.10364145658263305,
+      "p_le_0": 0.0336,
+      "n": 51
+    },
+    "sign_test_p": 0.0703125
+  },
+  "secondary": [
+    {
+      "before": "base",
+      "after": "mined",
+      "improved": 6,
+      "regressed": 1,
+      "tied": 44,
+      "miss_to_hit": 4,
+      "hit_to_miss": 0,
+      "paired": {
+        "mean": 0.04030501089324618,
+        "ci_low": 0.01027077497665733,
+        "ci_high": 0.07913165266106442,
+        "p_le_0": 0.0013,
+        "n": 51
+      },
+      "sign_test_p": 0.125
+    },
+    {
+      "before": "base",
+      "after": "control",
+      "improved": 2,
+      "regressed": 2,
+      "tied": 47,
+      "miss_to_hit": 2,
+      "hit_to_miss": 1,
+      "paired": {
+        "mean": -0.009492685963274199,
+        "ci_low": -0.049019607843137254,
+        "ci_high": 0.021008403361344536,
+        "p_le_0": 0.6293,
+        "n": 51
+      },
+      "sign_test_p": 1
+    }
+  ],
+  "coverage": {
+    "mined_cases": 373,
+    "unusable": 0,
+    "matched": 296,
+    "dropped": [
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079",
+      "bright_economics_079"
+    ],
+    "amendment": "880785b6be1709393121e1cca89cc66fceeee1ccedebe054f4452c3e83e8165e",
+    "control": "random",
+    "control_digest": "50a300042227ab1f23918351d4a6041548ce4a31290136b48cbf3991d4464f95",
+    "shared_negatives": 0,
+    "distinct_negatives": {
+      "mined": 147,
+      "control": 147
+    },
+    "median_negative_characters": {
+      "mined": 678,
+      "control": 670
+    }
+  },
+  "triplets_per_arm": 296,
+  "checkpoint": {
+    "path": "<USER_DIR>\\Documents\\GitHub\\Personal\\helix\\data\\bright-economics-control-ee993e6\\data\\control-study\\control-checkpoint-c77a5475bf7e4e49823ba307502007bc",
+    "artifact": {
+      "inputs": "cc64d5fccaf0513c8cf4d04a5c87e31ccaff0aea1aab8be4108c3e69e132cd9a",
+      "directory": "control-checkpoint-c77a5475bf7e4e49823ba307502007bc",
+      "artifact": "7ccdc6348c047c6e0035d484e2294827756e1570ddd383e3ce516328e06cfba2"
+    },
+    "mined_artifact": {
+      "inputs": "159ac556959000d30c2988f71791a503899ad75feccfc053b9f52aacaa177505",
+      "directory": "mined-checkpoint-79a5b48409b14d11bd5669b3ea499679",
+      "artifact": "47062c8ff5531938a418b1d516941b5446adf55fd502d72540c4291edbf4526d"
+    },
+    "all_finite": true,
+    "no_doubled_prefix": true,
+    "tensors": 112,
+    "tensors_different_from": {
+      "base": 112,
+      "mined": 112
+    }
+  },
+  "indices": {
+    "base": {
+      "path": "<USER_DIR>\\Documents\\GitHub\\Personal\\helix\\data\\bright-economics-control-ee993e6\\data\\qdrant",
+      "artifact": {
+        "artifact": "ac189cb628cf25f014142da8923bde5b8708b3ba5884acf5b1352a589325caa2"
+      },
+      "quick_check": "ok",
+      "points": 54415,
+      "docs": 50220
+    },
+    "mined": {
+      "path": "<USER_DIR>\\Documents\\GitHub\\Personal\\helix\\data\\bright-economics-control-ee993e6\\data\\control-study\\mined-qdrant-8ec3058c3b49458fa58ede2b04df4d15",
+      "artifact": {
+        "inputs": "f756340cfb72a48720d4c8f9dacd1e1383807b1165e05cfaeefe2125753a24a9",
+        "directory": "mined-qdrant-8ec3058c3b49458fa58ede2b04df4d15",
+        "artifact": "0751f0311aaa1d349d0e33702af619b95b673e693b6e921e89dbbca391d592d9"
+      },
+      "quick_check": "ok",
+      "points": 54415,
+      "docs": 50220
+    },
+    "control": {
+      "path": "<USER_DIR>\\Documents\\GitHub\\Personal\\helix\\data\\bright-economics-control-ee993e6\\data\\control-study\\control-qdrant-2b4daa1f85724456a61d9aa8f4774c20",
+      "artifact": {
+        "inputs": "2cd77764f8267615f90f887a199a8b4c06f8c016d4da87ab72278257f35fb009",
+        "directory": "control-qdrant-2b4daa1f85724456a61d9aa8f4774c20",
+        "artifact": "70ba3d8007ecd17f551270753b895708b97efcee1f5f33f5d596a0fa34d94f3a"
+      },
+      "quick_check": "ok",
+      "points": 54415,
+      "docs": 50220
+    }
+  },
+  "retrieval_trace_check": {
+    "source": "<USER_DIR>\\Documents\\GitHub\\Personal\\helix\\data\\bright-economics-control-ee993e6\\data\\control-study\\study.spans.jsonl",
+    "sha256": "7a884446a42022c3500bec53549432edd05ed0db116e7beb3a6c0e7947c70706",
+    "top_k": 10,
+    "questions_per_arm": {
+      "base": 51,
+      "mined": 51,
+      "control": 51
+    },
+    "matches_saved_question_recalls": true
+  }
+}

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Documented the BRIGHT economics random-control experiment and archived its
+  paired recall scores, protocol, scripts, and verification records.
+
 - Documented the full-corpus BRIGHT biology experiment, its paired recall@10
   results, and the local reproduction procedure.
 
