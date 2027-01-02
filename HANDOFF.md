@@ -5,6 +5,43 @@
 
 ---
 
+## 2027-01-02 04:26 -05:00 — Codex in T3 Code → next session
+
+**Task plan position:** The finished BRIGHT economics study is documented in
+[the report](docs/bright-economics-control.md), with a
+[byte-verified evidence archive](docs/experiments/bright-economics-control/README.md).
+The change is documentation and archived study files.
+
+**Checks:** Recomputed the means, paired intervals and sign tests, checked all
+153 recalls against the saved economics retrievals, and reproduced the amended
+control digest. The per-question overlap was zero. One corpus document
+appeared in both arms under different questions. Verified evidence hashes,
+links, redaction and script syntax. Worker Ruff and the Git whitespace check
+passed.
+
+**Next:** Review the PR against master. The study compares mined negatives to
+length-matched random negatives on one seed. The omitted corpus, traces,
+weights and indexes are needed to reproduce the entire run. No open
+implementation questions.
+
+`git log -1 --oneline` before this handoff:
+
+```
+e08f115 Document the BRIGHT economics control experiment
+```
+
+`git status` before this handoff:
+
+```
+On branch t3/document-bright-economics
+Your branch is ahead of 'origin/master' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-29 18:26 -05:00 — Codex in T3 Code → next session
 
 **Task plan position:** Full-corpus BRIGHT biology results verified and documented
