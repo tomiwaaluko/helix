@@ -1585,6 +1585,7 @@
   `PYTHONPATH` overlay.
 - **2027-01-02 follow-up (Codex):** The checkpoint test still failed with safetensors 0.7.0
   on Windows. The trainer suite passed with the worker lock's safetensors 0.8.0 on an overlay.
+  Strict mypy passed with that overlay and the lock's Redis 8.2.1.
 - **Watch for:** 76 skipped tests (all POSIX-only marker/traversal tests in `test_model_policy.py`) on a Windows
   run. That is not coverage. `test_promotion_lock_survives_redis_blip_after_the_swap[reacquire]` also failed once
   while WSL tests ran in parallel; it is timing-sensitive and passes alone.

@@ -5,6 +5,38 @@
 
 ---
 
+## 2027-01-02 04:25 -05:00 — Codex in T3 Code → next session
+
+**Task plan position:** Embedding trainer fix and regression tests complete.
+Batch collation preserves all mined negatives. Gradient caching bounds encoder
+activations while keeping the seeded batch order and 512-token cap.
+
+**Checks:** Mixed-count regressions failed on the old trainer. All 22 trainer
+tests, Ruff formatting and lint, and strict mypy passed with the worker's pinned
+libraries where needed. Worker pytest reported 555 passed, 104 skipped, six
+deselected under the sealed-data instructions, and three known Windows failures.
+
+**Next:** Review the PR and hosted CI. The published biology run used the old
+trainer, and the repository lacks the per-triplet counts to determine impact.
+
+`git log -1 --oneline` before this handoff:
+
+```
+39f6bd0 Keep all hard negatives in embedding training
+```
+
+`git status` before this handoff:
+
+```
+On branch t3/fix-trainer-negative-trimming
+Your branch is ahead of 'origin/master' by 1 commit.
+  (use "git push" to publish your local commits)
+
+nothing to commit, working tree clean
+```
+
+---
+
 ## 2026-12-29 18:26 -05:00 — Codex in T3 Code → next session
 
 **Task plan position:** Full-corpus BRIGHT biology results verified and documented
