@@ -908,8 +908,10 @@ research hypothesis needs harder ground to stand on.
 The [full-corpus economics report](bright-economics-control.md) documents
 a +4.98 percentage point recall@10 gain for mined negatives over a
 length-matched random control on 51 held-out questions and one training seed.
-The paired 95% interval was −0.27 to +11.43 points. The report links the
-archived question scores and explains the scope of the comparison.
+The paired 95% interval was −0.27 to +11.43 points. Two questions accounted
+for 79% of the gain. The random control leaves comparisons with ordinary
+retrieval negatives and the effect of selecting training questions by
+failure untested. The report links the archived question scores.
 
 ### BRIGHT biology experiment (2026-06-13/14)
 

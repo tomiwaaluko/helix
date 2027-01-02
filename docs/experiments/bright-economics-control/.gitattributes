@@ -1,5 +1,5 @@
 # Preserve the archived bytes, including original CRLF where present.
-*.json -text !eol
-*.py.txt -text !eol
-protocol.md -text !eol
+*.json -text !eol whitespace=cr-at-eol
+*.py.txt -text !eol whitespace=cr-at-eol
+protocol.md -text !eol whitespace=cr-at-eol
 amendment-2026-12-31-random-control.md -text !eol

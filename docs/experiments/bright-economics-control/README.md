@@ -27,6 +27,7 @@ In the amendment and results, the 147 distinct negatives per arm are counted
 as distinct (training question, passage text) pairs. The three mined negatives
 labeled positive for another training question use this same pair count.
 In `results.json`, `shared_negatives: 0` is the overlap for the same question.
+Before the amendment, the original control entered training setup and stopped with no recorded optimizer step or saved weights.
 
 ## Excluded artifacts
 

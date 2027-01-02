@@ -75,15 +75,19 @@ negative set. Of the 296 pairs, 283 had identical sets. In the remaining 13,
 a repeated mined document left room for a different control document.
 
 The [December 31 amendment](experiments/bright-economics-control/amendment-2026-12-31-random-control.md)
-was first written at 13:41 ET, after the mined model was trained and its
-index completed at 13:19 ET. The overlap and the length mismatch with
-unrestricted random draws were already known from training data. At the
-time of the decision, control training had yet to begin, and no arm had
-retrieved or scored a held-out question. The amendment's execution notes were
-updated after the first control attempt was stopped by the memory guard at
-15:17 ET, before it saved weights. The completed control checkpoint and index
-were recorded at 16:58 and 18:48 ET, respectively. The first recorded held-out
-retrieval began at 18:48:29 ET, and the results were written at 19:23 ET.
+was first written at 13:41 ET. The mined model had already been trained, and
+its index completed at 13:19 ET. The original top-ten control entered training
+setup at 13:19:37 ET and was stopped with no recorded optimizer step or saved
+weights. The overlap and the length mismatch with unrestricted random draws
+were already known from training data. At the time of the decision, no arm had
+retrieved or scored a held-out question.
+
+The first amended random-control attempt created its checkpoint directory at
+13:49:08 ET. The memory guard stopped it at 15:17 ET, before it saved weights,
+and the amendment's execution notes were then updated. The completed control
+checkpoint and index were recorded at 16:58 and 18:48 ET, respectively. The
+first recorded held-out retrieval began at 18:48:29 ET, and the results were
+written at 19:23 ET.
 
 For each question, the amended sampler replaced each distinct mined negative
 text with one random document from the 200 eligible passages closest in
